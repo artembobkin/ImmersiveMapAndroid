@@ -7,10 +7,11 @@
 //! the tiles the view names.
 //!
 //! The frame is drawn by `frame::FrameEngine`, which runs the subsystems'
-//! layers in their passes. What it draws so far is the coverage itself,
-//! each tile a square coloured by its zoom (`tile_grid`): the tiles'
-//! contents come with the tile loader. The map is the plane at every zoom
-//! until the globe's draw is ported.
+//! layers in their passes. What it draws so far is the vector tiles on the
+//! plane (`tiles`), loaded from a PMTiles archive in the background, and,
+//! when asked for, the coverage itself as squares coloured by their zoom
+//! (`tile_grid`). The map is the plane at every zoom until the globe's draw
+//! is ported.
 
 use map_camera::controller::{CameraPositionError, CameraStateController};
 use map_camera::flight::{CameraFlightAnimator, FlightAltitude, FlightRoute};
@@ -24,6 +25,51 @@ use crate::frame::{FrameContext, FrameEngine, FrameFormats, FrameSetup, RenderSu
 use crate::gpu::GpuContext;
 use crate::render_layer::{RenderPassAvailability, RenderSurfaceMode};
 use crate::tile_grid::TileGridSubsystem;
+use crate::tiles::archive::{Archive, ByteRanges, FileRanges, HttpRanges};
+use crate::tiles::cache::DiskCache;
+use crate::tiles::loader::TileLoader;
+use crate::tiles::subsystem::{FlatTilesSubsystem, TileStats};
+
+/// The hosted archive the web's map reads by default (`ImmersiveMapTilesService.tileArchiveURL`).
+pub const HOSTED_TILE_ARCHIVE: &str = "https://tiles.immersivemap.dev/20260922.pmtiles";
+/// The disk the cache of fetched tiles may take.
+const DISK_CACHE_BYTES: u64 = 256 << 20;
+
+/// Where the vector tiles come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TileArchiveLocation {
+    /// A PMTiles archive over HTTP range requests.
+    Url(String),
+    /// A PMTiles archive on disk.
+    File(std::path::PathBuf),
+}
+
+/// The map's tiles: the archive, and a folder for the cache of fetched tiles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileSettings {
+    pub archive: TileArchiveLocation,
+    pub cache_dir: Option<std::path::PathBuf>,
+    /// The loader's threads, `None` for the device's default.
+    pub loader_threads: Option<usize>,
+}
+
+impl TileSettings {
+    /// The hosted archive, its tiles kept under `cache_dir`.
+    pub fn hosted(cache_dir: Option<std::path::PathBuf>) -> TileSettings {
+        TileSettings { archive: TileArchiveLocation::Url(HOSTED_TILE_ARCHIVE.to_owned()), cache_dir, loader_threads: None }
+    }
+
+    fn loader(&self) -> TileLoader {
+        let ranges: Box<dyn ByteRanges> = match &self.archive {
+            TileArchiveLocation::Url(url) => Box::new(HttpRanges::new(url.clone())),
+            TileArchiveLocation::File(path) => Box::new(FileRanges::new(path.clone())),
+        };
+        let archive = Archive::new(ranges);
+        // Named by the archive's identity alone: made without the network, read offline.
+        let cache = self.cache_dir.as_ref().and_then(|dir| DiskCache::open(dir, &archive.identity(), DISK_CACHE_BYTES).map_err(|why| log::warn!("no tile cache in {}: {why}", dir.display())).ok());
+        TileLoader::new(archive, cache, self.loader_threads.unwrap_or_else(TileLoader::default_threads))
+    }
+}
 /// The colour behind the map: the sky's, until the sky is drawn.
 const CLEAR_COLOR: wgpu::Color = wgpu::Color { r: 0.62, g: 0.74, b: 0.86, a: 1.0 };
 
@@ -58,6 +104,8 @@ pub struct FrameStats {
     pub target_zoom: i32,
     /// Moves when the coverage changes.
     pub coverage_version: u32,
+    /// The tiles: resident, placed, landed in this frame, and whether more are on their way.
+    pub tile_stats: TileStats,
 }
 
 /// Where the frames go: a window's surface, or a texture for a host with no window.
@@ -70,7 +118,9 @@ pub struct MapEngine {
     gpu: GpuContext,
     target: Target,
     frame_engine: FrameEngine,
+    flat_tiles: FlatTilesSubsystem,
     tile_grid: TileGridSubsystem,
+    show_tile_grid: bool,
     frame_number: u64,
     camera: CameraStateController,
     view: FrameView,
@@ -119,7 +169,7 @@ fn view_settings() -> ViewSettings {
 
 impl MapEngine {
     /// An engine that draws to a surface of `width` by `height` device pixels.
-    pub async fn with_surface(instance: &wgpu::Instance, surface: wgpu::Surface<'static>, width: u32, height: u32, pixels_per_point: f64) -> Result<MapEngine, EngineError> {
+    pub async fn with_surface(instance: &wgpu::Instance, surface: wgpu::Surface<'static>, width: u32, height: u32, pixels_per_point: f64, tiles: &TileSettings) -> Result<MapEngine, EngineError> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), force_fallback_adapter: false, apply_limit_buckets: false })
             .await
@@ -130,11 +180,11 @@ impl MapEngine {
         config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&gpu.device, &config);
         let format = config.format;
-        Ok(MapEngine::new(gpu, Target::Surface { surface, config }, format, width, height, pixels_per_point))
+        Ok(MapEngine::new(gpu, Target::Surface { surface, config }, format, width, height, pixels_per_point, tiles))
     }
 
     /// An engine that draws to a texture: for a host with no window, the tests among them.
-    pub async fn offscreen(width: u32, height: u32) -> Result<MapEngine, EngineError> {
+    pub async fn offscreen(width: u32, height: u32, tiles: &TileSettings) -> Result<MapEngine, EngineError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: None, force_fallback_adapter: false, apply_limit_buckets: false })
@@ -152,16 +202,27 @@ impl MapEngine {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
-        Ok(MapEngine::new(gpu, Target::Texture(texture), format, width, height, 1.0))
+        Ok(MapEngine::new(gpu, Target::Texture(texture), format, width, height, 1.0, tiles))
     }
 
-    fn new(gpu: GpuContext, target: Target, format: wgpu::TextureFormat, width: u32, height: u32, pixels_per_point: f64) -> MapEngine {
+    fn new(gpu: GpuContext, target: Target, format: wgpu::TextureFormat, width: u32, height: u32, pixels_per_point: f64, tiles: &TileSettings) -> MapEngine {
         let formats = FrameFormats { color: format, world_depth_stencil: gpu.capabilities.depth_stencil_format(), overlay_depth: wgpu::TextureFormat::Depth32Float };
         let tile_grid = TileGridSubsystem::new(&gpu.device, formats);
+        let flat_tiles = FlatTilesSubsystem::new(&gpu.device, &gpu.queue, formats, tiles.loader());
         let mut camera = CameraStateController::new(CameraSettings::default());
         // Moscow's centre, as the engine's other ports start.
         camera.set_camera_position(55.751244, 37.618423, 12.0, 0.0, 0.0).expect("a position within the map");
-        MapEngine { gpu, target, frame_engine: FrameEngine::new(formats), tile_grid, frame_number: 0, camera, view: FrameView::new(), settings: view_settings(), width: width.max(1), height: height.max(1), pixels_per_point: pixels_per_point.max(0.1), flight: CameraFlightAnimator::default() }
+        MapEngine { gpu, target, frame_engine: FrameEngine::new(formats), flat_tiles, tile_grid, show_tile_grid: false, frame_number: 0, camera, view: FrameView::new(), settings: view_settings(), width: width.max(1), height: height.max(1), pixels_per_point: pixels_per_point.max(0.1), flight: CameraFlightAnimator::default() }
+    }
+
+    /// Draws the coverage over the map, each tile a square coloured by its zoom: the debug view of the tiles.
+    pub fn set_tile_grid_visible(&mut self, visible: bool) {
+        self.show_tile_grid = visible;
+    }
+
+    /// Whether tiles are on their way: the host draws again until they land.
+    pub fn is_loading(&self) -> bool {
+        self.flat_tiles.is_loading()
     }
 
     /// The drawable changed its size, in device pixels.
@@ -290,9 +351,9 @@ impl MapEngine {
     pub fn render(&mut self) -> Result<FrameStats, EngineError> {
         let input = ViewInput { camera_state: self.camera.camera_state(), planning_zoom: self.camera.planning_zoom(), draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights: None };
         let Some(view) = self.view.resolve(&self.settings, &input) else {
-            return Ok(FrameStats { tiles: 0, target_zoom: 0, coverage_version: 0 });
+            return Ok(FrameStats { tiles: 0, target_zoom: 0, coverage_version: 0, tile_stats: TileStats::default() });
         };
-        let stats = FrameStats { tiles: view.content.targets.len(), target_zoom: view.target_zoom, coverage_version: view.content.coverage_version };
+        let mut stats = FrameStats { tiles: view.content.targets.len(), target_zoom: view.target_zoom, coverage_version: view.content.coverage_version, tile_stats: TileStats::default() };
         let (frame, texture_view) = match &self.target {
             Target::Surface { surface, config } => match surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(frame) | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -313,12 +374,37 @@ impl MapEngine {
         self.frame_number += 1;
         let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), view: &view, projection_view };
         let setup = FrameSetup { availability: availability(), clear_color: CLEAR_COLOR };
-        let mut subsystems: [&mut dyn RenderSubsystem; 1] = [&mut self.tile_grid];
+        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.flat_tiles];
+        if self.show_tile_grid {
+            subsystems.push(&mut self.tile_grid);
+        }
         self.frame_engine.frame(&self.gpu.device, &self.gpu.queue, &texture_view, &setup, &context, &mut subsystems);
+        stats.tile_stats = self.flat_tiles.stats();
         if let Some(frame) = frame {
             self.gpu.queue.present(frame);
         }
         Ok(stats)
+    }
+
+    /// The last frame of an offscreen engine as RGBA rows, top first, `None` for one that draws to a surface.
+    pub fn read_pixels(&self) -> Option<Vec<u8>> {
+        let Target::Texture(texture) = &self.target else { return None };
+        let (width, height) = (texture.width(), texture.height());
+        let row = (width * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor { label: Some("frame readback"), size: u64::from(row * height), usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut encoder = self.gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame readback") });
+        encoder.copy_texture_to_buffer(texture.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) } }, wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
+        self.gpu.queue.submit([encoder.finish()]);
+        let slice = buffer.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        let mapped = slice.get_mapped_range().ok()?;
+        let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            let start = (y * row) as usize;
+            pixels.extend_from_slice(&mapped[start..start + (width * 4) as usize]);
+        }
+        Some(pixels)
     }
 
     /// The GPU the engine draws with: the adapter, what the device took of it, the limits.

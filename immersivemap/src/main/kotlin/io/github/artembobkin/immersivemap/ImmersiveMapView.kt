@@ -53,7 +53,12 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             val animating = NativeEngine.advanceAnimations(engine, frameTimeNanos / NANOS_PER_SECOND) != 0
             val tiles = NativeEngine.render(engine)
             onFrame?.let { listener -> post { listener(tiles) } }
-            if (animating) requestFrame()
+            if (animating) {
+                requestFrame()
+            } else if (NativeEngine.isLoading(engine) != 0) {
+                // Tiles are on their way: a frame a little later takes in the ones that landed.
+                requestFrame(LOADING_FRAME_DELAY_MILLIS)
+            }
         }
     }
 
@@ -62,12 +67,15 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     }
 
     /** Asks for one frame at the next vsync. Any thread. */
-    fun requestFrame() {
+    fun requestFrame() = requestFrame(0L)
+
+    /** Asks for one frame at the first vsync [delayMillis] from now. */
+    private fun requestFrame(delayMillis: Long) {
         render.post {
             if (!frameRequested && engine != 0L) {
                 frameRequested = true
                 // The render thread's own choreographer: the frame is drawn on this thread.
-                Choreographer.getInstance().postFrameCallback(frameCallback)
+                Choreographer.getInstance().postFrameCallbackDelayed(frameCallback, delayMillis)
             }
         }
     }
@@ -100,7 +108,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val surface = holder.surface
         val (width, height) = holder.surfaceFrame.let { it.width() to it.height() }
         render.post {
-            engine = NativeEngine.create(surface, width, height, density)
+            engine = NativeEngine.create(surface, context.cacheDir.absolutePath, width, height, density)
             pendingCamera?.let { camera ->
                 if (engine != 0L) NativeEngine.setCameraPosition(engine, camera[0], camera[1], camera[2], camera[3], camera[4])
                 pendingCamera = null
@@ -306,5 +314,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         const val ROTATION_SLOP = 0.06
 
         const val NANOS_PER_SECOND = 1.0e9
+
+        /** How long after a frame the next one comes while tiles are on their way. */
+        const val LOADING_FRAME_DELAY_MILLIS = 50L
     }
 }

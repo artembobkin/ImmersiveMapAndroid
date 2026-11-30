@@ -16,8 +16,12 @@ internal object NativeEngine {
         System.loadLibrary("immersive_map_engine")
     }
 
-    /** An engine drawing to [surface], [width] by [height] pixels at [density] pixels a point. 0 when it could not be made. */
-    external fun create(surface: Surface, width: Int, height: Int, density: Float): Long
+    /**
+     * An engine drawing to [surface], [width] by [height] pixels at [density]
+     * pixels a point, the tiles it fetches kept under [cacheDir]. 0 when it
+     * could not be made.
+     */
+    external fun create(surface: Surface, cacheDir: String, width: Int, height: Int, density: Float): Long
 
     external fun destroy(handle: Long)
 
@@ -25,6 +29,9 @@ internal object NativeEngine {
 
     /** Draws a frame. The number of tiles drawn, -1 for a frame that failed. */
     external fun render(handle: Long): Int
+
+    /** 1 while tiles are on their way: the view draws again until they land. */
+    external fun isLoading(handle: Long): Int
 
     /** A drag by a distance in points. */
     external fun pan(handle: Long, deltaX: Double, deltaY: Double)

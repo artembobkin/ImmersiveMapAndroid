@@ -2,14 +2,32 @@
 // SPDX-License-Identifier: MIT
 
 //! The engine drawing to a texture on the machine the tests run on: the
-//! pipeline is built and frames are drawn with no validation error, and the
-//! gestures move the camera and the coverage with it. A machine with no GPU
+//! pipelines are built and frames are drawn with no validation error, the
+//! gestures move the camera and the coverage with it, and the tiles of
+//! ImmersiveMap Web's fixture archive load and draw. A machine with no GPU
 //! skips them.
 
-use immersive_map_engine::{EngineError, MapEngine};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use immersive_map_engine::{EngineError, MapEngine, TileArchiveLocation, TileSettings};
+
+/// ImmersiveMap Web's fixture archive: FIXTURE_ARCHIVE, else a checkout of
+/// ImmersiveMap Web next to this repository.
+fn fixture_archive() -> Option<PathBuf> {
+    let path = std::env::var_os("FIXTURE_ARCHIVE").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ImmersiveMapWeb/fixtures/fixtures.pmtiles"));
+    path.is_file().then_some(path)
+}
+
+/// The fixture archive when there is one, else an archive that is not
+/// there: the frames draw no tiles, and everything else is tested the same.
+fn tile_settings() -> TileSettings {
+    let archive = fixture_archive().unwrap_or_else(|| PathBuf::from("no-archive.pmtiles"));
+    TileSettings { archive: TileArchiveLocation::File(archive), cache_dir: None, loader_threads: Some(2) }
+}
 
 fn engine() -> Option<MapEngine> {
-    match pollster::block_on(MapEngine::offscreen(1080, 1920)) {
+    match pollster::block_on(MapEngine::offscreen(1080, 1920, &tile_settings())) {
         Ok(engine) => Some(engine),
         Err(EngineError::NoAdapter(why)) => {
             eprintln!("no GPU adapter, the frame tests are skipped: {why}");
@@ -130,4 +148,66 @@ fn a_two_finger_turn_turns_the_map_by_the_sensitivity() {
     let turned = engine.camera_state().bearing - before;
     assert!(turned > 0.0, "clockwise fingers turn the map clockwise");
     assert!((turned - 0.5 * ROTATION_GESTURE_SENSITIVITY).abs() < 1e-12);
+}
+
+/// The colour of the clear: what a pixel no tile drew keeps.
+const SKY: [u8; 3] = [206, 223, 239];
+
+/// Draws until the tiles have landed, or fails after a minute.
+fn frame_with_tiles(engine: &mut MapEngine) -> immersive_map_engine::FrameStats {
+    let started = Instant::now();
+    loop {
+        let stats = validated_frame(engine);
+        if !engine.is_loading() && stats.tile_stats.landed == 0 {
+            return stats;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "the tiles did not land in a minute: {stats:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Writes a frame as a PPM when FRAMES_OUT names a folder: to look at.
+fn keep_frame(pixels: &[u8], width: usize, height: usize, name: &str) {
+    let Some(folder) = std::env::var_os("FRAMES_OUT").map(PathBuf::from) else { return };
+    let mut ppm = format!("P6 {width} {height} 255\n").into_bytes();
+    for pixel in pixels.as_chunks::<4>().0 {
+        ppm.extend_from_slice(&pixel[..3]);
+    }
+    std::fs::create_dir_all(&folder).expect("the frames' folder");
+    std::fs::write(folder.join(format!("{name}.ppm")), ppm).expect("the frame written");
+}
+
+#[test]
+fn the_fixture_tiles_of_moscow_load_and_draw_the_ground_and_the_roads() {
+    if fixture_archive().is_none() {
+        eprintln!("no fixture archive (FIXTURE_ARCHIVE), the tile frame test is skipped");
+        return;
+    }
+    let Some(mut engine) = engine() else { return };
+    // The middle of the fixtures' 3 by 3 block of zoom 14 tiles over central Moscow.
+    engine.set_camera_position(55.7539, 37.6208, 14.2, 0.0, 0.0).expect("Moscow");
+    let stats = frame_with_tiles(&mut engine);
+    assert_eq!(stats.target_zoom, 14);
+    let tiles = stats.tile_stats;
+    assert!(tiles.resident >= stats.tiles, "every target is in, the ones the archive lacks as empty: {tiles:?}");
+    assert!(tiles.placements >= stats.tiles && tiles.draws > tiles.placements, "the placements and the ground's and roads' draws: {tiles:?}");
+
+    let pixels = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&pixels, 1080, 1920, "moscow-z14");
+    let differs = |pixel: &[u8]| pixel[..3].iter().zip(SKY).any(|(a, b)| a.abs_diff(b) > 2);
+    // The middle of the view lies in the fixtures' block: the ground covers it all.
+    let middle: Vec<&[u8]> = (700..1220).flat_map(|y| (300..780).map(move |x| (y * 1080 + x) * 4)).map(|at| &pixels[at..at + 4]).collect();
+    let covered = middle.iter().filter(|pixel| differs(pixel)).count();
+    assert!(covered == middle.len(), "{} of {} pixels in the middle are the sky", middle.len() - covered, middle.len());
+    // And it is a map, not one fill: many colours, the roads' among them.
+    let mut colours: Vec<[u8; 3]> = middle.iter().map(|pixel| [pixel[0] & 0xf0, pixel[1] & 0xf0, pixel[2] & 0xf0]).collect();
+    colours.sort_unstable();
+    colours.dedup();
+    assert!(colours.len() >= 6, "the ground, the water, the parks and the roads: {colours:?}");
+
+    // Panned east, the tiles in stay in and stand in while the new ones load.
+    engine.pan(-600.0, 0.0);
+    engine.end_pan();
+    let panned = validated_frame(&mut engine);
+    assert!(panned.tile_stats.placements > 0);
 }

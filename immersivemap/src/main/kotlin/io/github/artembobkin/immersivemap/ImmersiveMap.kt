@@ -3,10 +3,25 @@
 
 package io.github.artembobkin.immersivemap
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 
 /**
@@ -48,8 +63,17 @@ class ImmersiveMapState internal constructor() {
 fun rememberImmersiveMapState(): ImmersiveMapState = remember { ImmersiveMapState() }
 
 /**
- * The map. [onFrame] is called after every frame with the number of tiles it
- * drew: frames are drawn on demand, so it is quiet while nothing moves.
+ * The credit the map's data requires: the hosted archive's tiles are
+ * OpenStreetMap data, under the ODbL. The web's `ImmersiveMapTilesService.attribution`.
+ */
+private const val ATTRIBUTION_TEXT = "© OpenStreetMap"
+private const val ATTRIBUTION_URL = "https://www.openstreetmap.org/copyright"
+
+/**
+ * The map, with its data's credit in the bottom right corner, which opens
+ * the data's licence when tapped. [onFrame] is called after every frame with
+ * the number of tiles it drew: frames are drawn on demand, so it is quiet
+ * while nothing moves.
  */
 @Composable
 fun ImmersiveMap(
@@ -57,10 +81,23 @@ fun ImmersiveMap(
     state: ImmersiveMapState = rememberImmersiveMapState(),
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
-    AndroidView(
-        modifier = modifier,
-        factory = { context -> ImmersiveMapView(context).also(state::attach) },
-        update = { view -> view.onFrame = onFrame },
-        onRelease = { state.detach() },
-    )
+    val uriHandler = LocalUriHandler.current
+    Box(modifier) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { context -> ImmersiveMapView(context).also(state::attach) },
+            update = { view -> view.onFrame = onFrame },
+            onRelease = { state.detach() },
+        )
+        BasicText(
+            ATTRIBUTION_TEXT,
+            Modifier
+                .align(Alignment.BottomEnd)
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .background(Color(0xB3FFFFFF))
+                .clickable { uriHandler.openUri(ATTRIBUTION_URL) }
+                .padding(horizontal = 6.dp, vertical = 2.dp),
+            style = TextStyle(color = Color(0xFF333333), fontSize = 11.sp),
+        )
+    }
 }

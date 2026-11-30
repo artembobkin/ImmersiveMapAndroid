@@ -3,7 +3,7 @@ name = "immersive-map-engine"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "The ImmersiveMap engine for Android: the shared core's camera and tile coverage drawn with wgpu over Vulkan."
+description = "The ImmersiveMap engine for Android: the shared core's camera, tiles and style drawn with wgpu over Vulkan."
 
 [lib]
 # cdylib is the library the Android app loads, rlib the one the tests and a desktop host link.
@@ -15,6 +15,12 @@ map-camera = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c
 map-frame = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
 map-geo = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
 map-visibility = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
+map-style = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
+pmtiles = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
+tile-parse = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
+# The tiles' gzip, and their archive read over HTTP range requests.
+flate2 = "1.1"
+ureq = "3"
 wgpu = "30"
 log = "0.4"
 

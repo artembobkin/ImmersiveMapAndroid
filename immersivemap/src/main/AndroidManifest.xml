@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- The map's tiles are read from the hosted archive. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <!-- The engine draws with Vulkan 1.1, which every 64-bit device has from Android 10. -->
     <uses-feature
         android:name="android.hardware.vulkan.version"
