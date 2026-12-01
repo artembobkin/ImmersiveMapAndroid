@@ -32,6 +32,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 class ImmersiveMapState internal constructor() {
     private var view: ImmersiveMapView? = null
     private var pendingCamera: DoubleArray? = null
+    private var pendingNight: Boolean? = null
 
     /** Puts the camera at a latitude and longitude in degrees, the bearing and the pitch in radians. */
     fun setCameraPosition(latitude: Double, longitude: Double, zoom: Double, bearing: Double = 0.0, pitch: Double = 0.0) {
@@ -40,6 +41,19 @@ class ImmersiveMapState internal constructor() {
             pendingCamera = doubleArrayOf(latitude, longitude, zoom, bearing, pitch)
         } else {
             current.setCameraPosition(latitude, longitude, zoom, bearing, pitch)
+        }
+    }
+
+    /**
+     * Draws the map by night, or by day again (the built-in style's
+     * palettes). The map stays on screen while its tiles are made again.
+     */
+    fun setNight(night: Boolean) {
+        val current = view
+        if (current == null) {
+            pendingNight = night
+        } else {
+            current.setNight(night)
         }
     }
 
@@ -52,6 +66,8 @@ class ImmersiveMapState internal constructor() {
         this.view = view
         pendingCamera?.let { view.setCameraPosition(it[0], it[1], it[2], it[3], it[4]) }
         pendingCamera = null
+        pendingNight?.let(view::setNight)
+        pendingNight = null
     }
 
     internal fun detach() {

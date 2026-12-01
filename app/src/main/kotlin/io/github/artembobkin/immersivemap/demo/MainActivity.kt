@@ -19,6 +19,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -28,7 +29,7 @@ import androidx.compose.ui.unit.dp
 import io.github.artembobkin.immersivemap.ImmersiveMap
 import io.github.artembobkin.immersivemap.rememberImmersiveMapState
 
-/** The app the work in progress is run in: the map full screen, the frame's tile count and the tilt over it. */
+/** The app the work in progress is run in: the map full screen, with the frame's tile count, the tilt, a flight and night or day over it. */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -36,6 +37,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val map = rememberImmersiveMapState()
             var tiles by remember { mutableIntStateOf(0) }
+            var night by remember { mutableStateOf(false) }
             Box(Modifier.fillMaxSize()) {
                 ImmersiveMap(Modifier.fillMaxSize(), map, onFrame = { tiles = it })
                 Row(
@@ -52,6 +54,10 @@ class MainActivity : ComponentActivity() {
                     FilledTonalButton(onClick = { map.tiltBy(0.15) }) { Text("Tilt") }
                     FilledTonalButton(onClick = { map.tiltBy(-0.15) }) { Text("Level") }
                     FilledTonalButton(onClick = { map.setCameraPosition(40.7128, -74.0060, 14.0, 0.4, 1.0) }) { Text("New York") }
+                    FilledTonalButton(onClick = {
+                        night = !night
+                        map.setNight(night)
+                    }) { Text(if (night) "Day" else "Night") }
                 }
             }
         }

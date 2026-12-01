@@ -162,6 +162,17 @@ impl ImmersiveMapEngine {
         self.engine().cancel_animations();
     }
 
+    /// Draws the map by night, or by day again. The tiles on screen stay
+    /// until the ones in the new palette land: the view draws frames while
+    /// `is_loading` says so.
+    pub fn set_night(&self, night: bool) {
+        self.engine().set_night(night);
+    }
+
+    pub fn is_night(&self) -> bool {
+        self.engine().is_night()
+    }
+
     /// A tilt of the camera by an angle, radians.
     pub fn tilt(&self, delta: f64) {
         self.engine().tilt(delta);

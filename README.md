@@ -11,6 +11,7 @@ It shares its engine code with [ImmersiveMap Web](https://github.com/artembobkin
 This is the start of the port. What works:
 
 - The flat map: the tiles of a PMTiles archive, the hosted one by default, read over HTTP range requests and kept in a cache on disk, parsed on loader threads and drawn with ImmersiveMap Web's own shaders: the ground, the lines and the roads.
+- Day and night: the built-in style's two palettes (`ImmersiveMapState.setNight`). The map stays on screen while it changes palette.
 - The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 

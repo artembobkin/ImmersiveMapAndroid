@@ -48,6 +48,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** The camera to start at, kept until there is an engine to give it to. */
     private var pendingCamera: DoubleArray? = null
 
+    /** Whether the map is drawn by night: given to every engine the view makes. Render thread only. */
+    private var night = false
+
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         frameRequested = false
         engine?.let { engine ->
@@ -96,6 +99,18 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         requestFrame()
     }
 
+    /**
+     * Draws the map by night, or by day again. The map stays on screen
+     * while its tiles are made again in the other palette.
+     */
+    fun setNight(night: Boolean) {
+        render.post {
+            this.night = night
+            engine?.setNight(night)
+        }
+        requestFrame()
+    }
+
     /** Tilts the camera by an angle in radians, within the engine's range. */
     fun tiltBy(radians: Double) = command { it.tilt(radians) }
 
@@ -123,6 +138,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 engine?.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
                 pendingCamera = null
             }
+            // A new surface makes a new engine, by day: it takes the view's palette.
+            if (night) engine?.setNight(true)
         }
         requestFrame()
     }
