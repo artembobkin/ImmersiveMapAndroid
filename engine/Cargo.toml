@@ -23,7 +23,7 @@ uniffi = "0.33"
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The shared engine code (github.com/artembobkin/ImmersiveMapCore), pinned to a commit.
-map-render = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "18b552279120cf669747da11d10e44f1bff6eda5" }
+map-render = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "cab15df9182067fb083742f52777abf2bfbf7a85" }
 wgpu = "30"
 log = "0.4"
 # Only for the one call UniFFI cannot make: the native window of a Surface.
