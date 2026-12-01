@@ -3,6 +3,8 @@ agp = "9.5.2"
 kotlin = "2.4.21"
 composeBom = "2026.11.01"
 activityCompose = "1.13.0"
+jna = "5.17.0"
+androidxAnnotation = "1.9.1"
 
 [libraries]
 compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
@@ -10,6 +12,9 @@ compose-ui = { group = "androidx.compose.ui", name = "ui" }
 compose-foundation = { group = "androidx.compose.foundation", name = "foundation" }
 compose-material3 = { group = "androidx.compose.material3", name = "material3" }
 activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
+# The Kotlin binding UniFFI generates calls the engine through JNA, and marks its API levels.
+jna = { group = "net.java.dev.jna", name = "jna", version.ref = "jna" }
+androidx-annotation = { group = "androidx.annotation", name = "annotation", version.ref = "androidxAnnotation" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

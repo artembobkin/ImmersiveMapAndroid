@@ -3,37 +3,35 @@ name = "immersive-map-engine"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "The ImmersiveMap engine for Android: the shared core's camera, tiles and style drawn with wgpu over Vulkan."
+description = "The ImmersiveMap engine for Android: the core's native renderer (map-render) behind a binding UniFFI generates for the Kotlin library."
 
 [lib]
-# cdylib is the library the Android app loads, rlib the one the tests and a desktop host link.
+# cdylib is the library the Android app loads; the binding generator reads its interface from it.
 crate-type = ["cdylib", "rlib"]
 
+[[bin]]
+# The generator of the Kotlin binding, the same UniFFI as the library's: the Gradle build runs it.
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
 [dependencies]
-# The shared engine code (github.com/artembobkin/ImmersiveMapCore), pinned to a commit.
-map-camera = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
-map-frame = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
-map-geo = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
-map-visibility = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
-map-style = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
-pmtiles = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
-tile-parse = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "c20809d624c471f3d14a764e4938f76d7d9d4e73" }
-# The tiles' gzip, and their archive read over HTTP range requests.
-flate2 = "1.1"
-ureq = "3"
-wgpu = "30"
-log = "0.4"
+uniffi = "0.33"
 
 [target.'cfg(target_os = "android")'.dependencies]
+# The shared engine code (github.com/artembobkin/ImmersiveMapCore), pinned to a commit.
+map-render = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "66c1407f40e68fc455423aeada9d7e389ea92f27" }
+wgpu = "30"
+log = "0.4"
+# Only for the one call UniFFI cannot make: the native window of a Surface.
 jni = "0.21"
 ndk = "0.9"
+ndk-sys = "0.6"
 raw-window-handle = "0.6"
 android_logger = "0.15"
-pollster = "0.4"
-
-[dev-dependencies]
-# The web shaders' check reads their stages with the naga wgpu builds them with.
-naga = { version = "30", features = ["wgsl-in"] }
 pollster = "0.4"
 
 [profile.release]
@@ -41,4 +39,7 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = true
+# The symbols stay: UniFFI reads the binding's interface from them. The
+# Android build strips the library as it packages the app.
+strip = "debuginfo"
+

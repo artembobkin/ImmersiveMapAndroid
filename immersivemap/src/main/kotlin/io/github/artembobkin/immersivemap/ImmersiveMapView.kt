@@ -14,6 +14,8 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
+import io.github.artembobkin.immersivemap.engine.MapEngineException
 import java.util.concurrent.CountDownLatch
 import kotlin.math.PI
 import kotlin.math.abs
@@ -38,8 +40,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private val renderThread = HandlerThread("ImmersiveMapRender").apply { start() }
     private val render = Handler(renderThread.looper)
 
-    /** The engine's handle, 0 with no surface. Read and written on the render thread only. */
-    private var engine = 0L
+    /** The engine, null with no surface. Read and written on the render thread only. */
+    private var engine: ImmersiveMapEngine? = null
     private var frameRequested = false
     private val density = resources.displayMetrics.density
 
@@ -48,14 +50,14 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         frameRequested = false
-        if (engine != 0L) {
+        engine?.let { engine ->
             // An animation moves the camera to the frame's time, and asks for the next frame while it goes on.
-            val animating = NativeEngine.advanceAnimations(engine, frameTimeNanos / NANOS_PER_SECOND) != 0
-            val tiles = NativeEngine.render(engine)
+            val animating = engine.advanceAnimations(frameTimeNanos / NANOS_PER_SECOND)
+            val tiles = engine.render()
             onFrame?.let { listener -> post { listener(tiles) } }
             if (animating) {
                 requestFrame()
-            } else if (NativeEngine.isLoading(engine) != 0) {
+            } else if (engine.isLoading()) {
                 // Tiles are on their way: a frame a little later takes in the ones that landed.
                 requestFrame(LOADING_FRAME_DELAY_MILLIS)
             }
@@ -72,7 +74,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Asks for one frame at the first vsync [delayMillis] from now. */
     private fun requestFrame(delayMillis: Long) {
         render.post {
-            if (!frameRequested && engine != 0L) {
+            if (!frameRequested && engine != null) {
                 frameRequested = true
                 // The render thread's own choreographer: the frame is drawn on this thread.
                 Choreographer.getInstance().postFrameCallbackDelayed(frameCallback, delayMillis)
@@ -84,21 +86,22 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     fun setCameraPosition(latitude: Double, longitude: Double, zoom: Double, bearing: Double = 0.0, pitch: Double = 0.0) {
         val camera = doubleArrayOf(latitude, longitude, zoom, bearing, pitch)
         render.post {
-            if (engine == 0L) {
+            val engine = engine
+            if (engine == null) {
                 pendingCamera = camera
             } else {
-                NativeEngine.setCameraPosition(engine, camera[0], camera[1], camera[2], camera[3], camera[4])
+                engine.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
             }
         }
         requestFrame()
     }
 
     /** Tilts the camera by an angle in radians, within the engine's range. */
-    fun tiltBy(radians: Double) = command { NativeEngine.tilt(it, radians) }
+    fun tiltBy(radians: Double) = command { it.tilt(radians) }
 
     /** Runs a call on the render thread against the engine, when there is one, and asks for a frame. */
-    private fun command(call: (Long) -> Unit) {
-        render.post { if (engine != 0L) call(engine) }
+    private fun command(call: (ImmersiveMapEngine) -> Unit) {
+        render.post { engine?.let(call) }
         requestFrame()
     }
 
@@ -108,9 +111,16 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val surface = holder.surface
         val (width, height) = holder.surfaceFrame.let { it.width() to it.height() }
         render.post {
-            engine = NativeEngine.create(surface, context.cacheDir.absolutePath, width, height, density)
+            // The engine takes over the window's reference, and releases it even when it cannot be made.
+            val window = NativeWindows.acquire(surface)
+            engine = try {
+                if (window == 0L) null else ImmersiveMapEngine(window, context.cacheDir.absolutePath, width, height, density)
+            } catch (error: MapEngineException) {
+                // The engine logged why; the view stays empty.
+                null
+            }
             pendingCamera?.let { camera ->
-                if (engine != 0L) NativeEngine.setCameraPosition(engine, camera[0], camera[1], camera[2], camera[3], camera[4])
+                engine?.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
                 pendingCamera = null
             }
         }
@@ -118,7 +128,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        command { NativeEngine.resize(it, width, height) }
+        command { it.resize(width, height) }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -127,10 +137,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         render.post {
             Choreographer.getInstance().removeFrameCallback(frameCallback)
             frameRequested = false
-            if (engine != 0L) {
-                NativeEngine.destroy(engine)
-                engine = 0L
-            }
+            engine?.close()
+            engine = null
             done.countDown()
         }
         done.await()
@@ -154,7 +162,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             if (event.actionMasked == MotionEvent.ACTION_UP && !scrolledSinceDown) {
                 val (x, y) = event.x / density.toDouble() to event.y / density.toDouble()
                 val now = System.nanoTime() / NANOS_PER_SECOND
-                command { NativeEngine.doubleTapZoom(it, x, y, now) }
+                command { it.doubleTapZoom(x, y, now) }
             }
             return true
         }
@@ -165,7 +173,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             if (current.pointerCount >= 2 && tiltPhase != null && tiltPhase != TiltPhase.REJECTED) return true
             // The distances are from the current event back to the last: the finger's move is their negative.
             val (deltaX, deltaY) = -distanceX / density.toDouble() to -distanceY / density.toDouble()
-            command { NativeEngine.pan(it, deltaX, deltaY) }
+            command { it.pan(deltaX, deltaY) }
             return true
         }
     })
@@ -174,7 +182,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         override fun onScale(detector: ScaleGestureDetector): Boolean {
             val scale = detector.scaleFactor.toDouble()
             val (focusX, focusY) = detector.focusX / density.toDouble() to detector.focusY / density.toDouble()
-            command { NativeEngine.zoomAbout(it, scale, focusX, focusY) }
+            command { it.zoomAbout(scale, focusX, focusY) }
             return true
         }
     })
@@ -191,13 +199,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         // A touch takes the camera from its animation, where it is.
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) command { NativeEngine.cancelAnimations(it) }
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) command { it.cancelAnimations() }
         tilt(event)
         pinch.onTouchEvent(event)
         drag.onTouchEvent(event)
         turn(event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            command { NativeEngine.endPan(it) }
+            command { it.endPan() }
         }
         return true
     }
@@ -222,10 +230,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             // screen (the core's RenderCamera::pose): the map turns with them.
             val pending = pendingTurn
             if (pending == null) {
-                if (delta != 0.0) command { NativeEngine.rotateByGesture(it, delta) }
+                if (delta != 0.0) command { it.rotateByGesture(delta) }
             } else if (abs(pending + delta) >= ROTATION_SLOP) {
                 pendingTurn = null
-                command { NativeEngine.rotateByGesture(it, pending + delta) }
+                command { it.rotateByGesture(pending + delta) }
             } else {
                 pendingTurn = pending + delta
             }
@@ -303,7 +311,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val translationY = tiltTranslationY
         tiltTranslationX = 0.0
         tiltTranslationY = 0.0
-        if (translationY != 0.0) command { NativeEngine.tiltByDrag(it, translationY) }
+        if (translationY != 0.0) command { it.tiltByDrag(translationY) }
     }
 
     private companion object {

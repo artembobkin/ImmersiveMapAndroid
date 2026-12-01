@@ -10,19 +10,19 @@ It shares its engine code with [ImmersiveMap Web](https://github.com/artembobkin
 
 This is the start of the port. What works:
 
-- The camera of the shared core: drag, pinch about a point, two-finger turn, tilt, the zoom and pitch ranges.
-- The frame's view of the shared core, in one call a frame: presentation, render camera, tile coverage with its ring rules.
-- A renderer that draws the coverage itself, each tile a square coloured by its zoom, so the bands the map will be drawn in can be seen and moved through.
+- The flat map: the tiles of a PMTiles archive, the hosted one by default, read over HTTP range requests and kept in a cache on disk, parsed on loader threads and drawn with ImmersiveMap Web's own shaders: the ground, the lines and the roads.
+- The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 
-What is not there yet: loading tiles and drawing their contents, labels, the globe (the map is the plane at every zoom), buildings, the relief, everything else the other ports draw.
+What is not there yet: the far rings' raster ground, labels, the globe (the map is the plane at every zoom), buildings, the relief, shadows and fog, everything else the other ports draw.
 
-It has been built and its engine tested on a Mac. It has not been run on an Android device or emulator yet.
+It runs on a Lenovo TB373FU (Mali-G615, Android 16).
 
 ## Layout
 
-- `engine/`: the engine, a Rust crate. `src/engine.rs` is free of the platform: it draws into any wgpu surface, or into a texture, so it is tested on the machine it is written on. `src/android.rs` is the JNI binding.
-- `immersivemap/`: the Android library. `ImmersiveMapView` owns the `Surface`, the render thread and the gestures, and `ImmersiveMap` is its Compose entry. Its build compiles the engine with cargo-ndk.
+- The renderer is ImmersiveMapCore's `map-render`, a git dependency pinned to a commit in `engine/Cargo.toml`: the tiles, the frame and the drawing, free of the platform and tested there, on the host and on a device.
+- `engine/`: the binding, a Rust crate built as the library the app loads. `src/android.rs` exports `ImmersiveMapEngine` through [UniFFI](https://mozilla.github.io/uniffi-rs/), and one hand-written JNI call that UniFFI cannot make: the native window of a `Surface`.
+- `immersivemap/`: the Android library. Its build compiles the engine with cargo-ndk and generates the Kotlin binding with UniFFI (`engine/uniffi.toml`). `ImmersiveMapView` owns the `Surface`, the render thread and the gestures, and `ImmersiveMap` is its Compose entry.
 - `app/`: the app the work in progress is run in.
 
 ## Building
@@ -46,16 +46,19 @@ Then:
 
 Android Studio opens the project as it is.
 
-## Testing the engine
+## Testing
 
-The engine's tests draw frames to a texture on the host's GPU, inside a validation scope, and drive the gestures:
+The renderer's tests are ImmersiveMapCore's: they draw frames to a texture on the host's GPU, build every shader into pipelines, drive the gestures, and run on a device too (`scripts/test-android.sh` there). Here:
 
 ```sh
 cd engine
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo ndk -t arm64-v8a clippy -- -D warnings      # the Android binding, with ANDROID_NDK_HOME set
+cargo clippy --all-targets --features bindgen -- -D warnings
+cargo ndk -t arm64-v8a clippy -- -D warnings      # the binding, with ANDROID_NDK_HOME set
+cd ..
+./gradlew :app:assembleDebug                      # the engine, the Kotlin binding, the library and the app
 ```
+
+Then run the app on a device and use the map.
 
 ## Using it
 

@@ -7,6 +7,7 @@ plugins {
 val engineAbis = listOf("arm64-v8a", "x86_64")
 val engineDirectory = rootProject.layout.projectDirectory.dir("engine")
 val engineLibraries = layout.buildDirectory.dir("engine/jniLibs")
+val engineBinding = layout.buildDirectory.dir("generated/uniffi/kotlin")
 
 android {
     namespace = "io.github.artembobkin.immersivemap"
@@ -32,6 +33,7 @@ android {
     sourceSets {
         getByName("main") {
             jniLibs.directories.add(engineLibraries.get().asFile.path)
+            kotlin.directories.add(engineBinding.get().asFile.path)
         }
     }
 }
@@ -39,6 +41,10 @@ android {
 // The engine is Rust (`engine/`), built for Android by cargo-ndk into the
 // library's native libraries. `cargo install cargo-ndk` and the Rust targets
 // of `engineAbis` are needed once (README.md).
+// Gradle's daemon does not always inherit a shell's PATH: cargo is looked for where rustup puts it too.
+val cargoPath = System.getProperty("user.home").let { home ->
+    listOf("$home/.cargo/bin", "/opt/homebrew/opt/rustup/bin", System.getenv("PATH")).joinToString(":")
+}
 val buildEngine = tasks.register<Exec>("buildEngine") {
     description = "Builds the Rust engine for Android with cargo-ndk."
     group = "build"
@@ -47,9 +53,7 @@ val buildEngine = tasks.register<Exec>("buildEngine") {
     inputs.file(engineDirectory.file("Cargo.toml"))
     inputs.file(engineDirectory.file("Cargo.lock"))
     outputs.dir(engineLibraries)
-    // Gradle's daemon does not always inherit a shell's PATH: cargo is looked for where rustup puts it too.
-    val home = System.getProperty("user.home")
-    environment("PATH", listOf("$home/.cargo/bin", "/opt/homebrew/opt/rustup/bin", System.getenv("PATH")).joinToString(":"))
+    environment("PATH", cargoPath)
     val ndkDirectory = androidComponents.sdkComponents.ndkDirectory
     doFirst {
         environment("ANDROID_NDK_HOME", ndkDirectory.get().asFile.absolutePath)
@@ -60,12 +64,37 @@ val buildEngine = tasks.register<Exec>("buildEngine") {
     )
 }
 
-tasks.named("preBuild") {
+// The Kotlin binding, which UniFFI generates from the built engine's
+// interface (`engine/uniffi.toml` names its package), with the UniFFI the
+// engine is built with.
+val generateEngineBinding = tasks.register<Exec>("generateEngineBinding") {
+    description = "Generates the engine's Kotlin binding with UniFFI."
+    group = "build"
     dependsOn(buildEngine)
+    workingDir = engineDirectory.asFile
+    val library = engineLibraries.map { it.file("${engineAbis.first()}/libimmersive_map_engine.so") }
+    inputs.file(library)
+    inputs.file(engineDirectory.file("uniffi.toml"))
+    outputs.dir(engineBinding)
+    environment("PATH", cargoPath)
+    doFirst {
+        delete(engineBinding)
+    }
+    commandLine(
+        "cargo", "run", "--quiet", "--features", "bindgen", "--bin", "uniffi-bindgen", "--",
+        "generate", "--library", library.get().asFile.path, "--language", "kotlin",
+        "--out-dir", engineBinding.get().asFile.path, "--no-format",
+    )
+}
+
+tasks.named("preBuild") {
+    dependsOn(generateEngineBinding)
 }
 
 dependencies {
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)
     implementation(libs.compose.foundation)
+    implementation(libs.jna) { artifact { type = "aar" } }
+    implementation(libs.androidx.annotation)
 }
