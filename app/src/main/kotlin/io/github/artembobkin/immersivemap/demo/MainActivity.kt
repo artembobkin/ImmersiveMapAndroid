@@ -29,7 +29,7 @@ import androidx.compose.ui.unit.dp
 import io.github.artembobkin.immersivemap.ImmersiveMap
 import io.github.artembobkin.immersivemap.rememberImmersiveMapState
 
-/** The app the work in progress is run in: the map full screen, with the frame's tile count, the tilt, a flight and night or day over it. */
+/** The app the work in progress is run in: the map full screen, with the frame's tile count, the tilt, New York, the globe and night or day over it. */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -54,6 +54,7 @@ class MainActivity : ComponentActivity() {
                     FilledTonalButton(onClick = { map.tiltBy(0.15) }) { Text("Tilt") }
                     FilledTonalButton(onClick = { map.tiltBy(-0.15) }) { Text("Level") }
                     FilledTonalButton(onClick = { map.setCameraPosition(40.7128, -74.0060, 14.0, 0.4, 1.0) }) { Text("New York") }
+                    FilledTonalButton(onClick = { map.setCameraPosition(48.0, 10.0, 2.0) }) { Text("Globe") }
                     FilledTonalButton(onClick = {
                         night = !night
                         map.setNight(night)
