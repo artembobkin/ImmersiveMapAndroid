@@ -152,8 +152,17 @@ impl ImmersiveMapEngine {
         self.engine().pan(delta_x, delta_y);
     }
 
+    /// The drag ended with no fling: a cancelled touch, or a second finger.
     pub fn end_pan(&self) {
         self.engine().end_pan();
+    }
+
+    /// The drag ended with the finger moving at a velocity, points per
+    /// second, at `now`, seconds: on the globe a fast enough release keeps it
+    /// turning, slowing to a stop. True when it does: the view draws while
+    /// `advance_animations` says so.
+    pub fn end_pan_with_velocity(&self, velocity_x: f64, velocity_y: f64, now: f64) -> bool {
+        self.engine().end_pan_with_velocity(velocity_x, velocity_y, now)
     }
 
     /// A pinch by `scale` about a point of the view, in points from its top left.
@@ -176,12 +185,12 @@ impl ImmersiveMapEngine {
         self.engine().double_tap_zoom(x, y, now);
     }
 
-    /// Moves the camera's animation to `now`, seconds. True while it goes on.
+    /// Moves the camera's animations, the fling's inertia and the double tap's flight, to `now`, seconds. True while one goes on.
     pub fn advance_animations(&self, now: f64) -> bool {
         self.engine().advance_animations(now)
     }
 
-    /// Stops the camera's animation where it is.
+    /// Stops the camera's animations where they are.
     pub fn cancel_animations(&self) {
         self.engine().cancel_animations();
     }

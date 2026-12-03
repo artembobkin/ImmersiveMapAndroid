@@ -14,6 +14,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.VelocityTracker
 import io.github.artembobkin.immersivemap.engine.EngineOverview
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
@@ -236,6 +237,12 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Whether the finger down now has dragged the map: its release is no tap. */
     private var scrolledSinceDown = false
 
+    /** The drag's velocity, from the first finger down to the last one up. */
+    private var velocity: VelocityTracker? = null
+
+    /** Whether a second finger came down since the first: its release is no fling. */
+    private var secondFingerSinceDown = false
+
     /** The angle of the line between the first two pointers, null with fewer than two. */
     private var twoFingerAngle: Double? = null
 
@@ -245,15 +252,41 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         // A touch takes the camera from its animation, where it is.
-        if (event.actionMasked == MotionEvent.ACTION_DOWN) command { it.cancelAnimations() }
+        if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+            command { it.cancelAnimations() }
+            velocity?.recycle()
+            velocity = VelocityTracker.obtain()
+            secondFingerSinceDown = false
+        }
+        if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) secondFingerSinceDown = true
+        velocity?.addMovement(event)
         tilt(event)
         pinch.onTouchEvent(event)
         drag.onTouchEvent(event)
         turn(event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            command { it.endPan() }
+            endDrag(event.actionMasked == MotionEvent.ACTION_UP)
         }
         return true
+    }
+
+    /**
+     * The last finger is up. A one-finger drag released while moving hands
+     * its velocity to the engine, which keeps the globe turning, as on the
+     * web; a cancelled touch, a tap or a gesture that had two fingers just ends.
+     */
+    private fun endDrag(released: Boolean) {
+        val tracker = velocity
+        velocity = null
+        if (released && scrolledSinceDown && !secondFingerSinceDown && tracker != null) {
+            tracker.computeCurrentVelocity(MILLIS_PER_SECOND)
+            val (velocityX, velocityY) = tracker.xVelocity / density.toDouble() to tracker.yVelocity / density.toDouble()
+            val now = System.nanoTime() / NANOS_PER_SECOND
+            command { it.endPanWithVelocity(velocityX, velocityY, now) }
+        } else {
+            command { it.endPan() }
+        }
+        tracker?.recycle()
     }
 
     /**
@@ -368,6 +401,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         const val ROTATION_SLOP = 0.06
 
         const val NANOS_PER_SECOND = 1.0e9
+
+        /** `VelocityTracker.computeCurrentVelocity`'s unit: per second. */
+        private const val MILLIS_PER_SECOND = 1000
 
         /** How long after a frame the next one comes while tiles are on their way. */
         const val LOADING_FRAME_DELAY_MILLIS = 50L
