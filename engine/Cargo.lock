@@ -782,12 +782,12 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "map-assets"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 
 [[package]]
 name = "map-camera"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 dependencies = [
  "map-geo",
 ]
@@ -795,7 +795,7 @@ dependencies = [
 [[package]]
 name = "map-frame"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 dependencies = [
  "map-camera",
  "map-geo",
@@ -805,12 +805,12 @@ dependencies = [
 [[package]]
 name = "map-geo"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 
 [[package]]
 name = "map-render"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 dependencies = [
  "flate2",
  "log",
@@ -829,12 +829,12 @@ dependencies = [
 [[package]]
 name = "map-shaders"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 
 [[package]]
 name = "map-style"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 dependencies = [
  "mvt",
  "serde",
@@ -843,7 +843,7 @@ dependencies = [
 [[package]]
 name = "map-visibility"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 dependencies = [
  "map-geo",
 ]
@@ -873,7 +873,7 @@ dependencies = [
 [[package]]
 name = "mvt"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 
 [[package]]
 name = "naga"
@@ -1130,7 +1130,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "pmtiles"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 
 [[package]]
 name = "pollster"
@@ -1568,7 +1568,7 @@ dependencies = [
 [[package]]
 name = "text-layout"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 dependencies = [
  "map-style",
  "serde",
@@ -1628,12 +1628,12 @@ dependencies = [
 [[package]]
 name = "tile-flattening"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 
 [[package]]
 name = "tile-parse"
 version = "0.1.0"
-source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a30b2b8f992d6923bb5e1b2626b7a3657104b868#a30b2b8f992d6923bb5e1b2626b7a3657104b868"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=852caa4eea8151a53277364420d7b8b2c3de376b#852caa4eea8151a53277364420d7b8b2c3de376b"
 dependencies = [
  "earcut",
  "map-style",

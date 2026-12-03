@@ -28,11 +28,11 @@ assets = ["dep:map-assets"]
 [dependencies]
 uniffi = "0.33"
 # The files of the core the app ships, for engine-assets alone: the library is handed their bytes.
-map-assets = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "a30b2b8f992d6923bb5e1b2626b7a3657104b868", optional = true }
+map-assets = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "852caa4eea8151a53277364420d7b8b2c3de376b", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The shared engine code (github.com/artembobkin/ImmersiveMapCore), pinned to a commit.
-map-render = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "a30b2b8f992d6923bb5e1b2626b7a3657104b868" }
+map-render = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "852caa4eea8151a53277364420d7b8b2c3de376b" }
 wgpu = "30"
 log = "0.4"
 # Only for the one call UniFFI cannot make: the native window of a Surface.
