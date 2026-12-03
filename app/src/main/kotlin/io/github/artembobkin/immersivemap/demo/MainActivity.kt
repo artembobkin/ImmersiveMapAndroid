@@ -14,6 +14,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Text
@@ -25,11 +27,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import io.github.artembobkin.immersivemap.ImmersiveMap
+import io.github.artembobkin.immersivemap.ImmersiveMapNotices
 import io.github.artembobkin.immersivemap.rememberImmersiveMapState
 
-/** The app the work in progress is run in: the map full screen, with the frame's tile count, the tilt, New York, the globe and night or day over it. */
+/**
+ * The app the work in progress is run in: the map full screen, with the
+ * frame's tile count, the tilt, New York, the globe, night or day, and the
+ * open source notices over it.
+ */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -38,6 +48,7 @@ class MainActivity : ComponentActivity() {
             val map = rememberImmersiveMapState()
             var tiles by remember { mutableIntStateOf(0) }
             var night by remember { mutableStateOf(false) }
+            var notices by remember { mutableStateOf(false) }
             Box(Modifier.fillMaxSize()) {
                 ImmersiveMap(Modifier.fillMaxSize(), map, onFrame = { tiles = it })
                 Row(
@@ -59,8 +70,33 @@ class MainActivity : ComponentActivity() {
                         night = !night
                         map.setNight(night)
                     }) { Text(if (night) "Day" else "Night") }
+                    FilledTonalButton(onClick = { notices = true }) { Text("Notices") }
                 }
+                if (notices) Notices(onClose = { notices = false })
             }
         }
+    }
+}
+
+/** The library's open source notices, full screen, a line at a time (they are long), closed by the button at the top. */
+@androidx.compose.runtime.Composable
+private fun Notices(onClose: () -> Unit) {
+    val context = LocalContext.current
+    val lines = remember { ImmersiveMapNotices.text(context).lines() }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(Color.White)
+            .safeDrawingPadding()
+            .padding(16.dp),
+    ) {
+        LazyColumn(
+            Modifier
+                .fillMaxSize()
+                .padding(top = 56.dp),
+        ) {
+            items(lines) { line -> Text(line, fontFamily = FontFamily.Monospace, fontSize = 11.sp) }
+        }
+        FilledTonalButton(onClick = onClose, Modifier.align(Alignment.TopEnd)) { Text("Close") }
     }
 }

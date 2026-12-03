@@ -14,7 +14,10 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -79,34 +82,52 @@ class ImmersiveMapState internal constructor() {
 fun rememberImmersiveMapState(): ImmersiveMapState = remember { ImmersiveMapState() }
 
 /**
- * The credit the map's data requires: the hosted archive's tiles are
- * OpenStreetMap data, under the ODbL. The web's `ImmersiveMapTilesService.attribution`.
+ * Where a tap on the credits leads: the licence of the map's tiles,
+ * OpenStreetMap data under the ODbL (the web's `ImmersiveMapTilesService.attribution`).
  */
-private const val ATTRIBUTION_TEXT = "© OpenStreetMap"
 private const val ATTRIBUTION_URL = "https://www.openstreetmap.org/copyright"
 
+/** The credits' separator on the line, as the web's badge. */
+private const val CREDIT_SEPARATOR = " · "
+
 /**
- * The map, with its data's credit in the bottom right corner, which opens
- * the data's licence when tapped. [onFrame] is called after every frame with
- * the number of tiles it drew: frames are drawn on demand, so it is quiet
- * while nothing moves.
+ * The map, with its data's credits in the bottom right corner, which open
+ * the tiles' licence when tapped. The engine says which credits show at the
+ * zoom: the tiles' OpenStreetMap credit always, the overview's biomes below
+ * [ImmersiveMapOverview.creditMaximumZoom]. [onFrame] is called after every
+ * frame with the number of tiles it drew: frames are drawn on demand, so it
+ * is quiet while nothing moves.
+ *
+ * [overview] is read when the map's engine is made: when it first shows,
+ * and each time its surface comes back.
  */
 @Composable
 fun ImmersiveMap(
     modifier: Modifier = Modifier,
     state: ImmersiveMapState = rememberImmersiveMapState(),
+    overview: ImmersiveMapOverview = ImmersiveMapOverview(),
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
+    var credits by remember { mutableStateOf(emptyList<String>()) }
     Box(modifier) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
-            factory = { context -> ImmersiveMapView(context).also(state::attach) },
-            update = { view -> view.onFrame = onFrame },
+            factory = { context ->
+                ImmersiveMapView(context).also { view ->
+                    view.overview = overview
+                    view.onCredits = { credits = it }
+                    state.attach(view)
+                }
+            },
+            update = { view ->
+                view.onFrame = onFrame
+                view.overview = overview
+            },
             onRelease = { state.detach() },
         )
-        BasicText(
-            ATTRIBUTION_TEXT,
+        if (credits.isNotEmpty()) BasicText(
+            credits.joinToString(CREDIT_SEPARATOR),
             Modifier
                 .align(Alignment.BottomEnd)
                 .windowInsetsPadding(WindowInsets.safeDrawing)

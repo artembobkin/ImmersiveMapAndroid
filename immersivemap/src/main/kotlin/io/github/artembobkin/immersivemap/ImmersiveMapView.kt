@@ -14,6 +14,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import io.github.artembobkin.immersivemap.engine.EngineOverview
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
 import java.util.concurrent.CountDownLatch
@@ -37,6 +38,21 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Called on the main thread after a frame, with the number of tiles it drew. */
     var onFrame: ((tiles: Int) -> Unit)? = null
 
+    /**
+     * Called on the main thread when the credits of the map's data change,
+     * with the ones to show now, in order: the line along the map's edge.
+     * A credit comes and goes with the zoom.
+     */
+    var onCredits: ((credits: List<String>) -> Unit)? = null
+
+    /**
+     * The overview of the globe laid into the tiles, and its credit. Read
+     * when the view makes its engine: when the map first shows, and each
+     * time its surface comes back.
+     */
+    @Volatile
+    var overview: ImmersiveMapOverview = ImmersiveMapOverview()
+
     private val renderThread = HandlerThread("ImmersiveMapRender").apply { start() }
     private val render = Handler(renderThread.looper)
 
@@ -51,6 +67,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Whether the map is drawn by night: given to every engine the view makes. Render thread only. */
     private var night = false
 
+    /** The credits last handed to [onCredits]. Render thread only. */
+    private var credits: List<String>? = null
+
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         frameRequested = false
         engine?.let { engine ->
@@ -58,6 +77,11 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             val animating = engine.advanceAnimations(frameTimeNanos / NANOS_PER_SECOND)
             val tiles = engine.render()
             onFrame?.let { listener -> post { listener(tiles) } }
+            val now = engine.visibleCredits()
+            if (now != credits) {
+                credits = now
+                post { onCredits?.invoke(now) }
+            }
             if (animating) {
                 requestFrame()
             } else if (engine.isLoading()) {
@@ -128,8 +152,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         render.post {
             // The engine takes over the window's reference, and releases it even when it cannot be made.
             val window = NativeWindows.acquire(surface)
+            val overview = overview
+            // The archive is read once a process, and not at all with the overview off.
+            val archive = if (overview.isEnabled) OverviewArchive.read(context) else null
+            val settings = EngineOverview(archive, overview.isEnabled, overview.creditMaximumZoom)
+            credits = null
             engine = try {
-                if (window == 0L) null else ImmersiveMapEngine(window, context.cacheDir.absolutePath, width, height, density)
+                if (window == 0L) null else ImmersiveMapEngine(window, context.cacheDir.absolutePath, width, height, density, settings)
             } catch (error: MapEngineException) {
                 // The engine logged why; the view stays empty.
                 null

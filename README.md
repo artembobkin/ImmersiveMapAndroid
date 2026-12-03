@@ -11,11 +11,13 @@ It shares its engine code with [ImmersiveMap Web](https://github.com/artembobkin
 This is the start of the port. What works:
 
 - The flat map: the tiles of a PMTiles archive, the hosted one by default, read over HTTP range requests and kept in a cache on disk, parsed on loader threads and drawn with ImmersiveMap Web's own shaders: the ground, the lines and the roads.
+- The globe at low zoom, lit by the sun, with its polar caps, unrolling into the plane between zoom 6 and 7.
+- The overview of the globe: the biomes, lakes and roads ImmersiveMapCore ships (`map-assets`), laid into the tiles of zooms 0 to 7, as on the web and iOS (`ImmersiveMapOverview`). Its credit, "Biomes © RESOLVE, CC BY 4.0", shows beside the tiles' below zoom 8.
 - Day and night: the built-in style's two palettes (`ImmersiveMapState.setNight`). The map stays on screen while it changes palette.
 - The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 
-What is not there yet: the far rings' raster ground, labels, the globe (the map is the plane at every zoom), buildings, the relief, shadows and fog, everything else the other ports draw.
+What is not there yet: the stars and the air around the globe, the far rings' raster ground, labels, buildings, the relief, shadows and fog, everything else the other ports draw.
 
 It runs on a Lenovo TB373FU (Mali-G615, Android 16).
 
@@ -23,7 +25,7 @@ It runs on a Lenovo TB373FU (Mali-G615, Android 16).
 
 - The renderer is ImmersiveMapCore's `map-render`, a git dependency pinned to a commit in `engine/Cargo.toml`: the tiles, the frame and the drawing, free of the platform and tested there, on the host and on a device.
 - `engine/`: the binding, a Rust crate built as the library the app loads. `src/android.rs` exports `ImmersiveMapEngine` through [UniFFI](https://mozilla.github.io/uniffi-rs/), and one hand-written JNI call that UniFFI cannot make: the native window of a `Surface`.
-- `immersivemap/`: the Android library. Its build compiles the engine with cargo-ndk and generates the Kotlin binding with UniFFI (`engine/uniffi.toml`). `ImmersiveMapView` owns the `Surface`, the render thread and the gestures, and `ImmersiveMap` is its Compose entry.
+- `immersivemap/`: the Android library. Its build compiles the engine with cargo-ndk, generates the Kotlin binding with UniFFI (`engine/uniffi.toml`), writes the core's assets into the library's (`engine/engine-assets.rs`: the overview archive, from the pinned core), and writes the open source notices from Cargo's list of the crates the engine links and their licence files (`notices-header.txt` opens them). `ImmersiveMapView` owns the `Surface`, the render thread and the gestures, and `ImmersiveMap` is its Compose entry.
 - `app/`: the app the work in progress is run in.
 
 ## Building
@@ -53,7 +55,7 @@ The renderer's tests are ImmersiveMapCore's: they draw frames to a texture on th
 
 ```sh
 cd engine
-cargo clippy --all-targets --features bindgen -- -D warnings
+cargo clippy --all-targets --features bindgen,assets -- -D warnings
 cargo ndk -t arm64-v8a clippy -- -D warnings      # the binding, with ANDROID_NDK_HOME set
 cd ..
 ./gradlew :app:assembleDebug                      # the engine, the Kotlin binding, the library and the app
@@ -69,6 +71,10 @@ ImmersiveMap(Modifier.fillMaxSize(), map)
 // Latitude and longitude in degrees, the bearing and the pitch in radians.
 map.setCameraPosition(40.7128, -74.0060, zoom = 14.0, bearing = 0.4, pitch = 1.0)
 ```
+
+The overview of the globe is on by default, its credit shown up to zoom 8: `ImmersiveMap(Modifier.fillMaxSize(), map, overview = ImmersiveMapOverview(isEnabled = true, creditMaximumZoom = 8.0))`. The archive adds 5.5 MB to the app, once whatever its ABIs.
+
+The library's open source notices (the map's data, the Java and Kotlin dependencies, and every Rust crate of the engine with its licence) are `ImmersiveMapNotices.text(context)`, for an app's licences screen. The demo app shows them under Notices.
 
 Android 10 (API 29) and newer, 64-bit devices.
 

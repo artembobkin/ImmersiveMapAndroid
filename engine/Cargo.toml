@@ -15,15 +15,24 @@ name = "uniffi-bindgen"
 path = "uniffi-bindgen.rs"
 required-features = ["bindgen"]
 
+[[bin]]
+# Writes the core's assets the app ships (the overview archive) where the Gradle build packages them.
+name = "engine-assets"
+path = "engine-assets.rs"
+required-features = ["assets"]
+
 [features]
 bindgen = ["uniffi/cli"]
+assets = ["dep:map-assets"]
 
 [dependencies]
 uniffi = "0.33"
+# The files of the core the app ships, for engine-assets alone: the library is handed their bytes.
+map-assets = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "b9641163e9cd8cbd9f5e3e60e04d1dbe12c47e15", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The shared engine code (github.com/artembobkin/ImmersiveMapCore), pinned to a commit.
-map-render = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "cab15df9182067fb083742f52777abf2bfbf7a85" }
+map-render = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "b9641163e9cd8cbd9f5e3e60e04d1dbe12c47e15" }
 wgpu = "30"
 log = "0.4"
 # Only for the one call UniFFI cannot make: the native window of a Surface.

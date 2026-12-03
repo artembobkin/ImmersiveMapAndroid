@@ -8,6 +8,8 @@ val engineAbis = listOf("arm64-v8a", "x86_64")
 val engineDirectory = rootProject.layout.projectDirectory.dir("engine")
 val engineLibraries = layout.buildDirectory.dir("engine/jniLibs")
 val engineBinding = layout.buildDirectory.dir("generated/uniffi/kotlin")
+val engineAssets = layout.buildDirectory.dir("generated/engine/assets")
+val engineMetadata = layout.buildDirectory.file("engine/metadata.json")
 
 android {
     namespace = "io.github.artembobkin.immersivemap"
@@ -34,6 +36,7 @@ android {
         getByName("main") {
             jniLibs.directories.add(engineLibraries.get().asFile.path)
             kotlin.directories.add(engineBinding.get().asFile.path)
+            assets.directories.add(engineAssets.get().asFile.path)
         }
     }
 }
@@ -87,8 +90,62 @@ val generateEngineBinding = tasks.register<Exec>("generateEngineBinding") {
     )
 }
 
+// The core's assets the app ships (the overview archive of the globe),
+// written from the core the engine is pinned to (`map-assets`).
+val writeEngineAssets = tasks.register<Exec>("writeEngineAssets") {
+    description = "Writes the core's assets (the overview archive) into the library's assets."
+    group = "build"
+    workingDir = engineDirectory.asFile
+    inputs.file(engineDirectory.file("Cargo.toml"))
+    inputs.file(engineDirectory.file("Cargo.lock"))
+    inputs.file(engineDirectory.file("engine-assets.rs"))
+    outputs.file(engineAssets.map { it.file("immersivemap/overview.pmtiles") })
+    environment("PATH", cargoPath)
+    commandLine(
+        "cargo", "run", "--quiet", "--locked", "--features", "assets", "--bin", "engine-assets", "--",
+        engineAssets.get().dir("immersivemap").asFile.path,
+    )
+}
+
+// The engine's Rust crates as Cargo resolves them for the device: what the
+// open source notices list.
+val readEngineMetadata = tasks.register<Exec>("readEngineMetadata") {
+    description = "Reads the engine's dependencies from Cargo."
+    group = "build"
+    workingDir = engineDirectory.asFile
+    inputs.file(engineDirectory.file("Cargo.toml"))
+    inputs.file(engineDirectory.file("Cargo.lock"))
+    outputs.file(engineMetadata)
+    environment("PATH", cargoPath)
+    val output = engineMetadata.get().asFile
+    doFirst {
+        output.parentFile.mkdirs()
+        standardOutput = output.outputStream()
+    }
+    commandLine("cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", "aarch64-linux-android")
+}
+
+// The open source notices the library ships (`ImmersiveMapNotices`): the
+// map's data, the Java and Kotlin dependencies, and every Rust crate the
+// engine links, with its licence, its source and its licence files' text.
+val writeEngineNotices = tasks.register("writeEngineNotices") {
+    description = "Writes the open source notices of the library and its engine."
+    group = "build"
+    dependsOn(readEngineMetadata)
+    val metadata = engineMetadata.get().asFile
+    val notices = engineAssets.map { it.file("immersivemap/NOTICES.txt") }.get().asFile
+    val header = layout.projectDirectory.file("notices-header.txt").asFile
+    inputs.file(metadata)
+    inputs.file(header)
+    outputs.file(notices)
+    doLast {
+        notices.parentFile.mkdirs()
+        notices.writeText(engineNoticesText(header.readText(), metadata.readText()))
+    }
+}
+
 tasks.named("preBuild") {
-    dependsOn(generateEngineBinding)
+    dependsOn(generateEngineBinding, writeEngineAssets, writeEngineNotices)
 }
 
 dependencies {
@@ -97,4 +154,59 @@ dependencies {
     implementation(libs.compose.foundation)
     implementation(libs.jna) { artifact { type = "aar" } }
     implementation(libs.androidx.annotation)
+}
+
+/**
+ * The notices' text: the header as written, then every crate the engine
+ * links on the device (its normal dependencies, walked from the engine),
+ * with its version, licence and source, then the licence files the crates
+ * ship, each text once with the crates that ship it.
+ */
+fun engineNoticesText(header: String, metadataJson: String): String {
+    @Suppress("UNCHECKED_CAST")
+    val metadata = groovy.json.JsonSlurper().parseText(metadataJson) as Map<String, Any?>
+    @Suppress("UNCHECKED_CAST")
+    val packages = (metadata["packages"] as List<Map<String, Any?>>).associateBy { it["id"] as String }
+    @Suppress("UNCHECKED_CAST")
+    val resolve = metadata["resolve"] as Map<String, Any?>
+    @Suppress("UNCHECKED_CAST")
+    val nodes = (resolve["nodes"] as List<Map<String, Any?>>).associateBy { it["id"] as String }
+    val root = resolve["root"] as String
+    val linked = sortedSetOf<String>()
+    val pending = ArrayDeque(listOf(root))
+    while (pending.isNotEmpty()) {
+        val id = pending.removeFirst()
+        if (!linked.add(id)) continue
+        @Suppress("UNCHECKED_CAST")
+        for (dependency in nodes.getValue(id)["deps"] as List<Map<String, Any?>>) {
+            @Suppress("UNCHECKED_CAST")
+            val kinds = dependency["dep_kinds"] as List<Map<String, Any?>>
+            if (kinds.any { it["kind"] == null }) pending.addLast(dependency["pkg"] as String)
+        }
+    }
+    linked.remove(root)
+    val crates = linked.map(packages::getValue).sortedWith(compareBy({ it["name"] as String }, { it["version"] as String }))
+    val licenceName = Regex("^(LICEN[CS]E|COPYING|NOTICE|UNLICENSE)([-._].*)?$", RegexOption.IGNORE_CASE)
+    // Each licence text once, with the crates that ship it.
+    val texts = linkedMapOf<String, MutableList<String>>()
+    val list = StringBuilder()
+    for (crate in crates) {
+        val name = "${crate["name"]} ${crate["version"]}"
+        val source = (crate["repository"] as String?) ?: "https://crates.io/crates/${crate["name"]}"
+        list.append("- $name: ${crate["license"] ?: "see its source"}, $source\n")
+        val folder = File(crate["manifest_path"] as String).parentFile
+        val files = folder.listFiles { file -> file.isFile && licenceName.matches(file.name) }.orEmpty().sortedBy { it.name }
+        for (file in files) texts.getOrPut(file.readText().trim()) { mutableListOf() }.add(name)
+    }
+    val out = StringBuilder(header.trimEnd()).append("\n\n")
+    out.append("THE ENGINE'S RUST CRATES\n\n")
+    out.append("The engine links these crates. A crate whose licence text is not below ships none in its package; its source has it.\n\n")
+    out.append(list).append("\n")
+    out.append("LICENCE TEXTS\n")
+    for ((text, names) in texts) {
+        out.append("\n").append("=".repeat(72)).append("\n")
+        out.append(names.distinct().joinToString(", ")).append("\n")
+        out.append("=".repeat(72)).append("\n\n").append(text).append("\n")
+    }
+    return out.toString()
 }

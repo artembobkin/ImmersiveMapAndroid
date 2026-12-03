@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
-use map_render::{MapEngine, TileSettings};
+use map_render::{MapEngine, OverviewSettings, TileSettings};
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 
@@ -60,6 +60,18 @@ impl std::fmt::Display for MapEngineError {
 
 impl std::error::Error for MapEngineError {}
 
+/// The overview of the globe the app ships: the archive's bytes (the
+/// library's `overview.pmtiles` asset, from the core's `map-assets`),
+/// whether it is laid into the tiles, and the camera zoom its credit is
+/// shown up to. The core's `OverviewSettings`.
+#[derive(uniffi::Record)]
+pub struct EngineOverview {
+    /// None for an app that ships none: the overview zooms draw the tiles' own land cover.
+    pub archive: Option<Vec<u8>>,
+    pub is_enabled: bool,
+    pub credit_maximum_zoom: f64,
+}
+
 /// The engine with the window it draws to, which must outlive the surface made of it.
 struct Drawing {
     engine: MapEngine,
@@ -77,9 +89,10 @@ impl ImmersiveMapEngine {
     /// An engine drawing to `window`, a number `NativeWindows.acquire` gave,
     /// which it takes over (released with the engine, or at once when it
     /// cannot be made). `width` by `height` pixels at `density` pixels a
-    /// point, the tiles it fetches kept under `cache_dir`.
+    /// point, the tiles it fetches kept under `cache_dir`, with `overview`
+    /// laid into them.
     #[uniffi::constructor]
-    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32) -> Result<Arc<Self>, MapEngineError> {
+    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, overview: EngineOverview) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let failed = |reason: String| {
             log::error!("the engine could not be made: {reason}");
@@ -96,7 +109,12 @@ impl ImmersiveMapEngine {
         // Safety: the window is kept beside the engine and dropped after it, so it outlives the surface.
         let surface = unsafe { instance.create_surface_unsafe(target) }.map_err(|error| failed(error.to_string()))?;
         let (width, height) = (width.max(1) as u32, height.max(1) as u32);
-        let engine = pollster::block_on(MapEngine::with_surface(&instance, surface, width, height, f64::from(density), &TileSettings::hosted(Some(cache_dir.into())))).map_err(|error| failed(error.to_string()))?;
+        let mut tiles = TileSettings::hosted(Some(cache_dir.into()));
+        tiles.overview = OverviewSettings { is_enabled: overview.is_enabled, credit_maximum_zoom: overview.credit_maximum_zoom };
+        if let Some(archive) = overview.archive {
+            tiles = tiles.with_overview(Arc::from(archive));
+        }
+        let engine = pollster::block_on(MapEngine::with_surface(&instance, surface, width, height, f64::from(density), &tiles)).map_err(|error| failed(error.to_string()))?;
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }
@@ -116,6 +134,12 @@ impl ImmersiveMapEngine {
                 -1
             }
         }
+    }
+
+    /// The credits of the map's data to show at the camera's zoom now, in
+    /// order: the badge's line. A credit comes and goes with the zoom.
+    pub fn visible_credits(&self) -> Vec<String> {
+        self.engine().visible_credits()
     }
 
     /// Whether tiles are on their way: the view draws again until they land.
