@@ -60,6 +60,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** The engine, null with no surface. Read and written on the render thread only. */
     private var engine: ImmersiveMapEngine? = null
     private var frameRequested = false
+
+    /** Whether the frame asked for is a delayed one (tiles loading), which a request for the next vsync replaces. */
+    private var frameDelayed = false
     private val density = resources.displayMetrics.density
 
     /** The camera to start at, kept until there is an engine to give it to. */
@@ -83,7 +86,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 credits = now
                 post { onCredits?.invoke(now) }
             }
-            if (animating) {
+            // A camera animation or a label fade goes on at the next vsync.
+            if (animating || engine.isFading()) {
                 requestFrame()
             } else if (engine.isLoading()) {
                 // Tiles are on their way: a frame a little later takes in the ones that landed.
@@ -102,10 +106,19 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Asks for one frame at the first vsync [delayMillis] from now. */
     private fun requestFrame(delayMillis: Long) {
         render.post {
-            if (!frameRequested && engine != null) {
+            if (engine == null) return@post
+            val choreographer = Choreographer.getInstance()
+            // A frame waiting a little for tiles gives way to one wanted at the next vsync: a drag
+            // while tiles load is not held back by the wait.
+            if (frameRequested && frameDelayed && delayMillis == 0L) {
+                choreographer.removeFrameCallback(frameCallback)
+                frameRequested = false
+            }
+            if (!frameRequested) {
                 frameRequested = true
+                frameDelayed = delayMillis > 0L
                 // The render thread's own choreographer: the frame is drawn on this thread.
-                Choreographer.getInstance().postFrameCallbackDelayed(frameCallback, delayMillis)
+                choreographer.postFrameCallbackDelayed(frameCallback, delayMillis)
             }
         }
     }
@@ -157,9 +170,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             // The archive is read once a process, and not at all with the overview off.
             val archive = if (overview.isEnabled) OverviewArchive.read(context) else null
             val settings = EngineOverview(archive, overview.isEnabled, overview.creditMaximumZoom)
+            val labels = LabelImages.read(context)
             credits = null
             engine = try {
-                if (window == 0L) null else ImmersiveMapEngine(window, context.cacheDir.absolutePath, width, height, density, settings)
+                if (window == 0L) null else ImmersiveMapEngine(window, context.cacheDir.absolutePath, width, height, density, settings, labels)
             } catch (error: MapEngineException) {
                 // The engine logged why; the view stays empty.
                 null

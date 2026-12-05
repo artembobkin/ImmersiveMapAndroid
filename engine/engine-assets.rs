@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: MIT
 
 //! Writes the core's assets (`map_assets::ASSETS`: the overview archive of
-//! the globe) into a folder, from the core this engine is pinned to: the
-//! Gradle build packages the folder as the library's assets, and the view
-//! hands the archive's bytes to the engine.
+//! the globe, the label atlases and the POI sprites with their layout) into
+//! a folder, from the core this engine is pinned to: the Gradle build
+//! packages the folder as the library's assets, and the view hands the
+//! archive's and the images' bytes to the engine.
 //!   cargo run --features assets --bin engine-assets -- <dir>
 
 fn main() {

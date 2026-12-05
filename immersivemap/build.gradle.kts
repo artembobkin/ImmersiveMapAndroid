@@ -90,16 +90,20 @@ val generateEngineBinding = tasks.register<Exec>("generateEngineBinding") {
     )
 }
 
-// The core's assets the app ships (the overview archive of the globe),
+// The core's assets the app ships (the overview archive of the globe, the
+// label atlases and the POI sprites),
 // written from the core the engine is pinned to (`map-assets`).
 val writeEngineAssets = tasks.register<Exec>("writeEngineAssets") {
-    description = "Writes the core's assets (the overview archive) into the library's assets."
+    description = "Writes the core's assets (the overview archive, the label images) into the library's assets."
     group = "build"
     workingDir = engineDirectory.asFile
     inputs.file(engineDirectory.file("Cargo.toml"))
     inputs.file(engineDirectory.file("Cargo.lock"))
     inputs.file(engineDirectory.file("engine-assets.rs"))
-    outputs.file(engineAssets.map { it.file("immersivemap/overview.pmtiles") })
+    outputs.files(
+        listOf("overview.pmtiles", "atlas.webp", "atlas.json", "atlas_thin.webp", "atlas_thin.json", "poi_sprites.webp", "poi_sprites.json")
+            .map { name -> engineAssets.map { it.file("immersivemap/$name") } },
+    )
     environment("PATH", cargoPath)
     commandLine(
         "cargo", "run", "--quiet", "--locked", "--features", "assets", "--bin", "engine-assets", "--",

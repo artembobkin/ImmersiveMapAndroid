@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
+use map_render::labels::atlases::LabelImages;
 use map_render::{MapEngine, OverviewSettings, TileSettings};
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -72,6 +73,16 @@ pub struct EngineOverview {
     pub credit_maximum_zoom: f64,
 }
 
+/// The images the labels are drawn from, as the app ships them (the
+/// library's `atlas.webp`, `atlas_thin.webp` and `poi_sprites.webp` assets,
+/// from the core's `map-assets`). With them the tiles lay their labels out.
+#[derive(uniffi::Record)]
+pub struct EngineLabelImages {
+    pub text_atlas: Vec<u8>,
+    pub thin_text_atlas: Vec<u8>,
+    pub poi_sprites: Vec<u8>,
+}
+
 /// The engine with the window it draws to, which must outlive the surface made of it.
 struct Drawing {
     engine: MapEngine,
@@ -90,9 +101,9 @@ impl ImmersiveMapEngine {
     /// which it takes over (released with the engine, or at once when it
     /// cannot be made). `width` by `height` pixels at `density` pixels a
     /// point, the tiles it fetches kept under `cache_dir`, with `overview`
-    /// laid into them.
+    /// laid into them, and their labels when `labels` brings the images.
     #[uniffi::constructor]
-    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, overview: EngineOverview) -> Result<Arc<Self>, MapEngineError> {
+    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, overview: EngineOverview, labels: Option<EngineLabelImages>) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let failed = |reason: String| {
             log::error!("the engine could not be made: {reason}");
@@ -113,6 +124,9 @@ impl ImmersiveMapEngine {
         tiles.overview = OverviewSettings { is_enabled: overview.is_enabled, credit_maximum_zoom: overview.credit_maximum_zoom };
         if let Some(archive) = overview.archive {
             tiles = tiles.with_overview(Arc::from(archive));
+        }
+        if let Some(images) = labels {
+            tiles = tiles.with_labels(LabelImages { text_atlas: Arc::from(images.text_atlas), thin_text_atlas: Arc::from(images.thin_text_atlas), poi_sprites: Arc::from(images.poi_sprites) });
         }
         let engine = pollster::block_on(MapEngine::with_surface(&instance, surface, width, height, f64::from(density), &tiles)).map_err(|error| failed(error.to_string()))?;
         for line in engine.gpu_report().lines() {
@@ -145,6 +159,11 @@ impl ImmersiveMapEngine {
     /// Whether tiles are on their way: the view draws again until they land.
     pub fn is_loading(&self) -> bool {
         self.engine().is_loading()
+    }
+
+    /// Whether labels are fading: the view draws every vsync until they end.
+    pub fn is_fading(&self) -> bool {
+        self.engine().is_fading()
     }
 
     /// A drag by a distance in points.
