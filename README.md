@@ -13,12 +13,12 @@ This is the start of the port. What works:
 - The flat map: the tiles of a PMTiles archive, the hosted one by default, read over HTTP range requests and kept in a cache on disk, parsed on loader threads and drawn with ImmersiveMap Web's own shaders: the ground, the lines and the roads.
 - The globe at low zoom, lit by the sun, with its polar caps, unrolling into the plane between zoom 6 and 7.
 - The overview of the globe: the biomes, lakes and roads ImmersiveMapCore ships (`map-assets`), laid into the tiles of zooms 0 to 7, as on the web and iOS (`ImmersiveMapOverview`). Its credit, "Biomes © RESOLVE, CC BY 4.0", shows beside the tiles' below zoom 8.
-- The names and the POIs over the map: place and country names, the POIs with their icons and the route numbers on their plates, kept apart by the shared collision solve and faded in and out, on the plane, the globe and through the unroll. Their fonts and icons are ImmersiveMapCore's (`map-assets`).
+- The names and the POIs over the map: place and country names, the POIs with their icons, the route numbers on their plates and, on the plane, the street names along their streets, kept apart by the shared collision solve and faded in and out, on the plane, the globe and through the unroll. Their fonts and icons are ImmersiveMapCore's (`map-assets`).
 - Day and night: the built-in style's two palettes (`ImmersiveMapState.setNight`). The map stays on screen while it changes palette.
 - The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 
-What is not there yet: the far rings' raster ground, the road names and the names painted on the map, buildings, the relief, shadows and fog, everything else the other ports draw.
+What is not there yet: the far rings' raster ground, the names painted on the map, buildings, the relief, shadows and fog, everything else the other ports draw.
 
 It runs on a Lenovo TB373FU (Mali-G615, Android 16).
 
