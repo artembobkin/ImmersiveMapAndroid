@@ -18,6 +18,7 @@ import android.view.VelocityTracker
 import io.github.artembobkin.immersivemap.engine.EngineOverview
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import kotlin.math.PI
 import kotlin.math.abs
@@ -70,6 +71,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /** Whether the map is drawn by night: given to every engine the view makes. Render thread only. */
     private var night = false
+
+    /** Whether the map has labels, and their language: given to every engine the view makes. Render thread only. */
+    private var labelsEnabled = true
+    private var labelLanguage = Locale.getDefault().toLanguageTag()
 
     /** The credits last handed to [onCredits]. Render thread only. */
     private var credits: List<String>? = null
@@ -149,6 +154,34 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         requestFrame()
     }
 
+    /**
+     * Shows the labels, or hides them: the place names, the POIs, the
+     * street names and the names on the water alike. The map stays on
+     * screen while its tiles are made again.
+     */
+    fun setLabelsEnabled(enabled: Boolean) {
+        render.post {
+            labelsEnabled = enabled
+            engine?.setLabels(labelsEnabled, labelLanguage)
+        }
+        requestFrame()
+    }
+
+    /**
+     * Writes the names in a language, by its code (`"en"`, `"ru"`,
+     * `"pt-BR"`): the device's language by default. A name the map has not
+     * in that language falls back to English, then to the local name. The
+     * built-in font has Latin and Cyrillic letters only. The map stays on
+     * screen while its tiles are made again.
+     */
+    fun setLabelLanguage(code: String) {
+        render.post {
+            labelLanguage = code
+            engine?.setLabels(labelsEnabled, labelLanguage)
+        }
+        requestFrame()
+    }
+
     /** Tilts the camera by an angle in radians, within the engine's range. */
     fun tiltBy(radians: Double) = command { it.tilt(radians) }
 
@@ -184,6 +217,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             }
             // A new surface makes a new engine, by day: it takes the view's palette.
             if (night) engine?.setNight(true)
+            engine?.setLabels(labelsEnabled, labelLanguage)
         }
         requestFrame()
     }

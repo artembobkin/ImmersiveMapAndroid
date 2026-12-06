@@ -37,8 +37,8 @@ import io.github.artembobkin.immersivemap.rememberImmersiveMapState
 
 /**
  * The app the work in progress is run in: the map full screen, with the
- * frame's tile count, the tilt, New York, the globe, night or day, and the
- * open source notices over it.
+ * frame's tile count, the tilt, New York, the globe, night or day, the
+ * labels on or off, and the open source notices over it.
  */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -48,6 +48,7 @@ class MainActivity : ComponentActivity() {
             val map = rememberImmersiveMapState()
             var tiles by remember { mutableIntStateOf(0) }
             var night by remember { mutableStateOf(false) }
+            var labels by remember { mutableStateOf(true) }
             var notices by remember { mutableStateOf(false) }
             Box(Modifier.fillMaxSize()) {
                 ImmersiveMap(Modifier.fillMaxSize(), map, onFrame = { tiles = it })
@@ -70,6 +71,10 @@ class MainActivity : ComponentActivity() {
                         night = !night
                         map.setNight(night)
                     }) { Text(if (night) "Day" else "Night") }
+                    FilledTonalButton(onClick = {
+                        labels = !labels
+                        map.setLabelsEnabled(labels)
+                    }) { Text(if (labels) "No labels" else "Labels") }
                     FilledTonalButton(onClick = { notices = true }) { Text("Notices") }
                 }
                 if (notices) Notices(onClose = { notices = false })

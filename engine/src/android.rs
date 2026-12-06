@@ -15,7 +15,7 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
 use map_render::labels::atlases::LabelImages;
-use map_render::{MapEngine, OverviewSettings, TileSettings};
+use map_render::{LabelLanguage, LabelSettings, MapEngine, OverviewSettings, TileSettings};
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 
@@ -223,6 +223,28 @@ impl ImmersiveMapEngine {
 
     pub fn is_night(&self) -> bool {
         self.engine().is_night()
+    }
+
+    /// The labels from now on: whether the map has them, and the language
+    /// of their names by its code (`"en"`, `"ru"`, `"pt-BR"`; the names
+    /// are looked up by its language part). The tiles are made again; the
+    /// ones on screen stay until the new ones land, and the view draws
+    /// frames while `is_loading` says so. Nothing happens when the labels
+    /// are already so.
+    pub fn set_labels(&self, enabled: bool, language: String) {
+        let mut engine = self.engine();
+        let settings = LabelSettings { is_enabled: enabled, language: LabelLanguage::new(&language), ..engine.label_settings() };
+        engine.set_label_settings(settings);
+    }
+
+    /// Whether the map has labels.
+    pub fn labels_enabled(&self) -> bool {
+        self.engine().label_settings().is_enabled
+    }
+
+    /// The labels' language, its code normalized (`"pt-br"`).
+    pub fn label_language(&self) -> String {
+        self.engine().label_settings().language.code().to_owned()
     }
 
     /// A tilt of the camera by an angle, radians.

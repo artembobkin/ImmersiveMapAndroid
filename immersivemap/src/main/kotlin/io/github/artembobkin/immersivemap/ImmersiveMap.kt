@@ -36,6 +36,8 @@ class ImmersiveMapState internal constructor() {
     private var view: ImmersiveMapView? = null
     private var pendingCamera: DoubleArray? = null
     private var pendingNight: Boolean? = null
+    private var pendingLabelsEnabled: Boolean? = null
+    private var pendingLabelLanguage: String? = null
 
     /** Puts the camera at a latitude and longitude in degrees, the bearing and the pitch in radians. */
     fun setCameraPosition(latitude: Double, longitude: Double, zoom: Double, bearing: Double = 0.0, pitch: Double = 0.0) {
@@ -60,6 +62,29 @@ class ImmersiveMapState internal constructor() {
         }
     }
 
+    /** Shows the labels, or hides them. The map stays on screen while its tiles are made again. */
+    fun setLabelsEnabled(enabled: Boolean) {
+        val current = view
+        if (current == null) {
+            pendingLabelsEnabled = enabled
+        } else {
+            current.setLabelsEnabled(enabled)
+        }
+    }
+
+    /**
+     * Writes the names in a language by its code (`"en"`, `"ru"`): the
+     * device's language until this is called.
+     */
+    fun setLabelLanguage(code: String) {
+        val current = view
+        if (current == null) {
+            pendingLabelLanguage = code
+        } else {
+            current.setLabelLanguage(code)
+        }
+    }
+
     /** Tilts the camera by an angle in radians. */
     fun tiltBy(radians: Double) {
         view?.tiltBy(radians)
@@ -71,6 +96,10 @@ class ImmersiveMapState internal constructor() {
         pendingCamera = null
         pendingNight?.let(view::setNight)
         pendingNight = null
+        pendingLabelsEnabled?.let(view::setLabelsEnabled)
+        pendingLabelsEnabled = null
+        pendingLabelLanguage?.let(view::setLabelLanguage)
+        pendingLabelLanguage = null
     }
 
     internal fun detach() {
