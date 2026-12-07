@@ -16,6 +16,7 @@ This is the start of the port. What works:
 - The names and the POIs over the map: place and country names, the POIs with their icons, the route numbers on their plates and, on the plane, the street names along their streets, kept apart by the shared collision solve and faded in and out, on the plane, the globe and through the unroll. The names of the seas, the lakes and the oceans lie on the water itself and grow with the map. Their fonts and icons are ImmersiveMapCore's (`map-assets`).
 - Day and night: the built-in style's two palettes (`ImmersiveMapState.setNight`). The map stays on screen while it changes palette.
 - The labels on or off (`ImmersiveMapState.setLabelsEnabled`), and their language (`setLabelLanguage`, a code such as `"ru"`): the device's language by default, as the npm package's `labels.isEnabled` and `labels.language`. The built-in font has Latin and Cyrillic letters only, so in a language written in another alphabet (Japanese, Chinese, Arabic, Greek) the names fall back to English. The map stays on screen while its tiles are made again.
+- The buildings on the plane, from zoom 14: they rise out of the ground as their tiles arrive, in the day's or the night's colours.
 - The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 
@@ -27,7 +28,7 @@ It runs on a Lenovo TB373FU (Mali-G615, Android 16).
 
 - The renderer is ImmersiveMapCore's `map-render`, a git dependency pinned to a commit in `engine/Cargo.toml`: the tiles, the frame and the drawing, free of the platform and tested there, on the host and on a device.
 - `engine/`: the binding, a Rust crate built as the library the app loads. `src/android.rs` exports `ImmersiveMapEngine` through [UniFFI](https://mozilla.github.io/uniffi-rs/), and one hand-written JNI call that UniFFI cannot make: the native window of a `Surface`.
-- `immersivemap/`: the Android library. Its build compiles the engine with cargo-ndk, generates the Kotlin binding with UniFFI (`engine/uniffi.toml`), writes the core's assets into the library's (`engine/engine-assets.rs`: the overview archive and the label images, from the pinned core), and writes the open source notices from Cargo's list of the crates the engine links and their licence files (`notices-header.txt` opens them). `ImmersiveMapView` owns the `Surface`, the render thread and the gestures, and `ImmersiveMap` is its Compose entry.
+- `immersivemap/`: the Android library. Its build compiles the engine with cargo-ndk, generates the Kotlin binding with UniFFI (`engine/uniffi.toml`), writes the core's assets into the library's (`engine/engine-assets.rs`: the overview archive, the label images and the tree model, from the pinned core), and writes the open source notices from Cargo's list of the crates the engine links and their licence files (`notices-header.txt` opens them). `ImmersiveMapView` owns the `Surface`, the render thread and the gestures, and `ImmersiveMap` is its Compose entry.
 - `app/`: the app the work in progress is run in.
 
 ## Building
