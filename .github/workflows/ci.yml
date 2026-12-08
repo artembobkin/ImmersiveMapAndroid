@@ -1,0 +1,109 @@
+# Every push to main and every pull request is built, the app kept as an
+# artifact of the run. A tag v* is built the same way and then published as a
+# GitHub release with the demo app and the library.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ github.ref_type }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # Pinned, so a new Rust's new lints do not fail a commit that changed nothing.
+  RUST_VERSION: "1.100.0"
+  # As in immersivemap/build.gradle.kts.
+  NDK_VERSION: "28.2.13676358"
+  ANDROID_PLATFORM: "android-37.2"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Clippy and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Android platform and NDK
+        shell: bash
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "platforms;$ANDROID_PLATFORM" "ndk;$NDK_VERSION"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy --target aarch64-linux-android --target x86_64-linux-android
+          rustup default "$RUST_VERSION"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: engine
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk@4.1.2
+
+      # Checks the Gradle wrapper's jar too.
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Clippy, the build's tools
+        working-directory: engine
+        run: cargo clippy --all-targets --features bindgen,assets --locked -- -D warnings
+
+      - name: Clippy, the binding
+        working-directory: engine
+        run: cargo ndk -t arm64-v8a --platform 29 clippy --locked -- -D warnings
+
+      # The app is the debug build, signed with the runner's own debug key:
+      # it installs, but not over a copy from another run. The engine inside
+      # is a release build in every variant.
+      - name: Build the app and the library
+        run: ./gradlew :app:assembleDebug :immersivemap:assembleRelease --stacktrace
+
+      - name: Name the files
+        shell: bash
+        run: |
+          mkdir dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/ImmersiveMapDemo-debug.apk
+          cp immersivemap/build/outputs/aar/immersivemap-release.aar dist/immersivemap.aar
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: immersivemap-android
+          path: dist
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: immersivemap-android
+          path: dist
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes
