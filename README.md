@@ -10,7 +10,7 @@ It shares its engine code with [ImmersiveMap Web](https://github.com/artembobkin
 
 This is the start of the port. What works:
 
-- The flat map: the tiles of a PMTiles archive, the hosted one by default, read over HTTP range requests and kept in a cache on disk, parsed on loader threads and drawn with ImmersiveMap Web's own shaders: the ground, the lines and the roads.
+- The flat map: the hosted tiles, each read at an address of its own and kept in a cache on disk, parsed on loader threads and drawn with ImmersiveMap Web's own shaders: the ground, the lines and the roads.
 - The globe at low zoom, lit by the sun, with its polar caps, unrolling into the plane between zoom 6 and 7.
 - The overview of the globe: the biomes, lakes and roads ImmersiveMapCore ships (`map-assets`), laid into the tiles of zooms 0 to 7, as on the web and iOS (`ImmersiveMapOverview`). Its credit, "Biomes © RESOLVE, CC BY 4.0", shows beside the tiles' below zoom 8.
 - The names and the POIs over the map: place and country names, the POIs with their icons, the route numbers on their plates and, on the plane, the street names along their streets, kept apart by the shared collision solve and faded in and out, on the plane, the globe and through the unroll. The names of the seas, the lakes and the oceans lie on the water itself and grow with the map. Their fonts and icons are ImmersiveMapCore's (`map-assets`).
