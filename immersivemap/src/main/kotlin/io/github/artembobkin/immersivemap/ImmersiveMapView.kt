@@ -5,6 +5,8 @@ package io.github.artembobkin.immersivemap
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.AttributeSet
@@ -97,12 +99,41 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             } else if (engine.isLoading()) {
                 // Tiles are on their way: a frame a little later takes in the ones that landed.
                 requestFrame(LOADING_FRAME_DELAY_MILLIS)
+            } else {
+                // Nothing is on its way, and a tile that failed is asked for again only by a
+                // frame: the one drawn when its pause is over. Without it the hole stays until
+                // the next gesture.
+                engine.retryAfterMillis()?.let { pause -> requestFrame(pause.coerceAtLeast(1L)) }
             }
         }
     }
 
+    /**
+     * The network coming back: the tiles that failed for want of it are asked for at once, not
+     * when their pause, grown to half a minute offline, is over. The system also calls it when
+     * the view starts listening and when the network changes, where the engine has nothing
+     * waiting and says so.
+     */
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            render.post { if (engine?.networkReturned() == true) requestFrame() }
+        }
+    }
+    private var listensToNetwork = false
+
     init {
         holder.addCallback(this)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        try {
+            context.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(networkCallback)
+            listensToNetwork = true
+        } catch (error: SecurityException) {
+            // An app that took ACCESS_NETWORK_STATE out of its manifest: the tiles are still asked
+            // for again when their pauses end.
+        }
     }
 
     /** Asks for one frame at the next vsync. Any thread. */
@@ -242,6 +273,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        if (listensToNetwork) {
+            context.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback)
+            listensToNetwork = false
+        }
         renderThread.quitSafely()
     }
 

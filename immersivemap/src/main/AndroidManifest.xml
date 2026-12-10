@@ -4,6 +4,9 @@
     <!-- The map's tiles are read from the hosted archive. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- The view hears of the network coming back, and asks at once for the tiles that failed without it. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
     <!-- The engine draws with Vulkan 1.1, which every 64-bit device has from Android 10. -->
     <uses-feature
         android:name="android.hardware.vulkan.version"

@@ -168,6 +168,21 @@ impl ImmersiveMapEngine {
         self.engine().is_loading()
     }
 
+    /// How long until a tile that could not be fetched may be asked for
+    /// again, in milliseconds, and nothing with no tile waiting. A tile is
+    /// asked for by the frame that wants it, so the view draws one frame
+    /// then: without it the map keeps its hole until the next gesture.
+    pub fn retry_after_millis(&self) -> Option<i64> {
+        self.engine().retry_after().map(|pause| i64::try_from(pause.as_millis()).unwrap_or(i64::MAX))
+    }
+
+    /// The network is back, which the view hears from the system: the
+    /// tiles whose request never reached a server are asked for by the
+    /// next frame. Whether there were any: the view draws a frame then.
+    pub fn network_returned(&self) -> bool {
+        self.engine().network_returned()
+    }
+
     /// Whether labels are fading: the view draws every vsync until they end.
     pub fn is_fading(&self) -> bool {
         self.engine().is_fading()
