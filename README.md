@@ -17,10 +17,11 @@ This is the start of the port. What works:
 - Day and night: the built-in style's two palettes (`ImmersiveMapState.setNight`). The map stays on screen while it changes palette.
 - The labels on or off (`ImmersiveMapState.setLabelsEnabled`), and their language (`setLabelLanguage`, a code such as `"ru"`): the device's language by default, as the npm package's `labels.isEnabled` and `labels.language`. The built-in font has Latin and Cyrillic letters only, so in a language written in another alphabet (Japanese, Chinese, Arabic, Greek) the names fall back to English. The map stays on screen while its tiles are made again.
 - The buildings on the plane, from zoom 14: they rise out of the ground as their tiles arrive, in the day's or the night's colours.
+- The trees of the woods and the parks among them, from zoom 14, drawn with a lighter model below zoom 16.5, rising with their tiles in the day's or the night's colours. The tree model is ImmersiveMapCore's (`map-assets`).
 - The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 
-What is not there yet: the far rings' raster ground, the names painted on the map, buildings, the relief, shadows and fog, everything else the other ports draw.
+What is not there yet: the far rings' raster ground, the relief, shadows, everything else the other ports draw.
 
 It runs on a Lenovo TB373FU (Mali-G615, Android 16).
 

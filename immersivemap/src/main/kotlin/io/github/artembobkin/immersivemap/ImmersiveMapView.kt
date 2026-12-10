@@ -204,9 +204,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             val archive = if (overview.isEnabled) OverviewArchive.read(context) else null
             val settings = EngineOverview(archive, overview.isEnabled, overview.creditMaximumZoom)
             val labels = LabelImages.read(context)
+            val treeModel = TreeModel.read(context)
             credits = null
             engine = try {
-                if (window == 0L) null else ImmersiveMapEngine(window, context.cacheDir.absolutePath, width, height, density, settings, labels)
+                if (window == 0L) null else ImmersiveMapEngine(window, context.cacheDir.absolutePath, width, height, density, settings, labels, treeModel)
             } catch (error: MapEngineException) {
                 // The engine logged why; the view stays empty.
                 null

@@ -101,9 +101,13 @@ impl ImmersiveMapEngine {
     /// which it takes over (released with the engine, or at once when it
     /// cannot be made). `width` by `height` pixels at `density` pixels a
     /// point, the tiles it fetches kept under `cache_dir`, with `overview`
-    /// laid into them, and their labels when `labels` brings the images.
+    /// laid into them, their labels when `labels` brings the images, and
+    /// the trees of the woods and the parks when `tree_model` brings the
+    /// model (the library's `tree_broadleaf.immtree` asset, from the core's
+    /// `map-assets`).
     #[uniffi::constructor]
-    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, overview: EngineOverview, labels: Option<EngineLabelImages>) -> Result<Arc<Self>, MapEngineError> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, overview: EngineOverview, labels: Option<EngineLabelImages>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let failed = |reason: String| {
             log::error!("the engine could not be made: {reason}");
@@ -124,6 +128,9 @@ impl ImmersiveMapEngine {
         tiles.overview = OverviewSettings { is_enabled: overview.is_enabled, credit_maximum_zoom: overview.credit_maximum_zoom };
         if let Some(archive) = overview.archive {
             tiles = tiles.with_overview(Arc::from(archive));
+        }
+        if let Some(model) = tree_model {
+            tiles = tiles.with_tree_model(Arc::from(model));
         }
         if let Some(images) = labels {
             tiles = tiles.with_labels(LabelImages { text_atlas: Arc::from(images.text_atlas), thin_text_atlas: Arc::from(images.thin_text_atlas), poi_sprites: Arc::from(images.poi_sprites) });
