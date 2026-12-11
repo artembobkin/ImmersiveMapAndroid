@@ -16,7 +16,7 @@ use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
 use map_render::labels::atlases::LabelImages;
 use map_render::scene::FogSettings;
-use map_render::{LabelLanguage, LabelSettings, MapEngine, OverviewSettings, TileSettings};
+use map_render::{GlyphHost, LabelLanguage, LabelSettings, MapEngine, OverviewSettings, SystemFonts, TileSettings};
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
@@ -85,6 +85,59 @@ pub struct EngineLabelImages {
     pub poi_sprites: Vec<u8>,
 }
 
+/// The system's fonts, as the app's Kotlin gives them (`SystemFonts`, over
+/// `android.graphics.Paint`): what measures and draws the pieces of the
+/// map's text, so the names are written in every script the device has a
+/// font for, shaped and fallen back as the system does. Measured from the
+/// threads that parse the tiles, drawn from the render thread. The core's
+/// `map_render::SystemFonts`; sizes are in pixels at the atlas's em, 48.
+#[uniffi::export(with_foreign)]
+pub trait EngineFonts: Send + Sync {
+    /// A piece's advance and the box of its picture from its place on the
+    /// baseline, y up: advance, left, bottom, right, top. The box is whole
+    /// pixels with a margin of 8 round the ink, empty for a piece that
+    /// draws nothing or is wider than 1536 or taller than 256.
+    fn measure(&self, text: String, bold: bool) -> Vec<f32>;
+    /// The starts of the words of a text, as UTF-16 offsets.
+    fn word_starts(&self, text: String) -> Vec<u32>;
+    /// The height of a line in ems.
+    fn line_height(&self, bold: bool) -> f32;
+    /// What tells these fonts from another system's.
+    fn identity(&self) -> String;
+    /// The coverage of a piece in the box `measure` gave it, white on
+    /// nothing: `width` by `height` bytes, the top row first, the pen at
+    /// `-left` across and `top` down.
+    fn draw(&self, text: String, bold: bool, left: i32, top: i32, width: u32, height: u32) -> Vec<u8>;
+}
+
+/// The app's fonts as the core takes them.
+struct Fonts(Arc<dyn EngineFonts>);
+
+impl GlyphHost for Fonts {
+    fn measure(&self, text: &str, bold: bool) -> [f32; 5] {
+        // A measure that is not five numbers draws nothing.
+        self.0.measure(text.to_owned(), bold).try_into().unwrap_or([f32::NAN; 5])
+    }
+
+    fn word_starts(&self, text: &str) -> Vec<u32> {
+        self.0.word_starts(text.to_owned())
+    }
+
+    fn line_height(&self, bold: bool) -> f32 {
+        self.0.line_height(bold)
+    }
+
+    fn identity(&self) -> String {
+        self.0.identity()
+    }
+}
+
+impl SystemFonts for Fonts {
+    fn draw(&self, text: &str, bold: bool, left: i32, top: i32, width: u32, height: u32) -> Vec<u8> {
+        self.0.draw(text.to_owned(), bold, left, top, width, height)
+    }
+}
+
 /// The night as the core's preset style file has it (`presets::NIGHT_FILE`):
 /// the map's style with the night's theme laid over the day's, and the sky.
 struct NightLook {
@@ -144,13 +197,14 @@ impl ImmersiveMapEngine {
     /// which it takes over (released with the engine, or at once when it
     /// cannot be made). `width` by `height` pixels at `density` pixels a
     /// point, the tiles it fetches kept under `cache_dir`, with `overview`
-    /// laid into them, their labels when `labels` brings the images, and
-    /// the trees of the woods and the parks when `tree_model` brings the
-    /// model (the library's `tree_broadleaf.immtree` asset, from the core's
-    /// `map-assets`).
+    /// laid into them, their labels when `labels` brings the images, their
+    /// text in the system's fonts when `fonts` brings them (else from the
+    /// baked atlases of `labels`), and the trees of the woods and the parks
+    /// when `tree_model` brings the model (the library's
+    /// `tree_broadleaf.immtree` asset, from the core's `map-assets`).
     #[uniffi::constructor]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, overview: EngineOverview, labels: Option<EngineLabelImages>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
+    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, overview: EngineOverview, labels: Option<EngineLabelImages>, fonts: Option<Arc<dyn EngineFonts>>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let failed = |reason: String| {
             log::error!("the engine could not be made: {reason}");
@@ -177,6 +231,9 @@ impl ImmersiveMapEngine {
         }
         if let Some(images) = labels {
             tiles = tiles.with_labels(LabelImages { text_atlas: Arc::from(images.text_atlas), thin_text_atlas: Arc::from(images.thin_text_atlas), poi_sprites: Arc::from(images.poi_sprites) });
+        }
+        if let Some(fonts) = fonts {
+            tiles = tiles.with_system_glyphs(Arc::new(Fonts(fonts)));
         }
         let engine = pollster::block_on(MapEngine::with_surface(&instance, surface, width, height, f64::from(density), &tiles)).map_err(|error| failed(error.to_string()))?;
         for line in engine.gpu_report().lines() {

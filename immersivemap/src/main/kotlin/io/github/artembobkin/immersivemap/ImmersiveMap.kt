@@ -127,14 +127,15 @@ private const val CREDIT_SEPARATOR = " · "
  * frame with the number of tiles it drew: frames are drawn on demand, so it
  * is quiet while nothing moves.
  *
- * [overview] is read when the map's engine is made: when it first shows,
- * and each time its surface comes back.
+ * [overview] and [glyphs] are read when the map's engine is made: when it
+ * first shows, and each time its surface comes back.
  */
 @Composable
 fun ImmersiveMap(
     modifier: Modifier = Modifier,
     state: ImmersiveMapState = rememberImmersiveMapState(),
     overview: ImmersiveMapOverview = ImmersiveMapOverview(),
+    glyphs: ImmersiveMapGlyphs = ImmersiveMapGlyphs.SYSTEM,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
@@ -145,6 +146,7 @@ fun ImmersiveMap(
             factory = { context ->
                 ImmersiveMapView(context).also { view ->
                     view.overview = overview
+                    view.glyphs = glyphs
                     view.onCredits = { credits = it }
                     state.attach(view)
                 }
@@ -152,6 +154,7 @@ fun ImmersiveMap(
             update = { view ->
                 view.onFrame = onFrame
                 view.overview = overview
+                view.glyphs = glyphs
             },
             onRelease = { state.detach() },
         )
