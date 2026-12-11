@@ -15,7 +15,9 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
 use map_render::labels::atlases::LabelImages;
+use map_render::scene::FogSettings;
 use map_render::{LabelLanguage, LabelSettings, MapEngine, OverviewSettings, TileSettings};
+use map_style::style::default::ProtomapsBasemapMapStyle;
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 
@@ -81,6 +83,47 @@ pub struct EngineLabelImages {
     pub text_atlas: Vec<u8>,
     pub thin_text_atlas: Vec<u8>,
     pub poi_sprites: Vec<u8>,
+}
+
+/// The night as the core's preset style file has it (`presets::NIGHT_FILE`):
+/// the map's style with the night's theme laid over the day's, and the sky.
+struct NightLook {
+    style: ProtomapsBasemapMapStyle,
+    sky_color: [f64; 3],
+    horizon_color: [f64; 3],
+}
+
+/// The night, read once; `None`, logged, for a preset this build cannot read.
+fn night_look() -> Option<&'static NightLook> {
+    static LOOK: std::sync::OnceLock<Option<NightLook>> = std::sync::OnceLock::new();
+    LOOK.get_or_init(|| read_night().map_err(|why| log::error!("the night's style file cannot be read: {why}")).ok()).as_ref()
+}
+
+fn read_night() -> Result<NightLook, String> {
+    use serde_json::Value;
+    /// `patch` laid over `base`: an object's fields one by one, anything else whole.
+    fn lay(base: &mut Value, patch: &Value) {
+        match (base, patch) {
+            (Value::Object(base), Value::Object(patch)) => {
+                for (key, value) in patch {
+                    match base.get_mut(key) {
+                        Some(slot) if slot.is_object() && value.is_object() => lay(slot, value),
+                        _ => {
+                            base.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            (base, patch) => *base = patch.clone(),
+        }
+    }
+    let file = map_style_file::read(map_style_file::presets::NIGHT_FILE).map_err(|why| format!("{why:?}"))?;
+    let patch = map_style_file::to_engine_json(&file.settings);
+    let mut theme = serde_json::to_value(&ProtomapsBasemapMapStyle::default().theme).map_err(|why| why.to_string())?;
+    lay(&mut theme, &patch["mapStyle"]["theme"]);
+    let style = ProtomapsBasemapMapStyle::new(serde_json::from_value(theme).map_err(|why| why.to_string())?);
+    let rgb = |key: &str| -> Result<[f64; 3], String> { serde_json::from_value(patch["scene"]["fog"][key].clone()).map_err(|why| format!("{key}: {why}")) };
+    Ok(NightLook { style, sky_color: rgb("skyColor")?, horizon_color: rgb("horizonColor")? })
 }
 
 /// The engine with the window it draws to, which must outlive the surface made of it.
@@ -236,15 +279,30 @@ impl ImmersiveMapEngine {
         self.engine().cancel_animations();
     }
 
-    /// Draws the map by night, or by day again. The tiles on screen stay
-    /// until the ones in the new palette land: the view draws frames while
-    /// `is_loading` says so.
+    /// Draws the map by night, or by day again: the core's night style
+    /// file, or the built-in day. The tiles on screen stay until the ones
+    /// in the new palette land: the view draws frames while `is_loading`
+    /// says so.
     pub fn set_night(&self, night: bool) {
-        self.engine().set_night(night);
+        let mut engine = self.engine();
+        let mut scene = engine.scene_settings();
+        scene.fog = FogSettings::day();
+        // The horizon takes the new map's colour, as under the core's old night.
+        scene.ground_fog.color = None;
+        let style = match (night, night_look()) {
+            (true, Some(look)) => {
+                scene.fog.sky_color = look.sky_color;
+                scene.fog.horizon_color = look.horizon_color;
+                look.style.clone()
+            }
+            _ => ProtomapsBasemapMapStyle::default(),
+        };
+        engine.set_map_style(style);
+        engine.set_scene_settings(scene);
     }
 
     pub fn is_night(&self) -> bool {
-        self.engine().is_night()
+        night_look().is_some_and(|look| *self.engine().map_style() == look.style)
     }
 
     /// The labels from now on: whether the map has them, and the language
