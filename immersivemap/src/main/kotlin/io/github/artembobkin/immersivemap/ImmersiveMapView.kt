@@ -5,6 +5,8 @@ package io.github.artembobkin.immersivemap
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Handler
@@ -14,12 +16,13 @@ import android.view.Choreographer
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.VelocityTracker
-import io.github.artembobkin.immersivemap.engine.EngineOverview
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import kotlin.math.PI
@@ -35,6 +38,10 @@ import kotlin.math.atan2
  * frame (a gesture, a camera command, the surface changing), and then one
  * frame is drawn at the display's next vsync. A change that should show
  * must call [requestFrame].
+ *
+ * Every setting of the map is a style file's ([styleFile]): the view holds
+ * no value of its own, and with no file, or one that cannot be read, it
+ * shows why in the map's place.
  */
 class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: AttributeSet? = null) :
     SurfaceView(context, attrs), SurfaceHolder.Callback {
@@ -50,12 +57,25 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     var onCredits: ((credits: List<String>) -> Unit)? = null
 
     /**
-     * The overview of the globe laid into the tiles, and its credit. Read
-     * when the view makes its engine: when the map first shows, and each
-     * time its surface comes back.
+     * Called on the main thread when the map cannot be drawn, with why (no
+     * style file, or one that cannot be read), and with null once it can.
+     * The view shows the reason in the map's place on its own.
      */
-    @Volatile
-    var overview: ImmersiveMapOverview = ImmersiveMapOverview()
+    var onError: ((reason: String?) -> Unit)? = null
+
+    /**
+     * The style file the map is drawn by: [ImmersiveMapStyleFile.day],
+     * [ImmersiveMapStyleFile.night] or a file of the app's own. Another
+     * file is taken with the map kept on screen while its tiles are made
+     * again. Main thread.
+     */
+    var styleFile: ImmersiveMapStyleFile? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            render.post { takeStyleFile(value) }
+            requestFrame()
+        }
 
     private val renderThread = HandlerThread("ImmersiveMapRender").apply { start() }
     private val render = Handler(renderThread.looper)
@@ -71,12 +91,28 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** The camera to start at, kept until there is an engine to give it to. */
     private var pendingCamera: DoubleArray? = null
 
-    /** Whether the map is drawn by night: given to every engine the view makes. Render thread only. */
-    private var night = false
+    /** The style file every engine the view makes draws by. Render thread only. */
+    private var style: ImmersiveMapStyleFile? = null
 
-    /** Whether the map has labels, and their language: given to every engine the view makes. Render thread only. */
-    private var labelsEnabled = true
-    private var labelLanguage = Locale.getDefault().toLanguageTag()
+    /** The surface to draw to and its size, null with none. Render thread only. */
+    private var surface: Surface? = null
+    private var surfaceWidth = 0
+    private var surfaceHeight = 0
+
+    /**
+     * What the app's code sets over the style file's labels, null for what
+     * the file says: given to every engine the view makes. Render thread only.
+     */
+    private var labelsEnabled: Boolean? = null
+    private var labelLanguage: String? = null
+
+    /** Why the map is not drawn, shown in its place, null while it is. Main thread only. */
+    private var error: String? = null
+    private val errorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = ERROR_TEXT_COLOR
+        textAlign = Paint.Align.CENTER
+        textSize = ERROR_TEXT_SIZE_POINTS * resources.displayMetrics.density
+    }
 
     /** The credits last handed to [onCredits]. Render thread only. */
     private var credits: List<String>? = null
@@ -123,6 +159,108 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     init {
         holder.addCallback(this)
+        // The view draws over its surface: the reason the map is not there.
+        setWillNotDraw(false)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val reason = error ?: return
+        canvas.drawColor(ERROR_BACKGROUND_COLOR)
+        canvas.drawText(reason, width / 2f, height / 2f, errorPaint)
+    }
+
+    /** Shows why the map is not drawn, or the map again with null. Render thread. */
+    private fun report(reason: String?) {
+        post {
+            if (error == reason) return@post
+            error = reason
+            invalidate()
+            onError?.invoke(reason)
+        }
+    }
+
+    /** The language of the device, which the names are written in where the style file names none. */
+    private fun systemLanguage() = Locale.getDefault().toLanguageTag()
+
+    /** The style file's bytes, null (and the reason shown) with no file or one that cannot be opened. Render thread. */
+    private fun readStyle(): ByteArray? {
+        val file = style
+        if (file == null) {
+            report("No style file: the map is drawn by an .imstyle file.")
+            return null
+        }
+        return try {
+            file.read(context)
+        } catch (failure: IOException) {
+            report("The style file could not be opened: ${failure.message}")
+            null
+        }
+    }
+
+    /** Draws by another style file from now on, making the engine when a surface waited for a file. Render thread. */
+    private fun takeStyleFile(file: ImmersiveMapStyleFile?) {
+        style = file
+        val current = engine
+        if (current == null) {
+            makeEngine()
+            return
+        }
+        val taken = readStyle()?.let { bytes ->
+            try {
+                current.setStyleFile(bytes, systemLanguage())
+                true
+            } catch (failure: MapEngineException) {
+                report(failure.message)
+                false
+            }
+        } ?: false
+        if (taken) {
+            report(null)
+        } else {
+            // With no file to draw by there is no map: the reason stands in its place.
+            destroyEngine()
+        }
+    }
+
+    /** Makes the engine over the surface, when there is one and a style file to draw by. Render thread. */
+    private fun makeEngine() {
+        val surface = surface ?: return
+        val bytes = readStyle() ?: return
+        // The engine takes over the window's reference, and releases it even when it cannot be made.
+        val window = NativeWindows.acquire(surface)
+        val labels = LabelImages.read(context)
+        credits = null
+        engine = try {
+            if (window == 0L) {
+                null
+            } else {
+                ImmersiveMapEngine(
+                    window, context.cacheDir.absolutePath, surfaceWidth, surfaceHeight, density, bytes, systemLanguage(),
+                    OverviewArchive.read(context), labels, TreeModel.read(context),
+                )
+            }
+        } catch (failure: MapEngineException) {
+            // The engine logged why; the reason stands in the map's place.
+            report(failure.message)
+            null
+        }
+        val made = engine ?: return
+        report(null)
+        pendingCamera?.let { camera ->
+            made.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
+            pendingCamera = null
+        }
+        // A new engine has the file's labels: it takes what the app's code set over them.
+        if (labelsEnabled != null || labelLanguage != null) made.setLabels(labelsEnabled, labelLanguage)
+    }
+
+    /** Destroys the engine, and stops its frames. Render thread. */
+    private fun destroyEngine() {
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
+        frameRequested = false
+        engine?.close()
+        engine = null
     }
 
     override fun onAttachedToWindow() {
@@ -174,23 +312,12 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     }
 
     /**
-     * Draws the map by night, or by day again. The map stays on screen
-     * while its tiles are made again in the other palette.
+     * Shows the labels, or hides them, over what the style file says: the
+     * place names, the POIs, the street names and the names on the water
+     * alike. Null leaves it to the file. The map stays on screen while its
+     * tiles are made again.
      */
-    fun setNight(night: Boolean) {
-        render.post {
-            this.night = night
-            engine?.setNight(night)
-        }
-        requestFrame()
-    }
-
-    /**
-     * Shows the labels, or hides them: the place names, the POIs, the
-     * street names and the names on the water alike. The map stays on
-     * screen while its tiles are made again.
-     */
-    fun setLabelsEnabled(enabled: Boolean) {
+    fun setLabelsEnabled(enabled: Boolean?) {
         render.post {
             labelsEnabled = enabled
             engine?.setLabels(labelsEnabled, labelLanguage)
@@ -200,12 +327,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /**
      * Writes the names in a language, by its code (`"en"`, `"ru"`,
-     * `"pt-BR"`): the device's language by default. A name the map has not
-     * in that language falls back to English, then to the local name. The
+     * `"pt-BR"`), over what the style file says. Null leaves it to the
+     * file, which names a language or takes the device's. What a name the
+     * map has not in that language falls back to is the file's too. The
      * built-in font has Latin and Cyrillic letters only. The map stays on
      * screen while its tiles are made again.
      */
-    fun setLabelLanguage(code: String) {
+    fun setLabelLanguage(code: String?) {
         render.post {
             labelLanguage = code
             engine?.setLabels(labelsEnabled, labelLanguage)
@@ -228,28 +356,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val surface = holder.surface
         val (width, height) = holder.surfaceFrame.let { it.width() to it.height() }
         render.post {
-            // The engine takes over the window's reference, and releases it even when it cannot be made.
-            val window = NativeWindows.acquire(surface)
-            val overview = overview
-            // The archive is read once a process, and not at all with the overview off.
-            val archive = if (overview.isEnabled) OverviewArchive.read(context) else null
-            val settings = EngineOverview(archive, overview.isEnabled, overview.creditMaximumZoom)
-            val labels = LabelImages.read(context)
-            val treeModel = TreeModel.read(context)
-            credits = null
-            engine = try {
-                if (window == 0L) null else ImmersiveMapEngine(window, context.cacheDir.absolutePath, width, height, density, settings, labels, treeModel)
-            } catch (error: MapEngineException) {
-                // The engine logged why; the view stays empty.
-                null
-            }
-            pendingCamera?.let { camera ->
-                engine?.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
-                pendingCamera = null
-            }
-            // A new surface makes a new engine, by day: it takes the view's palette.
-            if (night) engine?.setNight(true)
-            engine?.setLabels(labelsEnabled, labelLanguage)
+            this.surface = surface
+            surfaceWidth = width
+            surfaceHeight = height
+            makeEngine()
         }
         requestFrame()
     }
@@ -262,10 +372,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         // The surface is gone when this returns: the engine that draws to it is destroyed first.
         val done = CountDownLatch(1)
         render.post {
-            Choreographer.getInstance().removeFrameCallback(frameCallback)
-            frameRequested = false
-            engine?.close()
-            engine = null
+            destroyEngine()
+            surface = null
             done.countDown()
         }
         done.await()
@@ -491,5 +599,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
         /** How long after a frame the next one comes while tiles are on their way. */
         const val LOADING_FRAME_DELAY_MILLIS = 50L
+
+        /** The reason the map is not drawn, in its place: grey words on near black. */
+        const val ERROR_BACKGROUND_COLOR = 0xFF101010.toInt()
+        const val ERROR_TEXT_COLOR = 0xFFB0B0B0.toInt()
+        const val ERROR_TEXT_SIZE_POINTS = 14f
     }
 }

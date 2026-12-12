@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import io.github.artembobkin.immersivemap.ImmersiveMap
 import io.github.artembobkin.immersivemap.ImmersiveMapNotices
+import io.github.artembobkin.immersivemap.ImmersiveMapStyleFile
 import io.github.artembobkin.immersivemap.rememberImmersiveMapState
 
 /**
@@ -51,7 +52,8 @@ class MainActivity : ComponentActivity() {
             var labels by remember { mutableStateOf(true) }
             var notices by remember { mutableStateOf(false) }
             Box(Modifier.fillMaxSize()) {
-                ImmersiveMap(Modifier.fillMaxSize(), map, onFrame = { tiles = it })
+                // The map is drawn by a style file: the day's or the night's the library ships.
+                ImmersiveMap(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day, Modifier.fillMaxSize(), map, onFrame = { tiles = it })
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)
@@ -67,10 +69,7 @@ class MainActivity : ComponentActivity() {
                     FilledTonalButton(onClick = { map.tiltBy(-0.15) }) { Text("Level") }
                     FilledTonalButton(onClick = { map.setCameraPosition(40.7128, -74.0060, 14.0, 0.4, 1.0) }) { Text("New York") }
                     FilledTonalButton(onClick = { map.setCameraPosition(48.0, 10.0, 2.0) }) { Text("Globe") }
-                    FilledTonalButton(onClick = {
-                        night = !night
-                        map.setNight(night)
-                    }) { Text(if (night) "Day" else "Night") }
+                    FilledTonalButton(onClick = { night = !night }) { Text(if (night) "Day" else "Night") }
                     FilledTonalButton(onClick = {
                         labels = !labels
                         map.setLabelsEnabled(labels)

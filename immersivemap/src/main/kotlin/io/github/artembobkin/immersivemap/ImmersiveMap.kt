@@ -35,9 +35,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 class ImmersiveMapState internal constructor() {
     private var view: ImmersiveMapView? = null
     private var pendingCamera: DoubleArray? = null
-    private var pendingNight: Boolean? = null
     private var pendingLabelsEnabled: Boolean? = null
     private var pendingLabelLanguage: String? = null
+
+    /** Whether a label command is kept: null is itself a command, leaving the labels to the file. */
+    private var hasPendingLabelsEnabled = false
+    private var hasPendingLabelLanguage = false
 
     /** Puts the camera at a latitude and longitude in degrees, the bearing and the pitch in radians. */
     fun setCameraPosition(latitude: Double, longitude: Double, zoom: Double, bearing: Double = 0.0, pitch: Double = 0.0) {
@@ -50,36 +53,30 @@ class ImmersiveMapState internal constructor() {
     }
 
     /**
-     * Draws the map by night, or by day again (the built-in style's
-     * palettes). The map stays on screen while its tiles are made again.
+     * Shows the labels, or hides them, over what the style file says: null
+     * leaves it to the file. The map stays on screen while its tiles are
+     * made again.
      */
-    fun setNight(night: Boolean) {
-        val current = view
-        if (current == null) {
-            pendingNight = night
-        } else {
-            current.setNight(night)
-        }
-    }
-
-    /** Shows the labels, or hides them. The map stays on screen while its tiles are made again. */
-    fun setLabelsEnabled(enabled: Boolean) {
+    fun setLabelsEnabled(enabled: Boolean?) {
         val current = view
         if (current == null) {
             pendingLabelsEnabled = enabled
+            hasPendingLabelsEnabled = true
         } else {
             current.setLabelsEnabled(enabled)
         }
     }
 
     /**
-     * Writes the names in a language by its code (`"en"`, `"ru"`): the
-     * device's language until this is called.
+     * Writes the names in a language by its code (`"en"`, `"ru"`), over
+     * what the style file says: null leaves it to the file, which names a
+     * language or takes the device's.
      */
-    fun setLabelLanguage(code: String) {
+    fun setLabelLanguage(code: String?) {
         val current = view
         if (current == null) {
             pendingLabelLanguage = code
+            hasPendingLabelLanguage = true
         } else {
             current.setLabelLanguage(code)
         }
@@ -94,11 +91,11 @@ class ImmersiveMapState internal constructor() {
         this.view = view
         pendingCamera?.let { view.setCameraPosition(it[0], it[1], it[2], it[3], it[4]) }
         pendingCamera = null
-        pendingNight?.let(view::setNight)
-        pendingNight = null
-        pendingLabelsEnabled?.let(view::setLabelsEnabled)
+        if (hasPendingLabelsEnabled) view.setLabelsEnabled(pendingLabelsEnabled)
+        hasPendingLabelsEnabled = false
         pendingLabelsEnabled = null
-        pendingLabelLanguage?.let(view::setLabelLanguage)
+        if (hasPendingLabelLanguage) view.setLabelLanguage(pendingLabelLanguage)
+        hasPendingLabelLanguage = false
         pendingLabelLanguage = null
     }
 
@@ -120,21 +117,23 @@ private const val ATTRIBUTION_URL = "https://www.openstreetmap.org/copyright"
 private const val CREDIT_SEPARATOR = " · "
 
 /**
- * The map, with its data's credits in the bottom right corner, which open
- * the tiles' licence when tapped. The engine says which credits show at the
- * zoom: the tiles' OpenStreetMap credit always, the overview's biomes below
- * [ImmersiveMapOverview.creditMaximumZoom]. [onFrame] is called after every
- * frame with the number of tiles it drew: frames are drawn on demand, so it
- * is quiet while nothing moves.
+ * The map, drawn by [styleFile], with its data's credits in the bottom
+ * right corner, which open the tiles' licence when tapped. Every setting of
+ * the map is the file's: [ImmersiveMapStyleFile.day] and
+ * [ImmersiveMapStyleFile.night] are the two the library ships, and another
+ * file given later is taken with the map kept on screen. A file that cannot
+ * be read shows why in the map's place.
  *
- * [overview] is read when the map's engine is made: when it first shows,
- * and each time its surface comes back.
+ * The engine says which credits show at the zoom: the tiles' OpenStreetMap
+ * credit always, the overview's biomes below the zoom the file names.
+ * [onFrame] is called after every frame with the number of tiles it drew:
+ * frames are drawn on demand, so it is quiet while nothing moves.
  */
 @Composable
 fun ImmersiveMap(
+    styleFile: ImmersiveMapStyleFile,
     modifier: Modifier = Modifier,
     state: ImmersiveMapState = rememberImmersiveMapState(),
-    overview: ImmersiveMapOverview = ImmersiveMapOverview(),
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
@@ -144,14 +143,14 @@ fun ImmersiveMap(
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
                 ImmersiveMapView(context).also { view ->
-                    view.overview = overview
+                    view.styleFile = styleFile
                     view.onCredits = { credits = it }
                     state.attach(view)
                 }
             },
             update = { view ->
                 view.onFrame = onFrame
-                view.overview = overview
+                view.styleFile = styleFile
             },
             onRelease = { state.detach() },
         )
