@@ -77,14 +77,6 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             requestFrame()
         }
 
-    /**
-     * Where the glyphs of the labels' text come from: the device's fonts,
-     * every script it has a font for, or the library's baked atlases. Read
-     * when the view makes its engine.
-     */
-    @Volatile
-    var glyphs: ImmersiveMapGlyphs = ImmersiveMapGlyphs.SYSTEM
-
     private val renderThread = HandlerThread("ImmersiveMapRender").apply { start() }
     private val render = Handler(renderThread.looper)
 
@@ -217,17 +209,22 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val taken = readStyle()?.let { bytes ->
             try {
                 current.setStyleFile(bytes, systemLanguage())
-                true
             } catch (failure: MapEngineException) {
                 report(failure.message)
-                false
+                null
             }
-        } ?: false
-        if (taken) {
-            report(null)
-        } else {
+        }
+        when (taken) {
+            true -> report(null)
+            // The file draws its text from other glyphs than the engine's (`labels.glyphs`),
+            // which an engine takes when it is made: a new one, where the camera is.
+            false -> {
+                pendingCamera = current.cameraPosition().toDoubleArray()
+                destroyEngine()
+                makeEngine()
+            }
             // With no file to draw by there is no map: the reason stands in its place.
-            destroyEngine()
+            null -> destroyEngine()
         }
     }
 
@@ -237,7 +234,6 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val bytes = readStyle() ?: return
         // The engine takes over the window's reference, and releases it even when it cannot be made.
         val window = NativeWindows.acquire(surface)
-        val labels = LabelImages.read(context)
         credits = null
         engine = try {
             if (window == 0L) {
@@ -245,8 +241,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             } else {
                 ImmersiveMapEngine(
                     window, context.cacheDir.absolutePath, surfaceWidth, surfaceHeight, density, bytes, systemLanguage(),
-                    OverviewArchive.read(context), labels, if (glyphs == ImmersiveMapGlyphs.SYSTEM) SystemFonts else null,
-                    TreeModel.read(context),
+                    OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModel.read(context),
                 )
             }
         } catch (failure: MapEngineException) {
@@ -339,8 +334,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      * `"pt-BR"`), over what the style file says. Null leaves it to the
      * file, which names a language or takes the device's. What a name the
      * map has not in that language falls back to is the file's too. The
-     * device's fonts write every script they have ([glyphs]); the baked
-     * atlases have Latin and Cyrillic letters only. The map stays on
+     * device's fonts write every script they have; the baked atlases,
+     * for a file that asks for them (`labels.glyphs`), have Latin and
+     * Cyrillic letters only. The map stays on
      * screen while its tiles are made again.
      */
     fun setLabelLanguage(code: String?) {

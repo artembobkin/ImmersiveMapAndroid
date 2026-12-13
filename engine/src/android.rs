@@ -19,7 +19,7 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
 use map_render::labels::atlases::LabelImages;
-use map_render::{GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
+use map_render::{GlyphChoice, GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 
@@ -71,19 +71,22 @@ impl std::error::Error for MapEngineError {}
 
 /// The images the labels are drawn from, as the app ships them (the
 /// library's `atlas.webp`, `atlas_thin.webp` and `poi_sprites.webp` assets,
-/// from the core's `map-assets`). With them the tiles lay their labels out.
-#[derive(uniffi::Record)]
-pub struct EngineLabelImages {
-    pub text_atlas: Vec<u8>,
-    pub thin_text_atlas: Vec<u8>,
-    pub poi_sprites: Vec<u8>,
+/// from the core's `map-assets`), each read when the engine asks for it and
+/// nothing for one the app was packaged without. With the POI sprites the
+/// tiles lay their labels out. The two text atlases are asked for only
+/// when the style file's `labels.glyphs` says the text is drawn from them.
+#[uniffi::export(with_foreign)]
+pub trait EngineLabelImages: Send + Sync {
+    fn poi_sprites(&self) -> Option<Vec<u8>>;
+    fn text_atlas(&self) -> Option<Vec<u8>>;
+    fn thin_text_atlas(&self) -> Option<Vec<u8>>;
 }
 
 /// The system's fonts, as the app's Kotlin gives them (`SystemFonts`, over
 /// `android.graphics.Paint`): what measures and draws the pieces of the
 /// map's text, so the names are written in every script the device has a
 /// font for, shaped and fallen back as the system does. Measured from the
-/// threads that parse the tiles, drawn from the render thread. The core's
+/// and drawn from the threads that load the tiles, several at once. The core's
 /// `map_render::SystemFonts`; sizes are in pixels at the atlas's em, 48.
 #[uniffi::export(with_foreign)]
 pub trait EngineFonts: Send + Sync {
@@ -156,6 +159,9 @@ struct Drawing {
     engine: MapEngine,
     /// The labels as the style file states them, under the modifiers.
     file_labels: LabelSettings,
+    /// What the app brought to the engine, by which a new style file is
+    /// told from one that needs a new engine (`MapEngine::takes`).
+    tiles: TileSettings,
     label_modifiers: LabelModifiers,
     _window: NativeWindow,
 }
@@ -185,13 +191,14 @@ impl ImmersiveMapEngine {
     /// names no language. The tiles it fetches are kept under `cache_dir`,
     /// with the overview of `overview_archive` laid into them when the app
     /// ships one and the file says so, their labels when `labels` brings
-    /// the images, their text in the system's fonts when `fonts` brings
-    /// them (else from the baked atlases of `labels`), and the trees of the woods and the parks when
+    /// the POI sprites, their text as the file's `labels.glyphs` says: in
+    /// the system's fonts, which `fonts` brings, or from the baked atlases
+    /// of `labels`. The trees of the woods and the parks stand when
     /// `tree_model` brings the model (the library's
     /// `tree_broadleaf.immtree` asset, from the core's `map-assets`).
     #[uniffi::constructor]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Option<EngineLabelImages>, fonts: Option<Arc<dyn EngineFonts>>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
+    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let failed = |reason: String| {
             log::error!("the engine could not be made: {reason}");
@@ -217,17 +224,19 @@ impl ImmersiveMapEngine {
         if let Some(model) = tree_model {
             tiles = tiles.with_tree_model(Arc::from(model));
         }
-        if let Some(images) = labels {
-            tiles = tiles.with_labels(LabelImages { text_atlas: Arc::from(images.text_atlas), thin_text_atlas: Arc::from(images.thin_text_atlas), poi_sprites: Arc::from(images.poi_sprites) });
-        }
-        if let Some(fonts) = fonts {
-            tiles = tiles.with_system_glyphs(Arc::new(Fonts(fonts)));
+        tiles = tiles.with_system_fonts(Arc::new(Fonts(fonts)));
+        if let Some(poi_sprites) = labels.poi_sprites() {
+            // The baked atlases are read only for a file that draws its text from them.
+            let baked = matches!(tiles.glyph_choice(&settings), GlyphChoice::Baked);
+            let atlas = |bytes: Option<Vec<u8>>| bytes.map(Arc::<[u8]>::from);
+            let (text_atlas, thin_text_atlas) = if baked { (atlas(labels.text_atlas()), atlas(labels.thin_text_atlas())) } else { (None, None) };
+            tiles = tiles.with_labels(LabelImages { text_atlas, thin_text_atlas, poi_sprites: Arc::from(poi_sprites) });
         }
         let engine = pollster::block_on(MapEngine::with_surface(&instance, surface, width, height, f64::from(density), &tiles, &settings)).map_err(|error| failed(error.to_string()))?;
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, label_modifiers: LabelModifiers::default(), _window: window }) }))
+        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: window }) }))
     }
 
     pub fn resize(&self, width: i32, height: i32) {
@@ -331,15 +340,28 @@ impl ImmersiveMapEngine {
     /// reads when it is made. What `set_labels` set stays over the new
     /// file. The tiles on screen stay until the ones in the new style land:
     /// the view draws frames while `is_loading` says so. A file that
-    /// cannot be read throws and leaves the map as it was.
-    pub fn set_style_file(&self, style_file: Vec<u8>, system_language: String) -> Result<(), MapEngineError> {
+    /// cannot be read throws and leaves the map as it was. False, with the
+    /// map as it was, for a file whose text is drawn from other glyphs
+    /// than this engine's (`labels.glyphs`): the view makes a new engine by
+    /// that file, at this one's `camera_position`.
+    pub fn set_style_file(&self, style_file: Vec<u8>, system_language: String) -> Result<bool, MapEngineError> {
         let settings = settings_of(&style_file, &system_language)?;
         let mut drawing = self.engine();
+        if !drawing.0.engine.takes(&drawing.0.tiles, &settings) {
+            return Ok(false);
+        }
         drawing.0.engine.set_settings(&settings);
         let labels = drawing.0.label_modifiers.over(&settings.labels);
         drawing.0.engine.set_label_settings(labels);
         drawing.0.file_labels = settings.labels;
-        Ok(())
+        Ok(true)
+    }
+
+    /// Where the camera is: the latitude and longitude it looks at,
+    /// degrees, its zoom, and its bearing and pitch, radians, as
+    /// `set_camera_position` takes them.
+    pub fn camera_position(&self) -> Vec<f64> {
+        self.engine().camera_position().to_vec()
     }
 
     /// The labels the app's code sets over the style file's: whether the

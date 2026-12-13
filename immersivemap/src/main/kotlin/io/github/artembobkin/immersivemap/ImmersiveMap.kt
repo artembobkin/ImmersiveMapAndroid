@@ -128,16 +128,12 @@ private const val CREDIT_SEPARATOR = " · "
  * credit always, the overview's biomes below the zoom the file names.
  * [onFrame] is called after every frame with the number of tiles it drew:
  * frames are drawn on demand, so it is quiet while nothing moves.
- *
- * [glyphs] is read when the map's engine is made: when it first shows, and
- * each time its surface comes back.
  */
 @Composable
 fun ImmersiveMap(
     styleFile: ImmersiveMapStyleFile,
     modifier: Modifier = Modifier,
     state: ImmersiveMapState = rememberImmersiveMapState(),
-    glyphs: ImmersiveMapGlyphs = ImmersiveMapGlyphs.SYSTEM,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
@@ -148,7 +144,6 @@ fun ImmersiveMap(
             factory = { context ->
                 ImmersiveMapView(context).also { view ->
                     view.styleFile = styleFile
-                    view.glyphs = glyphs
                     view.onCredits = { credits = it }
                     state.attach(view)
                 }
@@ -156,7 +151,6 @@ fun ImmersiveMap(
             update = { view ->
                 view.onFrame = onFrame
                 view.styleFile = styleFile
-                view.glyphs = glyphs
             },
             onRelease = { state.detach() },
         )
