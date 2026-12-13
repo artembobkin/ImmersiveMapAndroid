@@ -20,6 +20,7 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.VelocityTracker
+import io.github.artembobkin.immersivemap.engine.EngineGlyphs
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
 import java.io.IOException
@@ -105,6 +106,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      */
     private var labelsEnabled: Boolean? = null
     private var labelLanguage: String? = null
+    private var labelGlyphs: ImmersiveMapGlyphs? = null
 
     /** Why the map is not drawn, shown in its place, null while it is. Main thread only. */
     private var error: String? = null
@@ -241,7 +243,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             } else {
                 ImmersiveMapEngine(
                     window, context.cacheDir.absolutePath, surfaceWidth, surfaceHeight, density, bytes, systemLanguage(),
-                    OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModel.read(context),
+                    OverviewArchive.read(context), LabelImages.of(context), SystemFonts,
+                    when (labelGlyphs) {
+                        ImmersiveMapGlyphs.SYSTEM -> EngineGlyphs.SYSTEM
+                        ImmersiveMapGlyphs.BAKED -> EngineGlyphs.BAKED
+                        null -> null
+                    },
+                    TreeModel.read(context),
                 )
             }
         } catch (failure: MapEngineException) {
@@ -335,14 +343,32 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      * file, which names a language or takes the device's. What a name the
      * map has not in that language falls back to is the file's too. The
      * device's fonts write every script they have; the baked atlases,
-     * for a file that asks for them (`labels.glyphs`), have Latin and
-     * Cyrillic letters only. The map stays on
-     * screen while its tiles are made again.
+     * for a file that asks for them (`labels.glyphs`) or an app that does
+     * ([setLabelGlyphs]), have Latin and Cyrillic letters only. The map
+     * stays on screen while its tiles are made again.
      */
     fun setLabelLanguage(code: String?) {
         render.post {
             labelLanguage = code
             engine?.setLabels(labelsEnabled, labelLanguage)
+        }
+        requestFrame()
+    }
+
+    /**
+     * Draws the text with the device's fonts or from the library's baked
+     * atlases, over what the style file says (`labels.glyphs`). Null
+     * leaves it to the file. An engine takes its glyphs when it is made,
+     * so the view makes a new one where the camera is.
+     */
+    fun setLabelGlyphs(glyphs: ImmersiveMapGlyphs?) {
+        render.post {
+            if (labelGlyphs == glyphs) return@post
+            labelGlyphs = glyphs
+            val current = engine ?: return@post
+            pendingCamera = current.cameraPosition().toDoubleArray()
+            destroyEngine()
+            makeEngine()
         }
         requestFrame()
     }

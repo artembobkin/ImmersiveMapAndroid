@@ -10,6 +10,23 @@ import io.github.artembobkin.immersivemap.engine.EngineLabelImages
 import java.io.IOException
 
 /**
+ * Where the glyphs of the map's text come from, for an app that says so
+ * in code over the style file's `labels.glyphs`
+ * ([ImmersiveMapState.setLabelGlyphs]).
+ */
+enum class ImmersiveMapGlyphs {
+    /**
+     * The device's fonts: every script it has a font for, Arabic, Hindi,
+     * Chinese and the rest, as the system writes them. The text looks as
+     * the device's own does, so it differs between devices.
+     */
+    SYSTEM,
+
+    /** The atlases the library ships, Latin and Cyrillic only: the same look on every device. */
+    BAKED,
+}
+
+/**
  * The images the labels are drawn from, in the library's assets (the core's
  * `map-assets`): the POI sprites, and the bold and thin text atlases of
  * the baked glyphs. Each is read when the engine first asks for it and
