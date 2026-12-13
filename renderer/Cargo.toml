@@ -3,6 +3,7 @@ name = "map-renderer"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/artembobkin/ImmersiveMapAndroid"
 description = "The Android renderer: the core's camera, tiles and style drawn with Vulkan on the shaders of map-shaders, the tiles loaded from a PMTiles archive over HTTP or from a file. It runs on the machine it is written on too, off the screen, where its tests are."
 
 [dependencies]

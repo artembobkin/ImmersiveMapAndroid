@@ -18,10 +18,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
-use map_render::labels::atlases::LabelImages;
-use map_render::{GlyphChoice, GlyphHost, LabelGlyphs, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
+use map_renderer::labels::atlases::LabelImages;
+use map_renderer::{GlyphChoice, GlyphHost, LabelGlyphs, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
 use ndk::native_window::NativeWindow;
-use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 
 fn init_logging() {
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("ImmersiveMap"));
@@ -87,7 +86,7 @@ pub trait EngineLabelImages: Send + Sync {
 /// map's text, so the names are written in every script the device has a
 /// font for, shaped and fallen back as the system does. Measured from the
 /// and drawn from the threads that load the tiles, several at once. The core's
-/// `map_render::SystemFonts`; sizes are in pixels at the atlas's em, 48.
+/// `map_renderer::SystemFonts`; sizes are in pixels at the atlas's em, 48.
 #[uniffi::export(with_foreign)]
 pub trait EngineFonts: Send + Sync {
     /// A piece's advance and the box of its picture from its place on the
@@ -234,13 +233,6 @@ impl ImmersiveMapEngine {
         let window = unsafe { NativeWindow::from_ptr(pointer) };
         // Before anything is made of the window: with no file there is nothing to draw by.
         let settings = with_glyphs(settings_of(&style_file, &system_language)?, glyphs);
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(descriptor);
-        let window_handle = AndroidNdkWindowHandle::new(window.ptr().cast());
-        let target = wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: Some(RawDisplayHandle::Android(AndroidDisplayHandle::new())), raw_window_handle: RawWindowHandle::AndroidNdk(window_handle) };
-        // Safety: the window is kept beside the engine and dropped after it, so it outlives the surface.
-        let surface = unsafe { instance.create_surface_unsafe(target) }.map_err(|error| failed(error.to_string()))?;
         let (width, height) = (width.max(1) as u32, height.max(1) as u32);
         let mut tiles = TileSettings::new(Some(cache_dir.into()));
         if let Some(archive) = overview_archive {
@@ -257,7 +249,8 @@ impl ImmersiveMapEngine {
             let (text_atlas, thin_text_atlas) = if baked { (atlas(labels.text_atlas()), atlas(labels.thin_text_atlas())) } else { (None, None) };
             tiles = tiles.with_labels(LabelImages { text_atlas, thin_text_atlas, poi_sprites: Arc::from(poi_sprites) });
         }
-        let engine = pollster::block_on(MapEngine::with_surface(&instance, surface, width, height, f64::from(density), &tiles, &settings)).map_err(|error| failed(error.to_string()))?;
+        // Safety: the window is kept beside the engine and dropped after it.
+        let engine = unsafe { MapEngine::with_window(window.ptr().as_ptr().cast(), width, height, f64::from(density), &tiles, &settings) }.map_err(|error| failed(error.to_string()))?;
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }

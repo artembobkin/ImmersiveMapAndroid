@@ -6,6 +6,7 @@ plugins {
 // The ABIs the engine is built for: 64-bit devices, and the emulator of an Intel machine.
 val engineAbis = listOf("arm64-v8a", "x86_64")
 val engineDirectory = rootProject.layout.projectDirectory.dir("engine")
+val rendererDirectory = rootProject.layout.projectDirectory.dir("renderer")
 val engineLibraries = layout.buildDirectory.dir("engine/jniLibs")
 val engineBinding = layout.buildDirectory.dir("generated/uniffi/kotlin")
 val engineAssets = layout.buildDirectory.dir("generated/engine/assets")
@@ -55,6 +56,8 @@ val buildEngine = tasks.register<Exec>("buildEngine") {
     inputs.dir(engineDirectory.dir("src"))
     inputs.file(engineDirectory.file("Cargo.toml"))
     inputs.file(engineDirectory.file("Cargo.lock"))
+    inputs.dir(rendererDirectory.dir("src"))
+    inputs.file(rendererDirectory.file("Cargo.toml"))
     outputs.dir(engineLibraries)
     environment("PATH", cargoPath)
     val ndkDirectory = androidComponents.sdkComponents.ndkDirectory
