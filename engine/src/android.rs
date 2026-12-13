@@ -6,7 +6,11 @@
 //! over it, which owns the window from then on. The engine's calls come
 //! from the view's render thread; the lock UniFFI's objects need is never
 //! contended. A call that fails logs why and leaves the engine as it was,
-//! except the constructor, which throws `MapEngineError`.
+//! except the constructor and `set_style_file`, which throw `MapEngineError`.
+//!
+//! Every setting of the map is a style file's (.imstyle): the engine is made
+//! with one and holds no value of its own. What the app's code sets beside
+//! it, the labels on or off and their language, is laid over the file's.
 
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -15,9 +19,7 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
 use map_render::labels::atlases::LabelImages;
-use map_render::scene::FogSettings;
-use map_render::{GlyphHost, LabelLanguage, LabelSettings, MapEngine, OverviewSettings, SystemFonts, TileSettings};
-use map_style::style::default::ProtomapsBasemapMapStyle;
+use map_render::{GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
 use ndk::native_window::NativeWindow;
 use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 
@@ -46,34 +48,26 @@ pub extern "system" fn Java_io_github_artembobkin_immersivemap_NativeWindows_acq
     }
 }
 
-/// Why an engine could not be made.
+/// Why an engine could not be made, or a style file not taken.
 #[derive(Debug, uniffi::Error)]
 pub enum MapEngineError {
     /// The window, the GPU or the device refused: the reason says which.
     Creation { reason: String },
+    /// The bytes are not a style file the engine draws by: not one at all,
+    /// damaged, of another layout, or not whole.
+    StyleFile { reason: String },
 }
 
 impl std::fmt::Display for MapEngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Creation { reason } => write!(f, "the engine could not be made: {reason}"),
+            Self::StyleFile { reason } => write!(f, "the style file could not be read: {reason}"),
         }
     }
 }
 
 impl std::error::Error for MapEngineError {}
-
-/// The overview of the globe the app ships: the archive's bytes (the
-/// library's `overview.pmtiles` asset, from the core's `map-assets`),
-/// whether it is laid into the tiles, and the camera zoom its credit is
-/// shown up to. The core's `OverviewSettings`.
-#[derive(uniffi::Record)]
-pub struct EngineOverview {
-    /// None for an app that ships none: the overview zooms draw the tiles' own land cover.
-    pub archive: Option<Vec<u8>>,
-    pub is_enabled: bool,
-    pub credit_maximum_zoom: f64,
-}
 
 /// The images the labels are drawn from, as the app ships them (the
 /// library's `atlas.webp`, `atlas_thin.webp` and `poi_sprites.webp` assets,
@@ -138,51 +132,41 @@ impl SystemFonts for Fonts {
     }
 }
 
-/// The night as the core's preset style file has it (`presets::NIGHT_FILE`):
-/// the map's style with the night's theme laid over the day's, and the sky.
-struct NightLook {
-    style: ProtomapsBasemapMapStyle,
-    sky_color: [f64; 3],
-    horizon_color: [f64; 3],
+/// What the app's code sets over the style file's labels: `None` leaves
+/// what the file says.
+#[derive(Default)]
+struct LabelModifiers {
+    is_enabled: Option<bool>,
+    language: Option<String>,
 }
 
-/// The night, read once; `None`, logged, for a preset this build cannot read.
-fn night_look() -> Option<&'static NightLook> {
-    static LOOK: std::sync::OnceLock<Option<NightLook>> = std::sync::OnceLock::new();
-    LOOK.get_or_init(|| read_night().map_err(|why| log::error!("the night's style file cannot be read: {why}")).ok()).as_ref()
-}
-
-fn read_night() -> Result<NightLook, String> {
-    use serde_json::Value;
-    /// `patch` laid over `base`: an object's fields one by one, anything else whole.
-    fn lay(base: &mut Value, patch: &Value) {
-        match (base, patch) {
-            (Value::Object(base), Value::Object(patch)) => {
-                for (key, value) in patch {
-                    match base.get_mut(key) {
-                        Some(slot) if slot.is_object() && value.is_object() => lay(slot, value),
-                        _ => {
-                            base.insert(key.clone(), value.clone());
-                        }
-                    }
-                }
-            }
-            (base, patch) => *base = patch.clone(),
+impl LabelModifiers {
+    /// The file's labels with the modifiers laid over.
+    fn over(&self, file: &LabelSettings) -> LabelSettings {
+        LabelSettings {
+            is_enabled: self.is_enabled.unwrap_or(file.is_enabled),
+            language: self.language.as_deref().map_or_else(|| file.language.clone(), LabelLanguage::new),
+            fallback_policy: file.fallback_policy,
         }
     }
-    let file = map_style_file::read(map_style_file::presets::NIGHT_FILE).map_err(|why| format!("{why:?}"))?;
-    let patch = map_style_file::to_engine_json(&file.settings);
-    let mut theme = serde_json::to_value(&ProtomapsBasemapMapStyle::default().theme).map_err(|why| why.to_string())?;
-    lay(&mut theme, &patch["mapStyle"]["theme"]);
-    let style = ProtomapsBasemapMapStyle::new(serde_json::from_value(theme).map_err(|why| why.to_string())?);
-    let rgb = |key: &str| -> Result<[f64; 3], String> { serde_json::from_value(patch["scene"]["fog"][key].clone()).map_err(|why| format!("{key}: {why}")) };
-    Ok(NightLook { style, sky_color: rgb("skyColor")?, horizon_color: rgb("horizonColor")? })
 }
 
 /// The engine with the window it draws to, which must outlive the surface made of it.
 struct Drawing {
     engine: MapEngine,
+    /// The labels as the style file states them, under the modifiers.
+    file_labels: LabelSettings,
+    label_modifiers: LabelModifiers,
     _window: NativeWindow,
+}
+
+/// The settings of a style file's bytes, the names in `system_language` where the file names no language.
+fn settings_of(style_file: &[u8], system_language: &str) -> Result<MapSettings, MapEngineError> {
+    MapSettings::from_style_file(style_file, system_language).map_err(|error| {
+        let reason = error.to_string();
+        log::error!("the style file could not be read: {reason}");
+        MapEngineError::StyleFile { reason }
+    })
 }
 
 /// The map's engine, drawing to one native window.
@@ -196,15 +180,18 @@ impl ImmersiveMapEngine {
     /// An engine drawing to `window`, a number `NativeWindows.acquire` gave,
     /// which it takes over (released with the engine, or at once when it
     /// cannot be made). `width` by `height` pixels at `density` pixels a
-    /// point, the tiles it fetches kept under `cache_dir`, with `overview`
-    /// laid into them, their labels when `labels` brings the images, their
-    /// text in the system's fonts when `fonts` brings them (else from the
-    /// baked atlases of `labels`), and the trees of the woods and the parks
-    /// when `tree_model` brings the model (the library's
+    /// point, drawn by `style_file`, the bytes of an .imstyle file, the
+    /// names in `system_language` (the device's, `"ru-RU"`) where the file
+    /// names no language. The tiles it fetches are kept under `cache_dir`,
+    /// with the overview of `overview_archive` laid into them when the app
+    /// ships one and the file says so, their labels when `labels` brings
+    /// the images, their text in the system's fonts when `fonts` brings
+    /// them (else from the baked atlases of `labels`), and the trees of the woods and the parks when
+    /// `tree_model` brings the model (the library's
     /// `tree_broadleaf.immtree` asset, from the core's `map-assets`).
     #[uniffi::constructor]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, overview: EngineOverview, labels: Option<EngineLabelImages>, fonts: Option<Arc<dyn EngineFonts>>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
+    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Option<EngineLabelImages>, fonts: Option<Arc<dyn EngineFonts>>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let failed = |reason: String| {
             log::error!("the engine could not be made: {reason}");
@@ -213,6 +200,8 @@ impl ImmersiveMapEngine {
         let pointer = NonNull::new(window as *mut ndk_sys::ANativeWindow).ok_or_else(|| failed("no native window".to_owned()))?;
         // Safety: the number is `acquire`'s, with the reference it took, handed over once.
         let window = unsafe { NativeWindow::from_ptr(pointer) };
+        // Before anything is made of the window: with no file there is nothing to draw by.
+        let settings = settings_of(&style_file, &system_language)?;
         let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
         descriptor.backends = wgpu::Backends::VULKAN;
         let instance = wgpu::Instance::new(descriptor);
@@ -221,9 +210,8 @@ impl ImmersiveMapEngine {
         // Safety: the window is kept beside the engine and dropped after it, so it outlives the surface.
         let surface = unsafe { instance.create_surface_unsafe(target) }.map_err(|error| failed(error.to_string()))?;
         let (width, height) = (width.max(1) as u32, height.max(1) as u32);
-        let mut tiles = TileSettings::hosted(Some(cache_dir.into()));
-        tiles.overview = OverviewSettings { is_enabled: overview.is_enabled, credit_maximum_zoom: overview.credit_maximum_zoom };
-        if let Some(archive) = overview.archive {
+        let mut tiles = TileSettings::new(Some(cache_dir.into()));
+        if let Some(archive) = overview_archive {
             tiles = tiles.with_overview(Arc::from(archive));
         }
         if let Some(model) = tree_model {
@@ -235,11 +223,11 @@ impl ImmersiveMapEngine {
         if let Some(fonts) = fonts {
             tiles = tiles.with_system_glyphs(Arc::new(Fonts(fonts)));
         }
-        let engine = pollster::block_on(MapEngine::with_surface(&instance, surface, width, height, f64::from(density), &tiles)).map_err(|error| failed(error.to_string()))?;
+        let engine = pollster::block_on(MapEngine::with_surface(&instance, surface, width, height, f64::from(density), &tiles, &settings)).map_err(|error| failed(error.to_string()))?;
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, _window: window }) }))
+        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, label_modifiers: LabelModifiers::default(), _window: window }) }))
     }
 
     pub fn resize(&self, width: i32, height: i32) {
@@ -336,42 +324,36 @@ impl ImmersiveMapEngine {
         self.engine().cancel_animations();
     }
 
-    /// Draws the map by night, or by day again: the core's night style
-    /// file, or the built-in day. The tiles on screen stay until the ones
-    /// in the new palette land: the view draws frames while `is_loading`
-    /// says so.
-    pub fn set_night(&self, night: bool) {
-        let mut engine = self.engine();
-        let mut scene = engine.scene_settings();
-        scene.fog = FogSettings::day();
-        // The horizon takes the new map's colour, as under the core's old night.
-        scene.ground_fog.color = None;
-        let style = match (night, night_look()) {
-            (true, Some(look)) => {
-                scene.fog.sky_color = look.sky_color;
-                scene.fog.horizon_color = look.horizon_color;
-                look.style.clone()
-            }
-            _ => ProtomapsBasemapMapStyle::default(),
-        };
-        engine.set_map_style(style);
-        engine.set_scene_settings(scene);
+    /// Draws the map by another style file from now on, the bytes of an
+    /// .imstyle file: the night in place of the day, or a file of the
+    /// app's own. Everything the file states is taken, but where the tiles
+    /// come from and whether the overview is laid in, which the engine
+    /// reads when it is made. What `set_labels` set stays over the new
+    /// file. The tiles on screen stay until the ones in the new style land:
+    /// the view draws frames while `is_loading` says so. A file that
+    /// cannot be read throws and leaves the map as it was.
+    pub fn set_style_file(&self, style_file: Vec<u8>, system_language: String) -> Result<(), MapEngineError> {
+        let settings = settings_of(&style_file, &system_language)?;
+        let mut drawing = self.engine();
+        drawing.0.engine.set_settings(&settings);
+        let labels = drawing.0.label_modifiers.over(&settings.labels);
+        drawing.0.engine.set_label_settings(labels);
+        drawing.0.file_labels = settings.labels;
+        Ok(())
     }
 
-    pub fn is_night(&self) -> bool {
-        night_look().is_some_and(|look| *self.engine().map_style() == look.style)
-    }
-
-    /// The labels from now on: whether the map has them, and the language
-    /// of their names by its code (`"en"`, `"ru"`, `"pt-BR"`; the names
-    /// are looked up by its language part). The tiles are made again; the
+    /// The labels the app's code sets over the style file's: whether the
+    /// map has them, and the language of their names by its code (`"en"`,
+    /// `"ru"`, `"pt-BR"`; the names are looked up by its language part).
+    /// `None` leaves what the file says. The tiles are made again; the
     /// ones on screen stay until the new ones land, and the view draws
     /// frames while `is_loading` says so. Nothing happens when the labels
     /// are already so.
-    pub fn set_labels(&self, enabled: bool, language: String) {
-        let mut engine = self.engine();
-        let settings = LabelSettings { is_enabled: enabled, language: LabelLanguage::new(&language), ..engine.label_settings() };
-        engine.set_label_settings(settings);
+    pub fn set_labels(&self, enabled: Option<bool>, language: Option<String>) {
+        let mut drawing = self.engine();
+        drawing.0.label_modifiers = LabelModifiers { is_enabled: enabled, language };
+        let labels = drawing.0.label_modifiers.over(&drawing.0.file_labels);
+        drawing.0.engine.set_label_settings(labels);
     }
 
     /// Whether the map has labels.

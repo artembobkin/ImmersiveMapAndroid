@@ -23,20 +23,18 @@ required-features = ["assets"]
 
 [features]
 bindgen = ["uniffi/cli"]
-assets = ["dep:map-assets"]
+assets = ["dep:map-assets", "dep:map-style-file"]
 
 [dependencies]
 uniffi = "0.33"
 # The files of the core the app ships, for engine-assets alone: the library is handed their bytes.
-map-assets = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "2d2743124a581d3d8ee61ee710a96b7a3a013354", optional = true }
+map-assets = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21", optional = true }
+# The day's and the night's style files the app ships, for engine-assets alone.
+map-style-file = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # The shared engine code (github.com/artembobkin/ImmersiveMapCore), pinned to a commit.
-map-render = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "2d2743124a581d3d8ee61ee710a96b7a3a013354" }
-# The night, the core's preset style file laid over the day's theme.
-map-style = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "2d2743124a581d3d8ee61ee710a96b7a3a013354" }
-map-style-file = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "2d2743124a581d3d8ee61ee710a96b7a3a013354" }
-serde_json = "1"
+map-render = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "1faec35c12a278b51c59f257f4b077ee993ecc21" }
 wgpu = "30"
 log = "0.4"
 # Only for the one call UniFFI cannot make: the native window of a Surface.

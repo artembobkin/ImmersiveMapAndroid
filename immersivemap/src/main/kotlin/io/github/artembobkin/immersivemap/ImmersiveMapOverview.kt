@@ -10,22 +10,10 @@ import java.io.IOException
 /**
  * The overview of the globe the library ships: the biomes, lakes and roads
  * laid into the map's tiles at zooms 0 to 7 (the core's `map-assets`), with
- * the credit the biomes' licence asks for. The web's and iOS's
- * `OverviewSettings`.
- *
- * @property isEnabled Whether the overview's layers are laid into the tiles.
- *   Off, the overview zooms draw the tiles' own land cover alone, and the
- *   credit goes.
- * @property creditMaximumZoom The camera zoom the overview's credit is shown
- *   up to, not including: about where the biomes give way to the tiles' own
- *   land cover.
+ * the credit the biomes' licence asks for. Whether it is laid in, and the
+ * zoom its credit is shown up to, are the style file's (`tiles.overview`).
+ * The archive's bytes, read from the library's assets once per process.
  */
-data class ImmersiveMapOverview(
-    val isEnabled: Boolean = true,
-    val creditMaximumZoom: Double = 8.0,
-)
-
-/** The archive's bytes, read from the library's assets once per process. */
 internal object OverviewArchive {
     private const val ASSET = "immersivemap/overview.pmtiles"
 
