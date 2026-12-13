@@ -45,11 +45,12 @@ fn settle(engine: &mut MapEngine) -> map_renderer::FrameStats {
 
 /// The medians, ms: a frame with its read back; a frame on a busy GPU, no
 /// read back (what a frame costs the device during a gesture); `render`
-/// alone on the CPU.
-fn time(engine: &mut MapEngine) -> (f64, f64, f64) {
+/// alone on the CPU; the GPU's own time for a frame, by its clock.
+fn time(engine: &mut MapEngine) -> [f64; 4] {
     let mut whole = Vec::with_capacity(FRAMES);
     let mut gpu = Vec::with_capacity(FRAMES);
     let mut encode = Vec::with_capacity(FRAMES);
+    let mut own = Vec::with_capacity(FRAMES);
     for _ in 0..FRAMES {
         let started = Instant::now();
         engine.render().expect("a frame");
@@ -70,6 +71,7 @@ fn time(engine: &mut MapEngine) -> (f64, f64, f64) {
             let encoding = Instant::now();
             engine.render().expect("a frame");
             encode.push(encoding.elapsed().as_secs_f64() * 1000.0);
+            own.push(engine.last_gpu_seconds().unwrap_or(f64::NAN) * 1000.0);
         }
         engine.device().wait_idle();
         gpu.push(started.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64);
@@ -78,7 +80,7 @@ fn time(engine: &mut MapEngine) -> (f64, f64, f64) {
         values.sort_by(f64::total_cmp);
         values[values.len() / 2]
     };
-    (median(&mut whole), median(&mut gpu), median(&mut encode))
+    [median(&mut whole), median(&mut gpu), median(&mut encode), median(&mut own)]
 }
 
 fn main() {
@@ -101,7 +103,7 @@ fn main() {
         scene.atmosphere.is_enabled = false;
         engine.set_scene_settings(scene);
     }
-    println!("camera, rings, frame+readback ms, frame ms, render ms, targets, far targets, placements, draws, resident tiles, resident MB, PSS MB, RSS MB");
+    println!("camera, rings, frame+readback ms, frame ms, render ms, GPU ms, targets, far targets, placements, draws, resident tiles, resident MB, PSS MB, RSS MB");
     for spec in &args[1..] {
         let (name, values) = spec.split_once(':').expect("NAME:LAT,LON,ZOOM[,PITCH]");
         let numbers: Vec<f64> = values.split(',').map(|value| value.parse().expect("a number")).collect();
@@ -114,7 +116,7 @@ fn main() {
             engine.set_far_rings_drawn(drawn);
             settled.push(settle(&mut engine));
         }
-        let mut rounds: [Vec<(f64, f64, f64)>; 2] = [Vec::new(), Vec::new()];
+        let mut rounds: [Vec<[f64; 4]>; 2] = [Vec::new(), Vec::new()];
         for _ in 0..ROUNDS {
             for (index, drawn) in [true, false].into_iter().enumerate() {
                 engine.set_far_rings_drawn(drawn);
@@ -124,15 +126,15 @@ fn main() {
         for (index, drawn) in [true, false].into_iter().enumerate() {
             engine.set_far_rings_drawn(drawn);
             let stats = settled[index];
-            let median = |pick: fn(&(f64, f64, f64)) -> f64| {
-                let mut values: Vec<f64> = rounds[index].iter().map(pick).collect();
+            let median = |which: usize| {
+                let mut values: Vec<f64> = rounds[index].iter().map(|times| times[which]).collect();
                 values.sort_by(f64::total_cmp);
                 values[values.len() / 2]
             };
-            let (with_readback, frame, render) = (median(|t| t.0), median(|t| t.1), median(|t| t.2));
+            let [with_readback, frame, render, gpu] = [0, 1, 2, 3].map(median);
             let (pss, rss) = memory();
             let tiles = stats.tile_stats;
-            println!("{name}, {}, {with_readback:.1}, {frame:.1}, {render:.1}, {}, {}, {}, {}, {}, {:.0}, {pss:.0}, {rss:.0}", if drawn { "all" } else { "near" }, stats.tiles, tiles.far_targets, tiles.placements, tiles.draws, tiles.resident, tiles.resident_bytes as f64 / 1e6);
+            println!("{name}, {}, {with_readback:.1}, {frame:.1}, {render:.1}, {gpu:.2}, {}, {}, {}, {}, {}, {:.0}, {pss:.0}, {rss:.0}", if drawn { "all" } else { "near" }, stats.tiles, tiles.far_targets, tiles.placements, tiles.draws, tiles.resident, tiles.resident_bytes as f64 / 1e6);
         }
         engine.set_far_rings_drawn(true);
     }
