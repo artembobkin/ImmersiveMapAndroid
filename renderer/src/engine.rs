@@ -1,0 +1,902 @@
+// Copyright (c) 2025-2026 Artem Bobkin.
+// SPDX-License-Identifier: MIT
+
+//! The engine a host drives: gestures in, frames out. It holds the camera
+//! (`map_camera::controller`), resolves each frame's view in one call
+//! (`map_frame::view`: presentation, render camera, tile coverage) and draws
+//! the tiles the view names.
+//!
+//! The frame is drawn by `output::Output`, which runs the subsystems'
+//! layers in their pass. What it draws so far is the vector tiles on the
+//! plane (`tiles`), loaded from a PMTiles archive in the background, and,
+//! when asked for, the coverage itself as squares coloured by their zoom
+//! (`tile_grid`). The map is the plane at every zoom until the globe's draw
+//! is ported.
+//!
+//! The map is drawn in the built-in style, with a theme of its own when the
+//! host sets one (`set_map_style`), a look of a style file such as the
+//! night. A change keeps the map on screen while its tiles are parsed again
+//! in the new style (`FlatTilesSubsystem::set_style`).
+//!
+//! Around the globe is space, with its stars (`starfield`); the frame's
+//! clear colour turns from space into the map's colour as the globe
+//! unrolls (`scene::frame_clear_color`). The air is drawn round the
+//! surface's edge (`horizon`): the globe's atmosphere, handing over to the
+//! flat map's sky as it unrolls, and the plane's far ground fades into it
+//! under the ground fog (`ground_fog`). Their settings are the scene's
+//! (`set_scene_settings`).
+//!
+//! The overview of the globe, when the host hands it over
+//! (`TileSettings::with_overview`), is laid into the tiles of zooms 0 to 7,
+//! and its credit joins the tile source's (`visible_credits`).
+//!
+//! On the plane, from the zoom the style file names, the buildings stand out of the
+//! ground (`tiles::buildings`), rising when they first show; their zoom and
+//! their rise are the scene's (`SceneSettings::extrusion`), and the host
+//! keeps drawing while they rise (`is_fading`).
+
+use std::sync::Arc;
+
+use map_camera::controller::{CameraPositionError, CameraStateController};
+use map_camera::flight::{CameraFlightAnimator, FlightAltitude, FlightRoute};
+use map_camera::follow::{ZoomAnchorInput, zoom_anchor_center};
+use map_camera::pan_inertia::{PanInertia, PanInertiaConfiguration};
+use map_camera::{CameraSettings, CameraState, RenderCamera};
+use map_frame::view::{FrameView, ViewInput, ViewSettings};
+use map_geo::matrix;
+use map_visibility::rule_sets::RingRuleSets;
+
+use crate::frame::{FrameBaseColors, FrameContext, RenderSubsystem};
+use crate::output::Output;
+use crate::vulkan::{Device, VulkanError};
+use crate::render_layer::{RenderPassAvailability, RenderSurfaceMode};
+use crate::ground_fog::{self, GroundFogInput};
+use crate::horizon::HorizonSubsystem;
+use crate::labels::atlases::{LabelAtlases, LabelImages};
+use crate::labels::system_glyphs::{GlyphChoice, SystemFonts, SystemGlyphAtlas};
+use crate::labels::screen::{ScreenLabelSubsystem, SharedLabelSources};
+use crate::labels::surface::SurfaceLabelSubsystem;
+use crate::scene::{SceneSettings, frame_clear_color};
+use crate::settings::{GestureSettings, LabelGlyphs, MapSettings};
+use crate::starfield::StarfieldSubsystem;
+use crate::tile_grid::TileGridSubsystem;
+use map_style::style::{Attribution, AttributionCredit, BaseColors};
+
+use crate::tiles::archive::{Archive, FileRanges, HttpRanges, MemoryRanges};
+use crate::tiles::cache::DiskCache;
+use crate::tiles::loader::{LabelSettings, ParseSettings, TileLoader};
+use map_style::style::default::ProtomapsBasemapMapStyle;
+use crate::tiles::source::{TileAddresses, TileSource};
+use crate::tiles::gpu::TileMaker;
+use crate::tiles::subsystem::{FlatTilesLayouts, FlatTilesSubsystem, TileStats};
+
+/// The credit the hosted archive's tiles require: OpenStreetMap data, under
+/// the ODbL (`ImmersiveMapTilesService.attribution`).
+pub fn hosted_attribution() -> Attribution {
+    Attribution::single("© OpenStreetMap", Some("https://www.openstreetmap.org/copyright".to_owned()))
+}
+
+/// The words of the overview's credit (`map_assets::OVERVIEW_CREDIT`),
+/// here so the renderer need not depend on the assets it is handed.
+pub const OVERVIEW_CREDIT: &str = "Biomes © RESOLVE, CC BY 4.0";
+
+/// The disk the cache of fetched tiles may take.
+const DISK_CACHE_BYTES: u64 = 256 << 20;
+
+/// Where the vector tiles come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TileArchiveLocation {
+    /// Tiles by address over HTTP: a URL with `{z}`, `{x}` and `{y}` in it,
+    /// and the deepest zoom there are tiles at.
+    Addresses { template: String, max_zoom: u8 },
+    /// A PMTiles archive over HTTP range requests.
+    Url(String),
+    /// A PMTiles archive on disk.
+    File(std::path::PathBuf),
+}
+
+/// The overview of the globe the host ships (`map_assets::OVERVIEW`): the
+/// biomes, lakes and roads laid into the tiles of zooms 0 to 7. The web's
+/// and iOS's `TileSettings.OverviewSettings`, the style file's
+/// `tiles.overview`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverviewSettings {
+    /// Whether the overview's layers are laid into the tiles. Off, the
+    /// overview zooms draw the tile source's own land cover alone.
+    pub is_enabled: bool,
+    /// The camera zoom the overview's credit (the biomes' licence asks for
+    /// one) is shown up to, not including: about where the overview's
+    /// biomes give way to the tiles' own land cover.
+    pub credit_maximum_zoom: f64,
+}
+
+/// What the host brings to the map's tiles, beside the settings of the
+/// style file (`MapSettings`): a folder for the cache of fetched tiles and
+/// the assets it ships. Where the tiles come from is the file's.
+#[derive(Clone)]
+pub struct TileSettings {
+    pub cache_dir: Option<std::path::PathBuf>,
+    /// The loader's threads, `None` for the device's default.
+    pub loader_threads: Option<usize>,
+    /// The overview archive's bytes, `map_assets::OVERVIEW` as the host
+    /// ships it, or `None` for a host that ships none: the overview zooms
+    /// then draw the tiles' own land cover, with no credit for it.
+    pub overview_archive: Option<Arc<[u8]>>,
+    /// The tree model the host ships (`map_assets::TREE_MODEL`), or `None`
+    /// for a map without trees.
+    pub tree_model: Option<Arc<[u8]>>,
+    /// The label images the host ships (`map_assets::TEXT_ATLAS`,
+    /// `THIN_TEXT_ATLAS`, `POI_SPRITES`), or `None` for a map without
+    /// labels: with them the tiles lay their labels out and the map draws
+    /// the names and the POIs over itself.
+    pub label_images: Option<LabelImages>,
+    /// The host's fonts, which draw the labels' text in every script the
+    /// system has a font for when the style file asks for the system's
+    /// glyphs (`MapSettings::label_glyphs`). `None` for a host with none:
+    /// the text is then drawn from the baked atlases of `label_images`.
+    pub system_fonts: Option<Arc<dyn SystemFonts>>,
+    /// The tile source's credit, which the badge shows with the overview's
+    /// (`MapEngine::attribution`).
+    pub attribution: Attribution,
+}
+
+/// The overview archive by its size: its bytes are not for a log.
+impl std::fmt::Debug for TileSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TileSettings")
+            .field("cache_dir", &self.cache_dir)
+            .field("loader_threads", &self.loader_threads)
+            .field("overview_archive", &self.overview_archive.as_ref().map(|bytes| format!("{} bytes", bytes.len())))
+            .field("tree_model", &self.tree_model.as_ref().map(|bytes| format!("{} bytes", bytes.len())))
+            .field("label_images", &self.label_images)
+            .field("system_fonts", &self.system_fonts.as_ref().map(|fonts| fonts.identity()))
+            .field("attribution", &self.attribution)
+            .finish()
+    }
+}
+
+impl TileSettings {
+    /// The tiles kept under `cache_dir`, with none of the host's assets
+    /// yet: no overview, no trees, no labels. The credit is the hosted
+    /// tiles'.
+    pub fn new(cache_dir: Option<std::path::PathBuf>) -> TileSettings {
+        TileSettings { cache_dir, loader_threads: None, overview_archive: None, tree_model: None, label_images: None, system_fonts: None, attribution: hosted_attribution() }
+    }
+
+    /// The same tiles with the overview the host ships laid in.
+    pub fn with_overview(mut self, archive: Arc<[u8]>) -> TileSettings {
+        self.overview_archive = Some(archive);
+        self
+    }
+
+    /// The same tiles with the trees of the woods and the parks, drawn with the model the host ships.
+    pub fn with_tree_model(mut self, model: Arc<[u8]>) -> TileSettings {
+        self.tree_model = Some(model);
+        self
+    }
+
+    /// The same tiles with their labels, drawn from the images the host ships.
+    pub fn with_labels(mut self, images: LabelImages) -> TileSettings {
+        self.label_images = Some(images);
+        self
+    }
+
+    /// The same tiles with the host's fonts, which set and draw the
+    /// labels' text in every script the system has a font for when the
+    /// style file asks for the system's glyphs. The labels still need
+    /// their images (`with_labels`), for the POI sprites.
+    pub fn with_system_fonts(mut self, fonts: Arc<dyn SystemFonts>) -> TileSettings {
+        self.system_fonts = Some(fonts);
+        self
+    }
+
+    /// Where the text's glyphs come from: the system's when the style file
+    /// asks for them and the host brings its fonts, else the baked ones.
+    pub fn glyph_choice(&self, settings: &MapSettings) -> GlyphChoice {
+        match (settings.label_glyphs, &self.system_fonts) {
+            (LabelGlyphs::System, Some(fonts)) => GlyphChoice::System(fonts.clone()),
+            _ => GlyphChoice::Baked,
+        }
+    }
+
+    /// Whether the overview is laid into the tiles: shipped and enabled.
+    pub fn lays_overview(&self, overview: &OverviewSettings) -> bool {
+        overview.is_enabled && self.overview_archive.is_some()
+    }
+
+    /// The credits the badge shows: the tile source's, and the overview's
+    /// up to its zoom while it is laid in. The web's
+    /// `ImmersiveMapSettings.resolvedAttribution`, without the relief, which
+    /// this port does not draw yet.
+    pub fn resolved_attribution(&self, overview: &OverviewSettings) -> Attribution {
+        if self.attribution.is_empty() || !self.lays_overview(overview) {
+            return self.attribution.clone();
+        }
+        self.attribution.appending(AttributionCredit::in_zooms(OVERVIEW_CREDIT, 0.0..overview.credit_maximum_zoom))
+    }
+
+    /// The tiles' loader, reading and parsing as `settings` say, the labels
+    /// set with `labels` when there is a layout, and made for the GPU by `maker`.
+    fn loader(&self, settings: &MapSettings, labels: Option<Arc<text_layout::TextLayout>>, maker: TileMaker) -> TileLoader {
+        let source = match &settings.tile_source {
+            TileArchiveLocation::Addresses { template, max_zoom } => TileSource::Addresses(TileAddresses::new(template.clone(), *max_zoom)),
+            TileArchiveLocation::Url(url) => TileSource::Archive(Box::new(Archive::new(Box::new(HttpRanges::new(url.clone()))))),
+            TileArchiveLocation::File(path) => TileSource::Archive(Box::new(Archive::new(Box::new(FileRanges::new(path.clone()))))),
+        };
+        // Named by the source's identity alone: made without the network, read offline.
+        let cache = self.cache_dir.as_ref().and_then(|dir| DiskCache::open(dir, &source.identity(), DISK_CACHE_BYTES).map_err(|why| log::warn!("no tile cache in {}: {why}", dir.display())).ok());
+        let overview = self.overview_archive.as_ref().filter(|_| settings.overview.is_enabled).map(|bytes| Archive::new(Box::new(MemoryRanges::new("overview", bytes.clone()))));
+        TileLoader::new(source, overview, cache, self.loader_threads.unwrap_or_else(TileLoader::default_threads), ParseSettings { style: settings.style.clone(), labels: settings.labels.clone(), trees_maximum_per_tile: 0 }, labels, maker)
+    }
+}
+
+/// What of the map no tile paints: its `map` shows under a tile not in yet,
+/// in sRGB as the target takes it, is what space brightens into as the globe
+/// unrolls, and the air's colour with the air off.
+fn base_colors(style: &ProtomapsBasemapMapStyle) -> BaseColors {
+    use map_style::style::AnyMapStyle;
+    AnyMapStyle::new(style).vector_tile_style().base_colors()
+}
+
+#[derive(Debug)]
+pub enum EngineError {
+    /// The device has no Vulkan the map draws with.
+    NoDevice(VulkanError),
+    /// What the map draws with could not be made, or a frame not drawn.
+    Drawing(VulkanError),
+    Camera(CameraPositionError),
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineError::NoDevice(why) => write!(f, "no GPU device: {why}"),
+            EngineError::Drawing(why) => write!(f, "{why}"),
+            EngineError::Camera(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<VulkanError> for EngineError {
+    fn from(error: VulkanError) -> EngineError {
+        EngineError::Drawing(error)
+    }
+}
+
+/// What a frame drew.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FrameStats {
+    /// The tiles of the frame's coverage, each drawn as one instance.
+    pub tiles: usize,
+    /// The zoom the coverage targets.
+    pub target_zoom: i32,
+    /// Moves when the coverage changes.
+    pub coverage_version: u32,
+    /// The tiles: resident, placed, landed in this frame, and whether more are on their way.
+    pub tile_stats: TileStats,
+    /// Drawn on the globe, resting or unrolling, rather than the plane.
+    pub spherical: bool,
+    /// The screen labels the frame shows, at least partly: the base labels and the road names.
+    pub labels_shown: usize,
+    /// Of `labels_shown`, the road names: one per road and anchor.
+    pub road_names_shown: usize,
+    /// The names painted on the map, apart from `labels_shown`: one per name and world copy.
+    pub surface_names_shown: usize,
+    /// Of `labels_shown`, the base labels standing on a roof: lifted by the buildings risen under them.
+    pub labels_on_roofs: usize,
+}
+
+pub struct MapEngine {
+    device: Arc<Device>,
+    /// Goes before the subsystems: it waits for the GPU to be done with theirs.
+    output: Output,
+    flat_tiles: FlatTilesSubsystem,
+    /// The screen labels, when the host shipped their images and they decoded.
+    screen_labels: Option<ScreenLabelSubsystem>,
+    /// The names painted on the map, beside them.
+    surface_labels: Option<SurfaceLabelSubsystem>,
+    style: ProtomapsBasemapMapStyle,
+    /// The style's palette, resolved for each frame.
+    palette: map_style::style::Palette,
+    tile_grid: TileGridSubsystem,
+    show_tile_grid: bool,
+    /// The debug colour of ground no tile covers, `set_uncovered_color`.
+    uncovered_color: Option<[f64; 4]>,
+    starfield: StarfieldSubsystem,
+    horizon: HorizonSubsystem,
+    scene: SceneSettings,
+    /// The style's base colours, `base_colors(style)`, read at each frame's zoom.
+    base_colors: BaseColors,
+    /// The frames' clock: since the engine was made, or the time a host fixed.
+    started: std::time::Instant,
+    fixed_time: Option<f64>,
+    frame_number: u64,
+    camera: CameraStateController,
+    view: FrameView,
+    settings: ViewSettings,
+    /// The camera's settings, as the style file states them.
+    camera_settings: CameraSettings,
+    gestures: GestureSettings,
+    /// Whether the text is drawn with the host's fonts, as the engine was made.
+    draws_system_glyphs: bool,
+    /// The drawable's size in device pixels.
+    width: u32,
+    height: u32,
+    /// Device pixels per point: gestures arrive in points.
+    pixels_per_point: f64,
+    /// The camera's animation, the double tap's flight.
+    flight: CameraFlightAnimator,
+    /// The globe's turn on after a fling (`end_pan_with_velocity`).
+    pan_inertia: PanInertia,
+    /// The credits of the map's data (`TileSettings::resolved_attribution`).
+    attribution: Attribution,
+}
+
+/// The pitch change of a vertical tilt drag of `translation_y` points in a
+/// view `view_height` points high: down tilts further, up levels off.
+pub fn tilt_drag_pitch_delta(translation_y: f64, view_height: f64, maximum_pitch: f64, sensitivity: f64) -> f64 {
+    if view_height.is_nan() || view_height <= 0.0 {
+        return 0.0;
+    }
+    translation_y / view_height * maximum_pitch.max(0.0) * sensitivity
+}
+
+/// The double tap's anchored zoom: one level in, over this many seconds, as on the web.
+pub const DOUBLE_TAP_ZOOM_DELTA: f64 = 1.0;
+pub const DOUBLE_TAP_FLIGHT_DURATION: f64 = 0.35;
+
+/// The device the map draws with. The pipelines it compiles are kept beside
+/// the tiles' cache for the next launch. A debug build draws under the
+/// validation layers, where they are installed.
+fn open_device(tiles: &TileSettings) -> Result<Arc<Device>, EngineError> {
+    let pipelines = tiles.cache_dir.as_ref().map(|dir| dir.join("pipelines.bin"));
+    Device::new(cfg!(debug_assertions), pipelines).map_err(EngineError::NoDevice)
+}
+
+/// What a frame draws before the subsystems add theirs: the plane, with
+/// nothing of the layers whose content is not ported yet.
+fn availability(surface: map_camera::SurfaceMode) -> RenderPassAvailability {
+    let render_surface_mode = match surface {
+        map_camera::SurfaceMode::Flat => RenderSurfaceMode::Flat,
+        map_camera::SurfaceMode::Spherical => RenderSurfaceMode::Spherical,
+    };
+    RenderPassAvailability { render_surface_mode, labels_enabled: false, pins_enabled: false, debug_overlay_enabled: false, starfield_enabled: false, scene_models_enabled: false, app_layers_enabled: false, tile_grid_enabled: false }
+}
+
+/// What a frame's view is resolved by: the file's presentation and the
+/// tileset's depth. This port places no texture bands past the visible
+/// ground, so their margin is none.
+fn view_settings(settings: &MapSettings) -> ViewSettings {
+    ViewSettings { presentation: settings.presentation, maximum_zoom_level: settings.maximum_zoom_level, raster_band_margin_share: 0.0, rule_sets: RingRuleSets::default() }
+}
+
+impl MapEngine {
+    /// An engine that draws to an Android window, an `ANativeWindow` of
+    /// `width` by `height` device pixels.
+    ///
+    /// # Safety
+    /// `window` is a live native window, and the caller keeps it longer than the engine.
+    #[cfg(target_os = "android")]
+    pub unsafe fn with_window(window: *mut std::ffi::c_void, width: u32, height: u32, pixels_per_point: f64, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
+        let device = open_device(tiles)?;
+        // Safety: the caller's word.
+        let output = unsafe { Output::window(&device, window.cast(), width.max(1), height.max(1))? };
+        MapEngine::new(device, output, pixels_per_point, tiles, settings)
+    }
+
+    /// An engine that draws to a picture of its own: for a host with no window, the tests among them.
+    pub fn offscreen(width: u32, height: u32, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
+        let device = open_device(tiles)?;
+        let output = Output::picture(&device, width.max(1), height.max(1))?;
+        MapEngine::new(device, output, 1.0, tiles, settings)
+    }
+
+    fn new(device: Arc<Device>, output: Output, pixels_per_point: f64, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
+        let pass = output.pass();
+        let tile_grid = TileGridSubsystem::new(&device, pass)?;
+        // The atlas of the system's glyphs, when the file asks for them, the host brings its fonts and there are labels.
+        let glyphs = tiles.glyph_choice(settings);
+        let draws_system_glyphs = matches!(glyphs, GlyphChoice::System(_));
+        let system_glyphs = match (&glyphs, &tiles.label_images) {
+            (GlyphChoice::System(fonts), Some(_)) => Some(SystemGlyphAtlas::new(&device, fonts.clone())?),
+            _ => None,
+        };
+        // Images that do not decode leave the map without labels, rather than without a map.
+        let label_atlases = tiles.label_images.as_ref().and_then(|images| LabelAtlases::new(&device, images, system_glyphs.as_ref()).map_err(|why| log::warn!("no labels: {why}")).ok());
+        let text = label_atlases.as_ref().map(|_| system_glyphs.as_ref().map_or_else(text_layout::bundled, SystemGlyphAtlas::layout));
+        let layouts = FlatTilesLayouts::new(&device)?;
+        let loader = tiles.loader(settings, text, layouts.maker(&device));
+        let mut flat_tiles = FlatTilesSubsystem::new(&device, pass, layouts, loader, tiles.tree_model.as_deref(), settings)?;
+        let (mut surface_labels, mut screen_labels) = (None, None);
+        if let Some(atlases) = label_atlases {
+            let sources = SharedLabelSources::default();
+            let building_rise = crate::tiles::buildings::SharedBuildingRise::default();
+            flat_tiles.share_label_sources(sources.clone());
+            flat_tiles.share_building_rise(building_rise.clone());
+            if let Some(atlas) = system_glyphs {
+                flat_tiles.use_system_glyphs(atlas);
+            }
+            let opacity = crate::tiles::loader::label_opacity(&settings.style);
+            surface_labels.insert(SurfaceLabelSubsystem::new(&device, pass, flat_tiles.frame_bindings(), &atlases, sources.clone())?).set_label_opacity(opacity.clone());
+            screen_labels.insert(ScreenLabelSubsystem::new(&device, pass, atlases, sources, building_rise, settings.label_base)?).set_label_opacity(opacity);
+        }
+        let scene = settings.scene.clone();
+        let starfield = StarfieldSubsystem::new(&device, pass, &scene)?;
+        let horizon = HorizonSubsystem::new(&device, pass, &scene, settings.presentation)?;
+        // Every pipeline is made by now: the next launch takes them from the file.
+        device.save_pipelines();
+        let mut camera = CameraStateController::new(settings.camera);
+        // Moscow's centre, as the engine's other ports start.
+        camera.set_camera_position(55.751244, 37.618423, 12.0, 0.0, 0.0).expect("a position within the map");
+        let (width, height) = output.size();
+        Ok(MapEngine {
+            device,
+            output,
+            flat_tiles,
+            screen_labels,
+            surface_labels,
+            style: settings.style.clone(),
+            palette: crate::tiles::subsystem::style_palette(&settings.style),
+            tile_grid,
+            show_tile_grid: false,
+            uncovered_color: None,
+            starfield,
+            horizon,
+            scene,
+            base_colors: base_colors(&settings.style),
+            started: std::time::Instant::now(),
+            fixed_time: None,
+            frame_number: 0,
+            camera,
+            view: FrameView::new(),
+            settings: view_settings(settings),
+            camera_settings: settings.camera,
+            gestures: settings.gestures,
+            draws_system_glyphs,
+            width,
+            height,
+            pixels_per_point: pixels_per_point.max(0.1),
+            flight: CameraFlightAnimator::default(),
+            pan_inertia: PanInertia::new(PanInertiaConfiguration::from_settings(&settings.camera)),
+            attribution: tiles.resolved_attribution(&settings.overview),
+        })
+    }
+
+    /// Whether the map has its labels: the host shipped their images and
+    /// they decoded, so the map draws its names and POIs.
+    pub fn has_labels(&self) -> bool {
+        self.screen_labels.is_some()
+    }
+
+    /// The credits of the map's data, each with the zooms it is shown at.
+    pub fn attribution(&self) -> &Attribution {
+        &self.attribution
+    }
+
+    /// The badge's credits at the camera's zoom now, in order: what a host
+    /// shows along the map's edge (the web's `attribution-badge-line`).
+    /// Ask again after a frame: a credit comes and goes with the zoom.
+    pub fn visible_credits(&self) -> Vec<String> {
+        let zoom = self.camera.camera_state().zoom;
+        self.attribution.credits_at_zoom(Some(zoom)).into_iter().map(|credit| credit.text.clone()).collect()
+    }
+
+    /// What surrounds the map: space and its stars, the air, the ground fog, the buildings.
+    pub fn scene_settings(&self) -> SceneSettings {
+        self.scene.clone()
+    }
+
+    /// New settings for what surrounds the map, drawn from the next frame.
+    pub fn set_scene_settings(&mut self, scene: SceneSettings) {
+        self.starfield.set_settings(&self.device, &scene);
+        self.horizon.set_settings(&scene);
+        self.flat_tiles.set_extrusion(scene.extrusion);
+        self.flat_tiles.set_light(scene.light);
+        self.flat_tiles.set_globe_light(scene.globe_light.clone());
+        if scene.trees != self.scene.trees {
+            self.flat_tiles.set_trees(scene.trees);
+        }
+        self.scene = scene;
+    }
+
+    /// Fixes the frames' clock at `seconds`, or lets it run again with
+    /// `None`: what animates on its own, the stars' twinkle, then draws
+    /// the same in every frame, as a test that compares frames needs.
+    pub fn set_frame_time(&mut self, seconds: Option<f64>) {
+        self.fixed_time = seconds;
+    }
+
+    /// The star draws encoded so far: whether the stars were drawn, for the tests.
+    pub fn star_draws(&self) -> u64 {
+        self.starfield.draws_encoded()
+    }
+
+    /// Whether a running engine takes `settings` (`set_settings`): not when
+    /// the file asks for other glyphs than the engine was made with, which
+    /// needs a new engine, made with `tiles` again.
+    pub fn takes(&self, tiles: &TileSettings, settings: &MapSettings) -> bool {
+        matches!(tiles.glyph_choice(settings), GlyphChoice::System(_)) == self.draws_system_glyphs
+    }
+
+    /// The camera's place: the latitude and longitude it looks at, degrees,
+    /// its zoom, and its bearing and pitch, radians. What a host hands to
+    /// `set_camera_position` of the engine it makes in this one's place.
+    pub fn camera_position(&self) -> [f64; 5] {
+        let state = self.camera.camera_state();
+        let (latitude, longitude) = self.camera.lat_lon_degrees();
+        [latitude, longitude, state.zoom, state.bearing, state.pitch]
+    }
+
+    /// Draws the map by another style file from now on: the night in place
+    /// of the day, or a file of the host's own. Everything the file states
+    /// is taken, but what the engine reads when it is made: where the tiles
+    /// come from, whether the overview is laid in, and where the text's
+    /// glyphs come from (`takes` says whether those are the engine's). The
+    /// tiles on screen stay until the ones in the new style land, so the
+    /// map never stands blank, and the host draws frames while `is_loading`
+    /// says so.
+    pub fn set_settings(&mut self, settings: &MapSettings) {
+        self.set_map_style(settings.style.clone());
+        self.set_scene_settings(settings.scene.clone());
+        self.set_label_settings(settings.labels.clone());
+        if let Some(labels) = &mut self.screen_labels {
+            labels.set_base_settings(settings.label_base);
+        }
+        self.camera.apply(settings.camera);
+        self.pan_inertia.update_configuration(PanInertiaConfiguration::from_settings(&settings.camera));
+        self.camera_settings = settings.camera;
+        self.gestures = settings.gestures;
+        self.settings = view_settings(settings);
+        self.horizon.set_presentation(settings.presentation);
+    }
+
+    /// Draws the map in `style` from now on: the built-in style with a
+    /// theme, over the one of the style file (a modifier of the host's
+    /// code). The tiles on screen stay until the ones in the new style
+    /// land, so the map never stands blank, and the host draws frames while
+    /// `is_loading` says so. The air is the scene's (`set_scene_settings`).
+    pub fn set_map_style(&mut self, style: ProtomapsBasemapMapStyle) {
+        if style == self.style {
+            return;
+        }
+        self.flat_tiles.set_style(style.clone());
+        self.palette = crate::tiles::subsystem::style_palette(&style);
+        let opacity = crate::tiles::loader::label_opacity(&style);
+        if let Some(labels) = &mut self.screen_labels {
+            labels.set_label_opacity(opacity.clone());
+        }
+        if let Some(labels) = &mut self.surface_labels {
+            labels.set_label_opacity(opacity);
+        }
+        self.base_colors = base_colors(&style);
+        self.style = style;
+    }
+
+    /// The style the map is drawn in.
+    pub fn map_style(&self) -> &ProtomapsBasemapMapStyle {
+        &self.style
+    }
+
+    /// The labels from now on (the npm package's `labels`): whether the map
+    /// has them, their language and their fallback. They are baked into the
+    /// prepared tiles, so the tiles are parsed again; the ones on screen stay
+    /// until the new ones land, and the host draws frames while
+    /// `is_loading` says so. Labels off, the label subsystems stop at once.
+    /// Nothing happens when the settings are the ones the tiles have.
+    pub fn set_label_settings(&mut self, settings: LabelSettings) {
+        self.flat_tiles.set_label_settings(settings);
+    }
+
+    /// The labels' settings.
+    pub fn label_settings(&self) -> LabelSettings {
+        self.flat_tiles.label_settings()
+    }
+
+    /// Draws the coverage over the map, each tile a square coloured by its zoom: the debug view of the tiles.
+    pub fn set_tile_grid_visible(&mut self, visible: bool) {
+        self.show_tile_grid = visible;
+    }
+
+    /// Paints the ground no tile covers in a colour of its own, the clear's,
+    /// with no horizon backdrop under the tiles: the debug view of coverage
+    /// gaps, which the map's colour otherwise hides as land. `None` restores
+    /// the map's colour and the backdrop.
+    pub fn set_uncovered_color(&mut self, color: Option<[f64; 4]>) {
+        self.uncovered_color = color;
+        self.flat_tiles.set_lays_backdrop(color.is_none());
+    }
+
+    /// Draws the far rings' tiles, or leaves them out: the debug measure of
+    /// what their geometry costs, which the web draws as textures.
+    pub fn set_far_rings_drawn(&mut self, drawn: bool) {
+        self.flat_tiles.set_draws_far_rings(drawn);
+    }
+
+    /// Whether tiles are on their way: the host draws again until they land.
+    pub fn is_loading(&self) -> bool {
+        self.flat_tiles.is_loading()
+    }
+
+    /// How long until a tile that could not be fetched may be asked for
+    /// again, `None` with no tile waiting. The engine holds no timer: a
+    /// host that draws on demand reads this after a frame that left
+    /// nothing loading, and draws one frame when the time is up. Without
+    /// it the tile is not asked for until the next gesture, and the map
+    /// stands with its hole.
+    pub fn retry_after(&mut self) -> Option<std::time::Duration> {
+        self.flat_tiles.retry_after()
+    }
+
+    /// The network is back after being away, which the host hears from the
+    /// system: the tiles whose request never reached a server are asked
+    /// for by the next frame, without waiting out a pause that has grown
+    /// to half a minute offline. Returns whether there were any, and the
+    /// host draws a frame then.
+    pub fn network_returned(&mut self) -> bool {
+        self.flat_tiles.network_returned()
+    }
+
+    /// Whether labels are fading in or out, or buildings rising out of the
+    /// ground: an animation, which the host draws at every vsync until it
+    /// ends (not a little later, as it waits on loading tiles).
+    pub fn is_fading(&self) -> bool {
+        self.flat_tiles.is_rising() || (self.flat_tiles.label_settings().is_enabled && self.screen_labels.as_ref().is_some_and(ScreenLabelSubsystem::is_fading))
+    }
+
+    /// The drawable changed its size, in device pixels.
+    pub fn resize(&mut self, width: u32, height: u32) {
+        if (width.max(1), height.max(1)) != self.output.size()
+            && let Err(error) = self.remake_output(width, height)
+        {
+            log::error!("the map was not resized: {error}");
+        }
+    }
+
+    /// Makes the pictures again, and takes the size they came out with.
+    fn remake_output(&mut self, width: u32, height: u32) -> Result<(), EngineError> {
+        self.output.resize(width.max(1), height.max(1))?;
+        (self.width, self.height) = self.output.size();
+        Ok(())
+    }
+
+    pub fn camera_state(&self) -> CameraState {
+        self.camera.camera_state()
+    }
+
+    /// The camera at a latitude and longitude in degrees, the bearing and the pitch in radians.
+    pub fn set_camera_position(&mut self, latitude: f64, longitude: f64, zoom: f64, bearing: f64, pitch: f64) -> Result<(), EngineError> {
+        self.cancel_animations();
+        self.camera.set_camera_position(latitude, longitude, zoom, bearing, pitch).map_err(EngineError::Camera)
+    }
+
+    /// A drag by a distance in points. It takes the camera from the pan inertia.
+    pub fn pan(&mut self, delta_x: f64, delta_y: f64) {
+        self.pan_inertia.cancel();
+        self.pan_camera(delta_x, delta_y);
+    }
+
+    fn pan_camera(&mut self, delta_x: f64, delta_y: f64) {
+        let scale = self.camera_settings.gesture_pan_translation_scale;
+        self.camera.pan(delta_x * scale, delta_y * scale, self.transition(), None);
+    }
+
+    /// The drag ended with no fling: a cancelled touch, or a second finger.
+    pub fn end_pan(&mut self) {
+        self.camera.end_pan();
+        self.pan_inertia.cancel();
+    }
+
+    /// The drag ended with the finger moving at a velocity, points per
+    /// second, at `now`, seconds on the clock `advance_animations` is given.
+    /// On the globe a fast enough release keeps it turning, slowing to a
+    /// stop (the camera settings' `globe_pan_inertia_*`); the flat map stops
+    /// where the finger left it, as on the web. True when the inertia
+    /// started: the host draws frames while `advance_animations` says so.
+    pub fn end_pan_with_velocity(&mut self, velocity_x: f64, velocity_y: f64, now: f64) -> bool {
+        self.camera.end_pan();
+        if !self.is_spherical() {
+            self.pan_inertia.cancel();
+            return false;
+        }
+        self.pan_inertia.start([velocity_x, velocity_y], now)
+    }
+
+    /// Whether the surface drawn is the sphere, the unroll included.
+    fn is_spherical(&self) -> bool {
+        map_camera::Presentation::resolve(&self.camera.camera_state(), &self.settings.presentation, None).surface_mode == map_camera::SurfaceMode::Spherical
+    }
+
+    /// A pinch by `scale` about a point of the view, in points from its top
+    /// left: the map under the point stays under it.
+    pub fn zoom_about(&mut self, scale: f64, focus_x: f64, focus_y: f64) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        self.pan_inertia.cancel();
+        let before = self.camera.camera_state();
+        let transition = self.transition();
+        self.camera.zoom_by_delta(scale.log2(), None);
+        let after = self.camera.camera_state();
+        let center = zoom_anchor_center(&ZoomAnchorInput {
+            anchor_point: [focus_x, focus_y],
+            viewport_size: [self.width as f64 / self.pixels_per_point, self.height as f64 / self.pixels_per_point],
+            center_world_mercator: after.center_world_mercator,
+            zoom_before: before.zoom,
+            zoom_after: after.zoom,
+            bearing: after.bearing,
+            transition_before: transition,
+            transition_after: self.transition(),
+            globe_radius_scale: self.settings.presentation.globe_radius_scale,
+            anchor_factor: 1.0,
+        });
+        self.camera.set_center_world_mercator(center);
+    }
+
+    /// A turn of the map by an angle, radians.
+    pub fn rotate(&mut self, delta: f64) {
+        self.pan_inertia.cancel();
+        self.camera.rotate_yaw(delta);
+    }
+
+    /// A two-finger turn by the fingers' angle, radians, clockwise on screen
+    /// positive: the map turns with them by the settings'
+    /// `rotation_gesture_sensitivity`.
+    pub fn rotate_by_gesture(&mut self, angle: f64) {
+        self.rotate(angle * self.gestures.rotation_gesture_sensitivity);
+    }
+
+    /// A double tap at a point of the view, in points from its top left:
+    /// the camera flies [`DOUBLE_TAP_ZOOM_DELTA`] levels in toward it over
+    /// [`DOUBLE_TAP_FLIGHT_DURATION`] seconds from `now`, in seconds, and
+    /// lands with the map under the point still under it. False when there
+    /// is nowhere to fly, at the deepest zoom.
+    pub fn double_tap_zoom(&mut self, x: f64, y: f64, now: f64) -> bool {
+        let start = self.camera.camera_state();
+        self.zoom_about(DOUBLE_TAP_ZOOM_DELTA.exp2(), x, y);
+        let target = self.camera.camera_state();
+        self.camera.set_camera_state(start);
+        self.flight.start(start, target, DOUBLE_TAP_FLIGHT_DURATION, FlightRoute::MercatorShortestPath, FlightAltitude::Direct, now)
+    }
+
+    /// Moves the camera's animations, the pan inertia and the double tap's
+    /// flight, to `now`, in seconds on the clock their start was given. True
+    /// while one goes on: the host draws another frame.
+    pub fn advance_animations(&mut self, now: f64) -> bool {
+        let mut goes_on = false;
+        if self.pan_inertia.is_active() {
+            // The plane has no inertia: an unroll into it stops the turn.
+            if self.is_spherical() {
+                let step = self.pan_inertia.advance(now);
+                if step.translation != [0.0, 0.0] {
+                    self.pan_camera(step.translation[0], step.translation[1]);
+                }
+                goes_on |= step.is_active;
+            } else {
+                self.pan_inertia.cancel();
+            }
+        }
+        if let Some(step) = self.flight.advance(now) {
+            self.camera.set_camera_state(step.camera_state);
+            goes_on |= !step.did_finish;
+        }
+        goes_on
+    }
+
+    /// Stops the camera's animations where they are: a gesture takes the camera.
+    pub fn cancel_animations(&mut self) {
+        self.flight.cancel();
+        self.pan_inertia.cancel();
+    }
+
+    /// A tilt of the camera by an angle, radians, within the settings' range.
+    pub fn tilt(&mut self, delta: f64) {
+        self.pan_inertia.cancel();
+        let pitch = self.camera.camera_state().pitch;
+        self.camera.set_pitch(pitch + delta);
+    }
+
+    /// A two-finger tilt drag by a vertical distance in points, down
+    /// tilting further: the view's full height sweeps the reachable pitch
+    /// the settings' `tilt_gesture_sensitivity` times over, as on the other ports.
+    pub fn tilt_by_drag(&mut self, translation_y: f64) {
+        let state = self.camera.camera_state();
+        let maximum_pitch = self.camera_settings.maximum_reachable_pitch(state.zoom);
+        let view_height = self.height as f64 / self.pixels_per_point;
+        self.tilt(tilt_drag_pitch_delta(translation_y, view_height, maximum_pitch, self.gestures.tilt_gesture_sensitivity));
+    }
+
+    fn transition(&self) -> f64 {
+        map_camera::Presentation::resolve(&self.camera.camera_state(), &self.settings.presentation, None).transition
+    }
+
+    /// Draws a frame and shows it.
+    pub fn render(&mut self) -> Result<FrameStats, EngineError> {
+        let (stats, is_shown) = self.draw_frame()?;
+        if is_shown {
+            return Ok(stats);
+        }
+        // The window changed under the frame, which is drawn again in its new pictures.
+        self.remake_output(self.width, self.height)?;
+        Ok(self.draw_frame()?.0)
+    }
+
+    /// Draws a frame, and says whether the window took it.
+    fn draw_frame(&mut self) -> Result<(FrameStats, bool), EngineError> {
+        let input = ViewInput { camera_state: self.camera.camera_state(), planning_zoom: self.camera.planning_zoom(), draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights: None };
+        let Some(view) = self.view.resolve(&self.settings, &input) else { return Ok((FrameStats::default(), true)) };
+        let mut stats = FrameStats { tiles: view.content.targets.len(), target_zoom: view.target_zoom, coverage_version: view.content.coverage_version, spherical: view.presentation.surface_mode == map_camera::SurfaceMode::Spherical, ..FrameStats::default() };
+        // The GPU's far plane is far past the CPU's, which the coverage is cut by.
+        let projection_view = matrix::multiply(&RenderCamera::gpu_clip_depth_adjustment(), &view.camera.projection_view).map(|value| value as f32);
+        self.frame_number += 1;
+        let globe_handover = self.settings.presentation.air_handover(view.presentation.globe.transition);
+        let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
+        let latitude = map_geo::projection::latitude_from_normalized_world_y(view.presentation.camera_state.center_world_mercator[1]);
+        let ground_fog = ground_fog::resolve(&GroundFogInput {
+            fog: &self.scene.ground_fog,
+            sky: &self.scene.fog,
+            presentation: &self.settings.presentation,
+            surface: view.presentation.surface_mode,
+            eye: view.camera.eye,
+            world_units_per_meter: map_geo::projection::world_units_per_meter(latitude, view.presentation.flat.render_map_size),
+            zoom: self.camera.planning_zoom(),
+        });
+        let building_fog = if self.scene.ground_fog.veils_buildings { ground_fog } else { ground_fog::GroundFogUniform::DISABLED };
+        // The style's colours follow the planning zoom, and nothing of the surface.
+        let palette = self.palette.resolve_frame(self.camera.planning_zoom());
+        let base_colors = FrameBaseColors::resolve(&self.base_colors, self.camera.planning_zoom());
+        // Labels off, no label work at all: the tiles parsed again without them land in their time.
+        let labels_enabled = self.flat_tiles.label_settings().is_enabled;
+        // The road names hide behind the buildings from their zoom on, on the
+        // flat map: the overlay tests them against the world's depth.
+        let hides_road_names = labels_enabled
+            && view.presentation.surface_mode == map_camera::SurfaceMode::Flat
+            && self.screen_labels.as_ref().and_then(ScreenLabelSubsystem::hides_road_names_from_zoom).is_some_and(|zoom| self.camera.planning_zoom() >= zoom);
+        // A handle of its own, beside the output the frame is drawn with.
+        let scene_depth = self.output.world_depth().clone();
+        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, scene_depth: &scene_depth, hides_road_names };
+        let clear_color = frame_clear_color(globe_handover, &self.scene.space, self.camera.planning_zoom(), self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))).map(|value| value as f32);
+        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.flat_tiles, &mut self.horizon];
+        // After the tiles, which hand it the frame's label sources as they plan.
+        if labels_enabled && let Some(labels) = &mut self.screen_labels {
+            subsystems.push(labels);
+        }
+        // After the screen labels, which hand the sources back as they finish with them.
+        if labels_enabled && let Some(labels) = &mut self.surface_labels {
+            subsystems.push(labels);
+        }
+        if self.show_tile_grid {
+            subsystems.push(&mut self.tile_grid);
+        }
+        let is_shown = self.output.draw(availability(view.presentation.surface_mode), clear_color, &context, &mut subsystems)?;
+        stats.tile_stats = self.flat_tiles.stats();
+        if labels_enabled {
+            stats.labels_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::shown_count);
+            stats.road_names_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::road_names_shown);
+            stats.labels_on_roofs = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::labels_on_roofs);
+            stats.surface_names_shown = self.surface_labels.as_ref().map_or(0, SurfaceLabelSubsystem::shown_count);
+        }
+        Ok((stats, is_shown))
+    }
+
+    /// The last frame of an offscreen engine as RGBA rows, top first, `None` for one that draws to a window.
+    pub fn read_pixels(&self) -> Option<Vec<u8>> {
+        self.output.read_pixels()?.map_err(|error| log::error!("the frame was not read back: {error}")).ok()
+    }
+
+    /// The GPU the engine draws with: the device, what it can, its memory.
+    pub fn gpu_report(&self) -> String {
+        self.device.report()
+    }
+
+    /// How long the GPU worked on the last frame known to be done, in seconds, where the device says.
+    pub fn last_gpu_seconds(&self) -> Option<f64> {
+        self.output.last_gpu_seconds()
+    }
+
+    /// The device, for a host that asks what it can do or watches for errors.
+    pub fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+}

@@ -1,0 +1,1576 @@
+// Copyright (c) 2025-2026 Artem Bobkin.
+// SPDX-License-Identifier: MIT
+
+//! The flat map's tiles in the frame: the placement prepass (the web's
+//! `PlacementStencilSubsystem`, on the plane) and the ground with what lies
+//! on it (`FlatMapSurfaceSubsystem` over `FlatMapSurfaceDrawer`), with the
+//! resident tiles they draw from (the web's working set, much reduced).
+//!
+//! Each frame the subsystem takes the tiles that landed, asks the loader
+//! for the coverage's missing ones, plans the placements with the core's
+//! planner (a target not in yet draws what the last frame showed there,
+//! else its resident descendants, else its finest resident ancestor), and
+//! records the draws in the web's order:
+//!
+//! - placement stencil: every placement's square marked with its source's
+//!   zoom, coarse first, so the ground paints each slot from one source;
+//! - ground: every source's opaque fills, then the translucent fills;
+//! - roads: the ground's ribbons, the road buckets nearest band first
+//!   (opaque, then blended), the roads' edge lines, the bridge overlay.
+//!
+//! A change of style (`set_style`) keeps the map drawn, as the web's
+//! `rebuildTiles` does since `7efe78c`: the tiles on screen stay as stale
+//! stand-ins, drawn as before but asked for again in the new style, each
+//! until its replacement lands. A tile of the old style landing after the
+//! change goes in only where nothing else is held, as a stand-in too.
+//!
+//! On the globe (the presentation's sphere, resting or unrolling) the same
+//! placements draw through the sphere's classes (`GlobeVectorSurfaceDrawer`):
+//! the prepass marks each placement's grid where the ground lies, and every
+//! unique source draws its ground layer whole, finest first, the
+//! tile-priority stencil keeping it to the slots the planner gave it. Below
+//! zoom 8 a tile's whole drawable content lives in its ground layer.
+//!
+//! The polar caps, the sphere past the Mercator edge, draw after the
+//! ground in the style's colours (`GlobeCapSubsystem`), and fade out over
+//! the first third of the unroll.
+//!
+//! Not yet here: raster stand-ins for the far rings (their targets draw
+//! their geometry), the relief, the shadows and the fog (their uniforms are
+//! bound at strength zero), and the sphere.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use ash::vk;
+use map_frame::planner::{self, NoRelief, Placement, PlannerInput, Rules, Slot, T};
+use map_geo::matrix;
+use tile_loading::retry::TileRetryController;
+use tile_parse::unification::{GroundStyleRun, RUN_ALPHA_OPAQUE, RUN_FLATTENED, RUN_LINES_CLASS};
+
+use super::buildings::{self, BuildingLayouts, BuildingSource, ExtrusionRise};
+use super::trees::{self, TreeModelMesh};
+use map_style::style::default::ProtomapsBasemapMapStyle;
+use super::pipelines::SphereTileClass;
+use crate::scene::{ExtrusionSettings, SceneLightSettings, TreeSettings};
+use crate::globe::{self, GlobeFrameConstants, GlobeLight, GlobeLightSettings};
+use map_camera::SurfaceMode;
+use tile_parse::unification::RUN_SPHERE_VEILED;
+use super::gpu::{GpuGeometryLayer, GpuTile, TileMaker, ROAD_ROLES, ROAD_STRUCTURES, RoadLayerPass, road_layer_pass, style_fade_progress};
+use crate::labels::system_glyphs::{GlyphLease, SystemGlyphAtlas};
+use super::loader::{LabelSettings, Outcome, ParseSettings, TileKey, TileLoader, key};
+use super::pipelines::{self, FlatTileClass, FlatTilePipelines, TileLayouts, stencil};
+use crate::frame::{FrameContext, RenderSubsystem};
+use crate::labels::cache::label_sources;
+use crate::labels::screen::SharedLabelSources;
+use crate::render_layer::RenderLayer;
+use crate::vulkan::passes::FramePass;
+use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pass, Pipeline, Resource, Sampler, VulkanError};
+
+/// The rank-depth constants (`GlobeSurfaceDepthRank`, `RoadRankDepth`).
+mod depth_rank {
+    pub const LAYER_DEPTH_STEP: f32 = 3.2e-6;
+    /// The ribbons class sits one class band nearer than the fills: 256 styles and one step.
+    pub const CLASS_DEPTH_BAND: f32 = 257.0 * LAYER_DEPTH_STEP;
+    pub const FLAT_ROADS_DEPTH_OFFSET: f32 = 600.0 * LAYER_DEPTH_STEP;
+    pub const RANKS_PER_BAND: f32 = 12.0;
+    /// The roles of a structure's band, in its order; the overlay role has a band of its own.
+    const STRUCTURE_ROLES: usize = 4;
+    pub const BRIDGE_OVERLAY_BAND: usize = super::ROAD_STRUCTURES * STRUCTURE_ROLES;
+
+    /// The band of a road bucket: structure and role by their indices in the arena's orders.
+    pub fn band(structure: usize, role: usize) -> usize {
+        if role < STRUCTURE_ROLES { structure * STRUCTURE_ROLES + role } else { BRIDGE_OVERLAY_BAND + 1 + structure }
+    }
+
+    pub fn depth_offset(band: usize) -> f32 {
+        FLAT_ROADS_DEPTH_OFFSET + band as f32 * RANKS_PER_BAND * LAYER_DEPTH_STEP
+    }
+
+    /// Every road bucket with its band, nearest first: the order the roads draw in.
+    pub fn layers_nearest_first() -> Vec<(usize, usize, usize)> {
+        let mut layers: Vec<(usize, usize, usize)> = (0..super::ROAD_STRUCTURES).flat_map(|s| (0..super::ROAD_ROLES).map(move |r| (s, r, band(s, r)))).collect();
+        layers.sort_by_key(|layer| std::cmp::Reverse(layer.2));
+        layers
+    }
+
+    /// The share of a road's alpha its edge lines draw with.
+    pub const ROAD_EDGE_LINE_ALPHA: f32 = 0.5;
+}
+
+/// The GPU bytes the resident tiles may hold before the least recently drawn go.
+const RESIDENT_BYTE_BUDGET: u64 = 192 << 20;
+/// The tiles subdivided for the sphere: their roads are baked into the lines class (`ground-subdivision.ts`).
+fn is_subdivided(zoom: i32) -> bool {
+    zoom <= 7
+}
+
+/// Which of a tile's layers a draw reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayerRef {
+    Ground,
+    Road(usize),
+    Bridge,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Draw {
+    class: FlatTileClass,
+    tile: TileKey,
+    layer: LayerRef,
+    first_index: u32,
+    count: u32,
+    base_vertex: i32,
+    instance: u32,
+    stencil: u32,
+}
+
+struct Resident {
+    /// `None` for a tile the archive does not have: it is in, and draws nothing.
+    gpu: Option<GpuTile>,
+    last_used: u64,
+    /// Parsed in a style the map has left: drawn until its replacement lands, and asked for again.
+    stale: bool,
+    /// The tile's hold of its glyphs in the system's atlas, given back when it goes.
+    _glyphs: Option<GlyphLease>,
+}
+
+/// One draw on the globe: a span of a source's ground layer in a sphere class.
+#[derive(Debug, Clone, Copy)]
+struct SphereDraw {
+    class: SphereTileClass,
+    tile: TileKey,
+    first_index: u32,
+    count: u32,
+    base_vertex: i32,
+    instance: u32,
+    stencil: u32,
+}
+
+/// The style's palette: the colours its tiles and labels name by place,
+/// resolved for each frame (`TilePaletteRenderSubsystem`).
+pub fn style_palette(style: &ProtomapsBasemapMapStyle) -> map_style::style::Palette {
+    use map_style::style::AnyMapStyle;
+    AnyMapStyle::new(style).palette().clone()
+}
+
+/// A tile's grid on the GPU (`RasterTileGridMesh`).
+struct GridMesh {
+    vertices: Buffer,
+    indices: Buffer,
+    index_count: u32,
+    index_type: vk::IndexType,
+}
+
+impl GridMesh {
+    /// The grid's vertices, two floats each, and its indices as `index_type` holds them.
+    fn new(device: &Arc<Device>, name: &str, vertices: &[f32], indices: &[u32], index_type: vk::IndexType) -> Result<GridMesh, VulkanError> {
+        let vertex_bytes: Vec<u8> = vertices.iter().flat_map(|value| value.to_le_bytes()).collect();
+        let index_bytes: Vec<u8> = if index_type == vk::IndexType::UINT16 { indices.iter().flat_map(|&index| (index as u16).to_le_bytes()).collect() } else { indices.iter().flat_map(|index| index.to_le_bytes()).collect() };
+        Ok(GridMesh {
+            vertices: Buffer::with_contents(device, name, vk::BufferUsageFlags::VERTEX_BUFFER, &vertex_bytes)?,
+            indices: Buffer::with_contents(device, name, vk::BufferUsageFlags::INDEX_BUFFER, &index_bytes)?,
+            index_count: indices.len() as u32,
+            index_type,
+        })
+    }
+}
+
+/// The cells a side of a tile's grid on the sphere (`RasterTileGrid.cells`):
+/// the vector ground's split where the sphere needs one, so the marks bend
+/// as the ground does, and 16 where it does not.
+pub fn grid_cells(tile_zoom: i32) -> u32 {
+    const MINIMUM_CELLS: u32 = 16;
+    match tile_parse::ground_subdivider::step_for_tile_zoom(tile_zoom) {
+        Some(step) => MINIMUM_CELLS.max((4096 / step) as u32),
+        None => MINIMUM_CELLS,
+    }
+}
+
+/// A grid of `cells` cells a side (`RasterTileGrid.geometry`): x, y in tile
+/// units row by row from the tile's south edge, two counter-clockwise
+/// triangles a cell. The indices are 32-bit past 255 cells a side.
+pub fn grid_geometry(cells: u32) -> (Vec<f32>, Vec<u32>) {
+    let n = cells.clamp(1, 256);
+    let side = n + 1;
+    let mut vertices = Vec::with_capacity((side * side * 2) as usize);
+    for row in 0..=n {
+        for column in 0..=n {
+            vertices.push(column as f32 / n as f32 * 4096.0);
+            vertices.push(row as f32 / n as f32 * 4096.0);
+        }
+    }
+    let mut indices = Vec::with_capacity((n * n * 6) as usize);
+    for row in 0..n {
+        for column in 0..n {
+            let south_west = row * side + column;
+            let (south_east, north_west) = (south_west + 1, south_west + side);
+            indices.extend_from_slice(&[south_west, south_east, north_west + 1, south_west, north_west + 1, north_west]);
+        }
+    }
+    (vertices, indices)
+}
+
+/// The spans of each run passing `filter`, from the highest rank down: the
+/// order the ribbon cores draw in (`highestRankFirstSpans`).
+fn highest_rank_first_spans(layer: &GpuGeometryLayer, filter: impl Fn(&GroundStyleRun) -> bool) -> Vec<(u32, u32)> {
+    if layer.index_count == 0 {
+        return Vec::new();
+    }
+    layer.runs.iter().rev().filter(|run| run.index_count > 0 && filter(run)).map(|run| (run.index_start, run.index_count)).collect()
+}
+
+/// A source's draws this frame: one per (tile, wrap), finest first.
+struct Source {
+    tile: T,
+    wrap: i32,
+    stencil: u32,
+    draws_lines: bool,
+}
+
+/// One tile's buildings this frame: the quarters in view, its draw record, its stencil reference.
+#[derive(Debug, Clone, Copy)]
+struct BuildingDraw {
+    tile: TileKey,
+    quarters: u8,
+    instance: u32,
+    stencil: u32,
+}
+
+/// A tile's trees in the frame: its uniform slot and the runs of its instances drawn.
+struct TreeDraw {
+    tile: TileKey,
+    slot: u32,
+    ranges: Vec<(u32, u32)>,
+    stencil: u32,
+}
+
+/// What the tiles did in the last frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TileStats {
+    pub resident: usize,
+    pub resident_bytes: u64,
+    /// Resident tiles of a style the map has left, drawn until their replacements land.
+    pub stale: usize,
+    pub placements: usize,
+    /// The targets of the far rings, which the web draws as textures (`raster_size`); dropped ones included.
+    pub far_targets: usize,
+    pub draws: usize,
+    /// The tiles whose buildings stand in the frame, in view or not.
+    pub buildings: usize,
+    /// The trees drawn in the frame: instances, after the thinning and the quarters out of view.
+    pub trees: usize,
+    /// The labels of the resident tiles: the screen labels' placement records, the road names and the names painted on the map.
+    pub labels: usize,
+    /// Tiles that landed in this frame, and the slowest one's load in seconds.
+    pub landed: usize,
+    pub slowest_load: f64,
+    /// The pictures of the system's glyphs drawn into their atlas for the
+    /// tiles that landed in this frame, and the seconds those tiles'
+    /// glyphs took on the loader's threads, drawing included.
+    pub glyphs_drawn: usize,
+    pub glyph_seconds: f64,
+    /// Tiles wanted or on their way.
+    pub loading: bool,
+}
+
+pub struct FlatTilesSubsystem {
+    device: Arc<Device>,
+    /// Where the frame's label sources go for the labels, when the map draws them.
+    label_sources: Option<SharedLabelSources>,
+    /// Where the frame's building rise goes for the labels on the roofs.
+    building_rise: Option<buildings::SharedBuildingRise>,
+    /// The atlas of the system's glyphs, when the text is set with the host's fonts.
+    pipelines: FlatTilePipelines,
+    loader: TileLoader,
+    resident: HashMap<TileKey, Resident>,
+    /// The tiles that could not be read, and when each is asked for again.
+    retry: TileRetryController<TileKey>,
+    /// Where the retry windows' seconds are counted from.
+    started: Instant,
+    previous: Vec<Placement>,
+    use_clock: u64,
+
+    camera_buffer: Buffer,
+    /// The ground fog (`GroundFog` in ground-fog.wgsl), written each frame.
+    fog_buffer: Buffer,
+    overview_fade_buffer: Buffer,
+    globe_buffer: Buffer,
+    /// The globe's grids by their cells a side.
+    grids: HashMap<u32, GridMesh>,
+    /// This frame is on the globe, and through the unroll.
+    sphere: bool,
+    morph: bool,
+    /// The polar caps, north and south, and their colours.
+    caps: [GridMesh; 2],
+    /// The style's tree colours, which the trees' frame reads.
+    tree_palette: map_style::style::TreePalette,
+    /// The buffer the frame's palette is written to.
+    palette_buffer: Buffer,
+    /// Whether the plane's horizon backdrop is laid (off for the debug view of uncovered ground).
+    lays_backdrop: bool,
+    /// Whether the far rings' targets are drawn (off: the debug measure of what they cost).
+    draws_far_rings: bool,
+    /// This frame's caps' draw records, on the globe.
+    cap_records: Option<[u32; 2]>,
+    /// The sphere's placement marks: draw record, stencil reference, grid cells.
+    sphere_marks: Vec<(u32, u32, u32)>,
+    sphere_draws: Vec<SphereDraw>,
+    frame_group: Group,
+    relief_group: Group,
+    draws_buffer: Buffer,
+    draws_group: Group,
+    records: Vec<u8>,
+
+    placement_draws: Vec<(u32, u32)>,
+    draws: Vec<Draw>,
+
+    /// The buildings: their pipeline, the standing frame they draw with,
+    /// the fog they draw in, the relief's empty lifts.
+    building_pipeline: Pipeline,
+    standing_group: Group,
+    building_fog_buffer: Buffer,
+    empty_lifts: Group,
+    extrusion: ExtrusionSettings,
+    rise: ExtrusionRise<buildings::Square>,
+    building_draws: Vec<BuildingDraw>,
+    /// The trees: their pipeline, the model (none when the host ships none,
+    /// or it does not read), their frame, the tiles' uniform slots, their
+    /// settings, the sun they are lit by and their own rise.
+    tree_pipeline: Pipeline,
+    tree_tile_layout: GroupLayout,
+    tree_model: Option<TreeModelMesh>,
+    tree_frame_buffer: Buffer,
+    tree_tiles: Buffer,
+    tree_tiles_group: Group,
+    tree_slots: Vec<u8>,
+    tree_settings: TreeSettings,
+    light: SceneLightSettings,
+    /// The sun on the globe.
+    globe_light: GlobeLightSettings,
+    tree_rise: ExtrusionRise<buildings::Square>,
+    tree_draws: Vec<TreeDraw>,
+    /// The model's level of detail this frame, 0 the near one.
+    tree_level: usize,
+    /// Where the roads' draws start in `draws`.
+    roads_start: usize,
+    stats: TileStats,
+}
+
+/// What a loader's threads make the tiles of, the same the subsystem draws them by.
+pub struct FlatTilesLayouts {
+    pub tiles: TileLayouts,
+    pub buildings: BuildingLayouts,
+}
+
+impl FlatTilesLayouts {
+    pub fn new(device: &Arc<Device>) -> Result<FlatTilesLayouts, VulkanError> {
+        Ok(FlatTilesLayouts { tiles: TileLayouts::new(device)?, buildings: BuildingLayouts::new(device)? })
+    }
+
+    /// What makes the loader's tiles.
+    pub fn maker(&self, device: &Arc<Device>) -> TileMaker {
+        TileMaker { device: device.clone(), styles: self.tiles.styles.clone(), extruded_styles: self.buildings.styles.clone() }
+    }
+}
+
+/// A uniform written every frame.
+fn frame_uniform(device: &Arc<Device>, name: &str, size: u64) -> Result<Buffer, VulkanError> {
+    Buffer::per_frame(device, name, vk::BufferUsageFlags::UNIFORM_BUFFER, size)
+}
+
+/// A uniform of zeros, what an input the map does not have yet is bound to.
+fn zero_uniform(device: &Arc<Device>, name: &str, size: u64) -> Result<Buffer, VulkanError> {
+    Buffer::with_contents(device, name, vk::BufferUsageFlags::UNIFORM_BUFFER, &vec![0; size as usize])
+}
+
+/// A one-texel image of `value`, the same for an image.
+fn texel(device: &Arc<Device>, name: &str, value: [u8; 4]) -> Result<Image, VulkanError> {
+    Image::sampled(device, name, vk::Format::R8G8B8A8_UNORM, 1, 1, Some(&value))
+}
+
+/// Room for `records` draw records, and their group.
+fn draws_of(device: &Arc<Device>, layout: &GroupLayout, records: u64) -> Result<(Buffer, Group), VulkanError> {
+    let buffer = Buffer::per_frame(device, "tile draws", vk::BufferUsageFlags::STORAGE_BUFFER, records.max(64) * pipelines::TILE_DRAW_BYTES)?;
+    let group = Group::new(layout, "tile draws", &[Resource::Buffer(&buffer)])?;
+    Ok((buffer, group))
+}
+
+/// The trees' tile uniforms, `slots` of them, and their group, bound at a slot's offset per draw.
+fn tree_tiles(device: &Arc<Device>, layout: &GroupLayout, slots: u64) -> Result<(Buffer, Group), VulkanError> {
+    let buffer = frame_uniform(device, "tree tiles", slots.max(1) * trees::TREE_TILE_SLOT_BYTES)?;
+    let group = Group::new(layout, "tree tiles", &[Resource::Span { buffer: &buffer, offset: 0, size: trees::TREE_TILE_BYTES }])?;
+    Ok((buffer, group))
+}
+
+/// The view depth of the ground point under the centre of the screen, 0
+/// when the centre ray misses the ground (`screenCentreGroundDepth`).
+pub fn screen_centre_ground_depth(camera: &[f64; 16]) -> f64 {
+    let Some(inverse) = matrix::inverted(camera) else {
+        return 0.0;
+    };
+    let unproject = |z: f64| -> Option<[f64; 3]> {
+        let w = inverse[11] * z + inverse[15];
+        if w.abs() <= f64::MIN_POSITIVE {
+            return None;
+        }
+        Some([(inverse[8] * z + inverse[12]) / w, (inverse[9] * z + inverse[13]) / w, (inverse[10] * z + inverse[14]) / w])
+    };
+    let (Some(near), Some(far)) = (unproject(0.0), unproject(1.0)) else {
+        return 0.0;
+    };
+    let descent = near[2] - far[2];
+    if descent.abs() <= f64::MIN_POSITIVE {
+        return 0.0;
+    }
+    let t = near[2] / descent;
+    if !t.is_finite() || t <= 0.0 {
+        return 0.0;
+    }
+    let (gx, gy) = (near[0] + (far[0] - near[0]) * t, near[1] + (far[1] - near[1]) * t);
+    let depth = camera[3] * gx + camera[7] * gy + camera[15];
+    if depth.is_finite() && depth > 0.0 { depth } else { 0.0 }
+}
+
+/// The overview-fade uniform (`writeOverviewFade`), from the CPU camera matrix.
+pub fn overview_fade(pixels_per_point: f64, camera_zoom: f64, width: f64, height: f64, camera: &[f64; 16]) -> [f32; 16] {
+    let reference_depth = screen_centre_ground_depth(camera);
+    let ax = [camera[0], camera[1], camera[3]];
+    let ay = [camera[4], camera[5], camera[7]];
+    let mut centre_px = 0.0;
+    if reference_depth > 0.0 {
+        let gradient = [ax[2], ay[2]];
+        let length = gradient[0].hypot(gradient[1]);
+        let across = if length > 1e-9 { [-gradient[1] / length, gradient[0] / length] } else { [1.0, 0.0] };
+        let step_x = ax[0] * across[0] + ay[0] * across[1];
+        let step_y = ax[1] * across[0] + ay[1] * across[1];
+        let pixels = (step_x * width * 0.5).hypot(step_y * height * 0.5) / reference_depth;
+        centre_px = if pixels.is_finite() { pixels } else { 0.0 };
+    }
+    [pixels_per_point, camera_zoom, width, height, reference_depth, centre_px, 0.0, 0.0, ax[0], ax[1], ax[2], 0.0, ay[0], ay[1], ay[2], 0.0].map(|value| value as f32)
+}
+
+/// Tile units per pixel of a dash at a source tile's world size (`lineDashUnitsPerPixel`).
+fn line_dash_units_per_pixel(source_tile_world_size: f64, drawable_height_px: f64) -> f64 {
+    if source_tile_world_size <= 0.0 || drawable_height_px <= 0.0 {
+        return 0.0;
+    }
+    4096.0 * 2.0 * (std::f64::consts::PI / 8.0).tan() / (drawable_height_px * source_tile_world_size)
+}
+
+/// The index spans of a ground layer worth drawing (`visibleRunSpans`): runs
+/// faded out drop, contiguous survivors merge.
+fn visible_run_spans(layer: &GpuGeometryLayer, camera_zoom: f32, filter: impl Fn(&GroundStyleRun) -> bool) -> Vec<(u32, u32)> {
+    let mut spans: Vec<(u32, u32)> = Vec::new();
+    if layer.index_count == 0 {
+        return spans;
+    }
+    for run in &layer.runs {
+        if !filter(run) || style_fade_progress(run.zoom_fade, camera_zoom) <= 0.0 {
+            continue;
+        }
+        match spans.last_mut() {
+            Some(last) if last.0 + last.1 == run.index_start => last.1 += run.index_count,
+            _ => spans.push((run.index_start, run.index_count)),
+        }
+    }
+    spans
+}
+
+impl FlatTilesSubsystem {
+    /// Hands the frame's label sources to the labels through `sources` from now on.
+    pub fn share_label_sources(&mut self, sources: SharedLabelSources) {
+        self.label_sources = Some(sources);
+    }
+
+    /// Has the frame's building rise written to `rise` as the buildings are
+    /// planned, for the labels standing on their roofs.
+    pub fn share_building_rise(&mut self, rise: buildings::SharedBuildingRise) {
+        self.building_rise = Some(rise);
+    }
+
+    /// Has the glyphs of the tiles' names drawn into the system's atlas
+    /// by the loader's threads, before each tile lands: the loader sets the
+    /// text with its fonts.
+    pub fn use_system_glyphs(&mut self, atlas: SystemGlyphAtlas) {
+        self.loader.use_system_glyphs(atlas);
+    }
+
+    /// The world's frame group with its layout: the camera, the ground fog
+    /// and the globe, which what lies on the ground (the names painted on
+    /// the map) is drawn with as the ground is.
+    pub fn frame_bindings(&self) -> (GroupLayout, Group) {
+        (self.pipelines.layouts.frame.clone(), self.frame_group.clone())
+    }
+
+    /// The tiles of `loader`, which makes them by `layouts`, drawn in
+    /// `pass`, the trees standing in them with `tree_model`
+    /// (`map_assets::TREE_MODEL` as the host ships it; none without, or with
+    /// a model that does not read).
+    pub fn new(device: &Arc<Device>, pass: &FramePass, layouts: FlatTilesLayouts, loader: TileLoader, tree_model: Option<&[u8]>, settings: &crate::settings::MapSettings) -> Result<FlatTilesSubsystem, VulkanError> {
+        let pipelines = FlatTilePipelines::new(device, pass, layouts.tiles)?;
+        let camera_buffer = frame_uniform(device, "tile camera", pipelines::CAMERA_BYTES)?;
+        let overview_fade_buffer = frame_uniform(device, "tile overview fade", pipelines::OVERVIEW_FADE_BYTES)?;
+        let globe_buffer = frame_uniform(device, "globe", globe::GLOBE_FRAME_BYTES)?;
+        let fog_buffer = frame_uniform(device, "ground fog", pipelines::GROUND_FOG_BYTES)?;
+        // The shadows at strength zero until they are ported.
+        let no_shadows = zero_uniform(device, "no shadows", pipelines::SHADOW_BYTES)?;
+        let no_shadow_mask = texel(device, "no shadow mask", [255; 4])?;
+        let no_shadow_map = Image::no_shadow_map(device)?;
+        let linear = Sampler::linear(device)?;
+        let comparison = Sampler::comparison(device)?;
+        // The frame's palette, written each frame in `update`.
+        let palette_buffer = Buffer::per_frame(device, "tile palette", vk::BufferUsageFlags::STORAGE_BUFFER, pipelines::PALETTE_CAPACITY as u64 * pipelines::PALETTE_COLOR_BYTES)?;
+        let frame_group = Group::new(
+            &pipelines.layouts.frame,
+            "tile frame",
+            &[
+                Resource::Buffer(&camera_buffer),
+                Resource::Buffer(&overview_fade_buffer),
+                Resource::Buffer(&fog_buffer),
+                Resource::Buffer(&globe_buffer),
+                Resource::Buffer(&no_shadows),
+                Resource::Image(&no_shadow_mask),
+                Resource::Sampler(&linear),
+                Resource::Image(&no_shadow_map),
+                Resource::Sampler(&comparison),
+                Resource::Buffer(&palette_buffer),
+            ],
+        )?;
+        // The relief's empty group (`GroundReliefGpu.bindEmpty`): every class's layout carries it.
+        let no_relief = zero_uniform(device, "no ground relief", pipelines::GROUND_RELIEF_BYTES)?;
+        let no_heights = texel(device, "no heights", [0; 4])?;
+        let relief_group = Group::new(&pipelines.layouts.relief, "no ground relief", &[Resource::Buffer(&no_relief), Resource::Image(&no_heights), Resource::Image(&no_heights), Resource::Image(&no_heights), Resource::Sampler(&linear)])?;
+        let max_latitude = map_geo::projection::max_mercator_latitude();
+        let cap = |north: bool| {
+            let (lat_lon, indices) = globe::cap_grid(12, 48, north, max_latitude);
+            GridMesh::new(device, "globe cap", &lat_lon, &indices, vk::IndexType::UINT16)
+        };
+        let caps = [cap(true)?, cap(false)?];
+        let (draws_buffer, draws_group) = draws_of(device, &pipelines.layouts.draws, 1024)?;
+        // The buildings' frame: the tiles' camera and ground fog, a fog of
+        // their own, the shadows as the ground has them, the trees' frame.
+        let building_pipeline = buildings::building_pipeline(device, pass, &layouts.buildings, &pipelines.layouts.draws)?;
+        let building_fog_buffer = frame_uniform(device, "building fog", pipelines::GROUND_FOG_BYTES)?;
+        let tree_frame_buffer = frame_uniform(device, "tree frame", buildings::TREE_FRAME_BYTES)?;
+        let standing_group = Group::new(
+            &layouts.buildings.standing_frame,
+            "standing frame",
+            &[
+                Resource::Buffer(&camera_buffer),
+                Resource::Buffer(&building_fog_buffer),
+                Resource::Buffer(&no_shadows),
+                Resource::Image(&no_shadow_map),
+                Resource::Sampler(&comparison),
+                Resource::Buffer(&fog_buffer),
+                Resource::Buffer(&tree_frame_buffer),
+                Resource::Buffer(&palette_buffer),
+            ],
+        )?;
+        let no_lifts = Buffer::with_contents(device, "no building lifts", vk::BufferUsageFlags::STORAGE_BUFFER, &[0; 4])?;
+        let no_lift = zero_uniform(device, "no building lift", buildings::BUILDING_LIFT_UNIFORM_BYTES)?;
+        let empty_lifts = Group::new(&layouts.buildings.lifts, "no building lifts", &[Resource::Buffer(&no_lifts), Resource::Buffer(&no_lift)])?;
+        let tree_tile_layout = GroupLayout::new(device, "tree tile", &[Binding::MovingUniform])?;
+        let tree_pipeline = trees::tree_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout)?;
+        let tree_model = tree_model.and_then(|bytes| TreeModelMesh::new(device, bytes).map_err(|why| log::warn!("no trees: the tree model is malformed: {why}")).ok());
+        let (tree_tiles, tree_tiles_group) = tree_tiles(device, &tree_tile_layout, 16)?;
+        let mut subsystem = FlatTilesSubsystem {
+            device: device.clone(),
+            label_sources: None,
+            building_rise: None,
+            pipelines,
+            loader,
+            resident: HashMap::new(),
+            retry: TileRetryController::default(),
+            started: Instant::now(),
+            previous: Vec::new(),
+            use_clock: 0,
+            camera_buffer,
+            fog_buffer,
+            overview_fade_buffer,
+            globe_buffer,
+            grids: HashMap::new(),
+            caps,
+            tree_palette: super::loader::tree_palette(&settings.style),
+            palette_buffer,
+            lays_backdrop: true,
+            draws_far_rings: true,
+            cap_records: None,
+            sphere: false,
+            morph: false,
+            sphere_marks: Vec::new(),
+            sphere_draws: Vec::new(),
+            frame_group,
+            relief_group,
+            draws_buffer,
+            draws_group,
+            records: Vec::new(),
+            placement_draws: Vec::new(),
+            draws: Vec::new(),
+            building_pipeline,
+            standing_group,
+            building_fog_buffer,
+            empty_lifts,
+            extrusion: settings.scene.extrusion,
+            rise: ExtrusionRise::new(),
+            building_draws: Vec::new(),
+            tree_pipeline,
+            tree_tile_layout,
+            tree_model,
+            tree_frame_buffer,
+            tree_tiles,
+            tree_tiles_group,
+            tree_slots: Vec::new(),
+            tree_settings: settings.scene.trees,
+            light: settings.scene.light,
+            globe_light: settings.scene.globe_light.clone(),
+            tree_rise: ExtrusionRise::new(),
+            tree_draws: Vec::new(),
+            tree_level: 0,
+            roads_start: 0,
+            stats: TileStats::default(),
+        };
+        // The tiles stand trees once there is a model to draw them with.
+        subsystem.set_trees(settings.scene.trees);
+        Ok(subsystem)
+    }
+
+    pub fn stats(&self) -> TileStats {
+        self.stats
+    }
+
+    /// Draws the far rings' targets, or leaves them out: a debug switch to
+    /// measure what drawing their geometry costs, the most the raster rings
+    /// could save.
+    pub fn set_draws_far_rings(&mut self, draws: bool) {
+        self.draws_far_rings = draws;
+    }
+
+    /// Lays the plane's horizon backdrop, or leaves the ground beyond the rings to the clear.
+    pub fn set_lays_backdrop(&mut self, lays: bool) {
+        self.lays_backdrop = lays;
+    }
+
+    /// Parses the tiles in `style` from now on, keeping the ones held as
+    /// stale stand-ins until the new ones land. Nothing happens when the
+    /// style is the one the tiles are in.
+    /// The buildings' zoom and rise.
+    pub fn set_extrusion(&mut self, extrusion: ExtrusionSettings) {
+        self.extrusion = extrusion;
+    }
+
+    /// The trees' zooms, density and count a tile. A change of the count, or
+    /// turning them on or off, parses the tiles again, as `set_style` does.
+    pub fn set_trees(&mut self, trees: TreeSettings) {
+        self.tree_settings = trees;
+        let trees_maximum_per_tile = if trees.is_enabled && self.tree_model.is_some() { trees.maximum_per_tile.max(0) } else { 0 };
+        let settings = ParseSettings { trees_maximum_per_tile, ..self.loader.parse_settings() };
+        self.set_parse_settings(settings);
+    }
+
+    /// The sun the trees are lit by.
+    pub fn set_light(&mut self, light: SceneLightSettings) {
+        self.light = light;
+    }
+
+    /// The sun on the globe.
+    pub fn set_globe_light(&mut self, light: GlobeLightSettings) {
+        self.globe_light = light;
+    }
+
+    /// Whether buildings or trees are rising out of the ground: an animation, frames keep coming until it ends.
+    pub fn is_rising(&self) -> bool {
+        self.rise.is_animating() || self.tree_rise.is_animating()
+    }
+
+    pub fn set_style(&mut self, style: ProtomapsBasemapMapStyle) {
+        let settings = ParseSettings { style, ..self.loader.parse_settings() };
+        self.set_parse_settings(settings);
+    }
+
+    /// Parses the tiles with the label settings `labels` from now on, as `set_style` does.
+    pub fn set_label_settings(&mut self, labels: LabelSettings) {
+        let settings = ParseSettings { labels, ..self.loader.parse_settings() };
+        self.set_parse_settings(settings);
+    }
+
+    /// The label settings the tiles are parsed with.
+    pub fn label_settings(&self) -> LabelSettings {
+        self.loader.parse_settings().labels
+    }
+
+    fn set_parse_settings(&mut self, settings: ParseSettings) {
+        let revision = self.loader.style_revision();
+        let style = settings.style.clone();
+        if self.loader.set_parse_settings(settings) == revision {
+            return;
+        }
+        self.tree_palette = super::loader::tree_palette(&style);
+        for resident in self.resident.values_mut() {
+            // A tile the archive does not have is missing in every style.
+            if resident.gpu.is_some() {
+                resident.stale = true;
+            }
+        }
+        // A tile that failed may well parse with other settings.
+        self.retry.reset();
+    }
+
+    /// The retry windows' clock, in seconds.
+    fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
+    /// How long until a tile that failed may be asked for again, `None`
+    /// with no tile waiting. A tile is asked for by the frame that wants
+    /// it, so a host that draws on demand draws one frame then: without it
+    /// the hole stays until the next gesture. Read after a frame, which
+    /// keeps the windows of the tiles it wanted and no others.
+    pub fn retry_after(&mut self) -> Option<Duration> {
+        let now = self.now();
+        self.retry.earliest_next_retry(now).map(|at| Duration::from_secs_f64((at - now).max(0.0)))
+    }
+
+    /// The network is back after being away: the tiles whose request never
+    /// reached a server are asked for by the next frame, without waiting
+    /// out a pause that has grown while the device was offline. Returns
+    /// whether there were any: the host draws a frame then.
+    pub fn network_returned(&mut self) -> bool {
+        self.retry.retry_network_failures_now()
+    }
+
+    /// Whether the loader has tiles to bring in: the host draws again when they land.
+    pub fn is_loading(&self) -> bool {
+        self.loader.is_busy()
+    }
+
+    /// Takes in the tiles that landed since the last frame.
+    fn take_landed(&mut self) {
+        self.stats.landed = 0;
+        self.stats.slowest_load = 0.0;
+        self.stats.glyphs_drawn = 0;
+        self.stats.glyph_seconds = 0.0;
+        let revision = self.loader.style_revision();
+        let now = self.now();
+        for landed in self.loader.landed() {
+            let tile_key = key(landed.tile);
+            // Parsed in a style the map has left: a stand-in where nothing is held, else of no use.
+            let stale = landed.style_revision != revision;
+            if stale && self.resident.contains_key(&tile_key) {
+                continue;
+            }
+            match landed.outcome {
+                Outcome::Ready(prepared) => {
+                    self.stats.glyphs_drawn += prepared.glyphs_drawn;
+                    self.stats.glyph_seconds += prepared.glyph_seconds;
+                    self.resident.insert(tile_key, Resident { gpu: Some(prepared.tile), last_used: self.use_clock, stale, _glyphs: prepared.glyphs });
+                    self.retry.register_success(&tile_key, now);
+                }
+                Outcome::Missing => {
+                    self.resident.insert(tile_key, Resident { gpu: None, last_used: self.use_clock, stale: false, _glyphs: None });
+                }
+                Outcome::Failed(error) => {
+                    log::warn!("tile {tile_key:?}: {error}");
+                    self.retry.register_failure(tile_key, error.failure_reason(), now);
+                }
+            }
+            self.stats.landed += 1;
+            self.stats.slowest_load = self.stats.slowest_load.max(landed.seconds);
+        }
+    }
+
+    /// Asks the loader for the targets not in yet, or in only as stale stand-ins, in the coverage's order.
+    fn want(&mut self, targets: &[(Slot, Rules)]) {
+        let now = self.now();
+        let mut seen = std::collections::HashSet::new();
+        let mut wanted: Vec<T> = targets
+            .iter()
+            .map(|(slot, _)| slot.tile)
+            .filter(|tile| seen.insert(key(*tile)))
+            .filter(|tile| self.resident.get(&key(*tile)).is_none_or(|resident| resident.stale))
+            .collect();
+        // Nothing has failed nearly always, and then no tile is asked about.
+        if !self.retry.is_idle() {
+            // A tile the camera has left keeps no window: it would wake a frame that does not want it.
+            self.retry.retain_only(|tile| seen.contains(tile), now);
+            wanted.retain(|tile| !self.retry.should_block(&key(*tile), now));
+        }
+        self.loader.want(wanted);
+    }
+
+    /// Lets the least recently drawn tiles go past the budget, never one this frame draws or wants.
+    fn evict(&mut self) {
+        let bytes = |resident: &Resident| resident.gpu.as_ref().map_or(0, |gpu| gpu.byte_length);
+        let mut total: u64 = self.resident.values().map(bytes).sum();
+        if total > RESIDENT_BYTE_BUDGET {
+            let mut candidates: Vec<(u64, TileKey)> = self.resident.iter().filter(|(_, resident)| resident.last_used < self.use_clock).map(|(&tile, resident)| (resident.last_used, tile)).collect();
+            candidates.sort_unstable();
+            for (_, tile) in candidates {
+                if total <= RESIDENT_BYTE_BUDGET {
+                    break;
+                }
+                if let Some(resident) = self.resident.remove(&tile) {
+                    total -= bytes(&resident);
+                }
+            }
+        }
+        self.stats.resident = self.resident.len();
+        self.stats.resident_bytes = total;
+        self.stats.stale = self.resident.values().filter(|resident| resident.stale).count();
+        self.stats.labels = self.resident.values().filter_map(|resident| resident.gpu.as_ref()).map(|gpu| gpu.labels.count()).sum();
+    }
+
+    /// One draw record (`writeDraw`): the tile's model matrix, its depth band, its alpha and its dash scale.
+    fn record(&mut self, context: &FrameContext, tile: T, wrap: i32, band_offset: f32, rank_step: f32, alpha_scale: f32) -> u32 {
+        let [ox, oy, size] = context.view.presentation.flat.tile_origin_and_size(tile.x, tile.y, tile.z, wrap);
+        let scale = (size / 4096.0) as f32;
+        let dash = (context.pixels_per_point * line_dash_units_per_pixel(size, context.draw_height as f64)) as f32;
+        let values: [f32; 20] = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, ox as f32, oy as f32, 0.0, 1.0, band_offset, rank_step, alpha_scale, dash];
+        let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
+        for value in values {
+            self.records.extend_from_slice(&value.to_le_bytes());
+        }
+        instance
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_layer(&mut self, context: &FrameContext, source: &Source, layer_ref: LayerRef, class: FlatTileClass, band_offset: f32, spans: &[(u32, u32)], alpha_scale: f32) {
+        let Some(gpu) = self.resident.get(&key(source.tile)).and_then(|resident| resident.gpu.as_ref()) else {
+            return;
+        };
+        let layer = match layer_ref {
+            LayerRef::Ground => &gpu.ground,
+            LayerRef::Road(index) => &gpu.roads[index],
+            LayerRef::Bridge => &gpu.bridge_overlay,
+        };
+        if spans.is_empty() || layer.styles.is_none() {
+            return;
+        }
+        // The fills of a flattened ground take one depth: no rank step between their styles.
+        let rank_step = if class == FlatTileClass::OpaqueFills && layer.is_flattened { 0.0 } else { depth_rank::LAYER_DEPTH_STEP };
+        let (first_index, base_vertex) = (layer.first_index(), layer.base_vertex());
+        let instance = self.record(context, source.tile, source.wrap, band_offset, rank_step, alpha_scale);
+        for &(start, count) in spans {
+            self.draws.push(Draw { class, tile: key(source.tile), layer: layer_ref, first_index: first_index + start, count, base_vertex, instance, stencil: source.stencil });
+        }
+    }
+
+    fn layer(&self, source: &Source, layer_ref: LayerRef) -> Option<&GpuGeometryLayer> {
+        let gpu = self.resident.get(&key(source.tile))?.gpu.as_ref()?;
+        Some(match layer_ref {
+            LayerRef::Ground => &gpu.ground,
+            LayerRef::Road(index) => &gpu.roads[index],
+            LayerRef::Bridge => &gpu.bridge_overlay,
+        })
+    }
+
+    /// The frame's draws over its placements, in the web's order.
+    fn record_draws(&mut self, context: &FrameContext, placements: &[Placement]) {
+        self.records.clear();
+        self.placement_draws.clear();
+        self.draws.clear();
+        let zoom = context.planning_zoom as f32;
+
+        // The prepass: coarse squares first, so a finer mark lies over a coarser one.
+        let mut ordered: Vec<&Placement> = placements.iter().collect();
+        ordered.sort_by_key(|placement| placement.place_in.tile.z);
+        for placement in ordered {
+            let instance = self.record(context, placement.place_in.tile, placement.place_in.wrap, 0.0, 0.0, 1.0);
+            self.placement_draws.push((instance, stencil::reference(placement.source.z)));
+        }
+
+        // The unique sources, finest first.
+        let mut sources: Vec<Source> = Vec::new();
+        for placement in placements {
+            match sources.iter_mut().find(|source| source.tile == placement.source && source.wrap == placement.place_in.wrap) {
+                Some(source) => source.draws_lines |= placement.rules.lines,
+                None => sources.push(Source { tile: placement.source, wrap: placement.place_in.wrap, stencil: stencil::reference(placement.source.z), draws_lines: placement.rules.lines }),
+            }
+        }
+        sources.sort_by_key(|source| std::cmp::Reverse(source.stencil));
+
+        // A flattened ground's fills overlap nowhere: every run draws in the opaque pass.
+        let is_opaque_fill = move |run: &GroundStyleRun| run.flags & RUN_LINES_CLASS == 0 && (run.flags & RUN_FLATTENED != 0 || (run.flags & RUN_ALPHA_OPAQUE != 0 && style_fade_progress(run.zoom_fade, zoom) >= 1.0));
+        let is_translucent_fill = move |run: &GroundStyleRun| run.flags & RUN_LINES_CLASS == 0 && !is_opaque_fill(run);
+        let is_lines = |run: &GroundStyleRun| run.flags & RUN_LINES_CLASS != 0;
+
+        for (class, filter) in [(FlatTileClass::OpaqueFills, &is_opaque_fill as &dyn Fn(&GroundStyleRun) -> bool), (FlatTileClass::Fills, &is_translucent_fill)] {
+            for source in &sources {
+                let spans = self.layer(source, LayerRef::Ground).map(|layer| visible_run_spans(layer, zoom, filter)).unwrap_or_default();
+                self.draw_layer(context, source, LayerRef::Ground, class, 0.0, &spans, 1.0);
+            }
+        }
+        self.roads_start = self.draws.len();
+
+        let lined: Vec<&Source> = sources.iter().filter(|source| source.draws_lines).collect();
+        for &source in &lined {
+            let spans = self.layer(source, LayerRef::Ground).map(|layer| visible_run_spans(layer, zoom, is_lines)).unwrap_or_default();
+            self.draw_layer(context, source, LayerRef::Ground, FlatTileClass::Lines, depth_rank::CLASS_DEPTH_BAND, &spans, 1.0);
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum RoadPass {
+            Opaque,
+            Blended,
+            Baked,
+        }
+        let mut road_draws: Vec<(usize, LayerRef, usize, RoadPass, u32, u32)> = Vec::new();
+        for (structure, role, band) in depth_rank::layers_nearest_first() {
+            let layer_ref = LayerRef::Road(structure * ROAD_ROLES + role);
+            for (index, &source) in lined.iter().enumerate() {
+                let Some(layer) = self.layer(source, layer_ref) else {
+                    continue;
+                };
+                if layer.index_count == 0 {
+                    continue;
+                }
+                let pass = if is_subdivided(source.tile.z) {
+                    RoadPass::Baked
+                } else {
+                    match road_layer_pass(&layer.road_styles, zoom) {
+                        RoadLayerPass::Hidden => continue,
+                        RoadLayerPass::Opaque => RoadPass::Opaque,
+                        RoadLayerPass::Blended => RoadPass::Blended,
+                    }
+                };
+                let edge_start = layer.edge_line_index_start.unwrap_or(layer.index_count).min(layer.index_count);
+                road_draws.push((index, layer_ref, band, pass, edge_start, layer.index_count));
+            }
+        }
+        for opaque in [true, false] {
+            for &(index, layer_ref, band, pass, edge_start, count) in &road_draws {
+                if (pass == RoadPass::Opaque) != opaque {
+                    continue;
+                }
+                let offset = depth_rank::depth_offset(band);
+                if pass == RoadPass::Baked {
+                    self.draw_layer(context, lined[index], layer_ref, FlatTileClass::Lines, offset, &[(0, count)], 1.0);
+                } else {
+                    let class = if pass == RoadPass::Opaque { FlatTileClass::RoadOpaque } else { FlatTileClass::RoadBlended };
+                    let spans: &[(u32, u32)] = if edge_start > 0 { &[(0, edge_start)] } else { &[] };
+                    self.draw_layer(context, lined[index], layer_ref, class, offset, spans, 1.0);
+                }
+            }
+        }
+        for &(index, layer_ref, band, pass, edge_start, count) in &road_draws {
+            if pass != RoadPass::Baked && edge_start < count {
+                self.draw_layer(context, lined[index], layer_ref, FlatTileClass::RoadEdgeLines, depth_rank::depth_offset(band), &[(edge_start, count - edge_start)], depth_rank::ROAD_EDGE_LINE_ALPHA);
+            }
+        }
+        for &source in &lined {
+            let count = self.layer(source, LayerRef::Bridge).map_or(0, |layer| layer.index_count);
+            if count > 0 {
+                self.draw_layer(context, source, LayerRef::Bridge, FlatTileClass::Lines, depth_rank::depth_offset(depth_rank::BRIDGE_OVERLAY_BAND), &[(0, count)], 1.0);
+            }
+        }
+    }
+
+    /// The buildings of the frame's placements on the plane (`BuildingExtrusionSubsystem.update`):
+    /// the building coverage from the draw zoom on, each tile's rise in its
+    /// record's z scale, the quarters in the camera's view. None off the
+    /// buildings' zoom, and the rise forgets them.
+    fn record_buildings(&mut self, context: &FrameContext, placements: &[Placement]) {
+        self.building_draws.clear();
+        let is_raised = !self.sphere && context.planning_zoom >= self.extrusion.buildings_minimum_zoom;
+        let deepest = self.loader.max_zoom().map_or(buildings::PROVISIONAL_DEEPEST_ZOOM, i32::from);
+        let floor = buildings::minimum_draw_zoom(self.extrusion.buildings_minimum_zoom, deepest);
+        let sources: Vec<BuildingSource> = if is_raised {
+            placements
+                .iter()
+                .filter_map(|placement| {
+                    let gpu = self.resident.get(&key(placement.source))?.gpu.as_ref()?;
+                    Some(BuildingSource { tile: placement.source, wrap: placement.place_in.wrap, by_quarters: gpu.extruded.as_ref().is_some_and(|extruded| extruded.by_quarters()) })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let planned = buildings::plan(&sources, floor);
+        let keys: Vec<buildings::Square> = planned.iter().map(|placement| buildings::square(placement.tile, placement.wrap)).collect();
+        // A tile taking over the ground of standing buildings keeps their height.
+        self.rise.advance(&keys, context.time_seconds, self.extrusion.rise_seconds, buildings::squares_overlap);
+        let flat = &context.view.presentation.flat;
+        // World units per metre along z for the depth cue: the tile zoom
+        // cancels between the vertices' metres and the tile's matrix (the
+        // style's anchor zoom of 16), so one constant serves every tile.
+        let meters_to_world_z = (flat.render_map_size / (4096.0 * 65536.0)) as f32;
+        let ceiling = buildings::standing_ceiling(flat.render_map_size);
+        let mut coverage = self.building_rise.as_ref().map(|_| buildings::BuildingRiseCoverage::default());
+        for placement in planned {
+            let Some(extruded) = self.resident.get(&key(placement.tile)).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.extruded.as_ref()) else {
+                continue;
+            };
+            // The roofs' labels stand on every quarter the tile draws, in view or not.
+            if let Some(coverage) = &mut coverage {
+                coverage.add(placement.tile, placement.quarters, self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds));
+            }
+            let [ox, oy, size] = flat.tile_origin_and_size(placement.tile.x, placement.tile.y, placement.tile.z, placement.wrap);
+            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, ceiling, placement.quarters, extruded.by_quarters());
+            // Kept off zero while the tile draws: the roofs' normals come out of the scaled matrix.
+            let height_scale = self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds).max(0.001);
+            if quarters == 0 {
+                continue;
+            }
+            let scale = (size / 4096.0) as f32;
+            let z_scale = scale * height_scale as f32;
+            let values: [f32; 20] = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, z_scale, 0.0, ox as f32, oy as f32, 0.0, 1.0, meters_to_world_z, z_scale, 0.0, 0.0];
+            let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
+            for value in values {
+                self.records.extend_from_slice(&value.to_le_bytes());
+            }
+            self.building_draws.push(BuildingDraw { tile: key(placement.tile), quarters, instance, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT });
+        }
+        self.stats.buildings = keys.len();
+        if let (Some(shared), Some(coverage)) = (&self.building_rise, coverage) {
+            *shared.lock().expect("the building rise") = coverage;
+        }
+    }
+
+    /// The trees of the frame's placements on the plane (`TreeSubsystem.update`):
+    /// the building coverage of the tiles with trees from the trees' zoom,
+    /// each tile's rise, the quarters in the camera's view, thinned below
+    /// the full-density zoom. None without a model, off the trees' zoom and
+    /// on the globe, and the rise forgets them.
+    fn record_trees(&mut self, context: &FrameContext, placements: &[Placement]) {
+        self.tree_draws.clear();
+        self.tree_slots.clear();
+        let Some(model) = &self.tree_model else {
+            self.stats.trees = 0;
+            return;
+        };
+        let settings = self.tree_settings;
+        let zoom = context.planning_zoom;
+        let is_raised = settings.is_enabled && !self.sphere && zoom >= settings.minimum_zoom;
+        let deepest = self.loader.max_zoom().map_or(buildings::PROVISIONAL_DEEPEST_ZOOM, i32::from);
+        let floor = buildings::minimum_draw_zoom(settings.minimum_zoom, deepest);
+        let sources: Vec<BuildingSource> = if is_raised {
+            placements
+                .iter()
+                .filter_map(|placement| {
+                    let trees = self.resident.get(&key(placement.source))?.gpu.as_ref()?.trees.as_ref()?;
+                    Some(BuildingSource { tile: placement.source, wrap: placement.place_in.wrap, by_quarters: trees.quarter_starts.len() == buildings::QUARTER_COUNT + 1 })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let planned = buildings::plan(&sources, floor);
+        let keys: Vec<buildings::Square> = planned.iter().map(|placement| buildings::square(placement.tile, placement.wrap)).collect();
+        self.tree_rise.advance(&keys, context.time_seconds, self.extrusion.rise_seconds, buildings::squares_overlap);
+        // All of a tile's trees from the full-density zoom, halving with every zoom below it.
+        let share = 2f64.powf(zoom - settings.full_density_zoom).min(1.0) as f32;
+        self.tree_level = if zoom >= settings.near_detail_zoom { 0 } else { 1 };
+        let flat = &context.view.presentation.flat;
+        let ceiling = buildings::standing_ceiling(flat.render_map_size);
+        let mut drawn = 0;
+        for placement in planned {
+            let square = buildings::square(placement.tile, placement.wrap);
+            let rise = self.tree_rise.height_scale(&square, context.time_seconds);
+            if rise <= 0.0 {
+                continue;
+            }
+            let Some(trees) = self.resident.get(&key(placement.tile)).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.trees.as_ref()) else {
+                continue;
+            };
+            let [ox, oy, size] = flat.tile_origin_and_size(placement.tile.x, placement.tile.y, placement.tile.z, placement.wrap);
+            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, ceiling, placement.quarters, trees.quarter_starts.len() == buildings::QUARTER_COUNT + 1);
+            if quarters == 0 {
+                continue;
+            }
+            let ranges = trees::instance_ranges(trees.count, &trees.quarter_starts, quarters, share);
+            if ranges.is_empty() {
+                continue;
+            }
+            drawn += ranges.iter().map(|(start, end)| (end - start) as usize).sum::<usize>();
+            let slot = self.tree_draws.len() as u32;
+            self.tree_slots.extend_from_slice(&trees::tree_tile_bytes([ox, oy], size, rise, model.contents.height_metres));
+            self.tree_slots.resize((slot as usize + 1) * trees::TREE_TILE_SLOT_BYTES as usize, 0);
+            self.tree_draws.push(TreeDraw { tile: key(placement.tile), slot, ranges, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT });
+        }
+        self.stats.trees = drawn;
+    }
+
+    /// The trees' tile uniforms and their frame, once a frame.
+    fn write_trees(&mut self, frame: &Frame, zoom: f64) -> Result<(), VulkanError> {
+        let Some(model) = &self.tree_model else { return Ok(()) };
+        if self.tree_draws.is_empty() {
+            return Ok(());
+        }
+        let slots = self.tree_draws.len() as u64;
+        if slots * trees::TREE_TILE_SLOT_BYTES > self.tree_tiles.size() {
+            (self.tree_tiles, self.tree_tiles_group) = tree_tiles(&self.device, &self.tree_tile_layout, slots.next_power_of_two())?;
+        }
+        frame.write(&self.tree_tiles, 0, &self.tree_slots);
+        frame.write(&self.tree_frame_buffer, 0, &trees::tree_frame_bytes(self.light.direction, &self.tree_palette, zoom, &model.contents));
+        Ok(())
+    }
+
+    /// The trees into the world pass after the buildings: the model's level,
+    /// instanced over each run of a tile's trees.
+    fn encode_trees(&self, pass: &mut Pass<'_>) {
+        let Some(model) = &self.tree_model else { return };
+        if self.tree_draws.is_empty() {
+            return;
+        }
+        let level = model.contents.level(self.tree_level);
+        let vertices = u64::from(level.vertex_offset);
+        let indices = u64::from(level.index_offset);
+        pass.set_pipeline(&self.tree_pipeline);
+        pass.set_group(0, &self.standing_group);
+        pass.set_vertex_buffer(0, &model.buffer, vertices);
+        pass.set_index_buffer(&model.buffer, indices, vk::IndexType::UINT16);
+        for draw in &self.tree_draws {
+            let Some(tree_geometry) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.trees.as_ref().map(|trees| (gpu, trees))) else { continue };
+            let (gpu, geometry) = tree_geometry;
+            pass.set_group_at(1, &self.tree_tiles_group, draw.slot * trees::TREE_TILE_SLOT_BYTES as u32);
+            pass.set_stencil_reference(draw.stencil);
+            pass.set_vertex_buffer(1, &gpu.buffer, geometry.byte_offset);
+            for &(start, end) in &draw.ranges {
+                pass.draw_indexed(0..level.index_count, 0, start..end);
+            }
+        }
+    }
+
+    /// The buildings into the world pass, one draw a run of quarters, back faces culled.
+    fn encode_buildings(&self, pass: &mut Pass<'_>) {
+        if self.building_draws.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.building_pipeline);
+        pass.set_group(0, &self.standing_group);
+        pass.set_group(1, &self.draws_group);
+        pass.set_group(3, &self.empty_lifts);
+        for draw in &self.building_draws {
+            let Some(gpu) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
+            let Some(extruded) = &gpu.extruded else { continue };
+            pass.set_group(2, &extruded.styles);
+            pass.set_stencil_reference(draw.stencil);
+            pass.set_vertex_buffer(0, &gpu.buffer, extruded.vertex_offset);
+            pass.set_index_buffer(&gpu.buffer, 0, extruded.index_type);
+            for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), draw.quarters) {
+                let end = end.min(extruded.index_count);
+                if end > start {
+                    pass.draw_indexed(extruded.first_index + start..extruded.first_index + end, 0, draw.instance..draw.instance + 1);
+                }
+            }
+        }
+    }
+
+    /// One sphere draw record: the tile's place in the world uv in the first
+    /// row, the dash scale in the last float (`writeDraw`). The rest of the
+    /// plane's 80 bytes is not read on the sphere.
+    fn record_sphere(&mut self, tile: T, dash: f32) -> u32 {
+        let mut values = [0.0f32; 20];
+        values[..4].copy_from_slice(&globe::surface_tile(tile.z, tile.x, tile.y));
+        values[19] = dash;
+        let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
+        for value in values {
+            self.records.extend_from_slice(&value.to_le_bytes());
+        }
+        instance
+    }
+
+    /// The frame's draws on the globe (`GlobeVectorSurfaceDrawer.draw` and
+    /// the prepass's `encodeSphere`): every placement's grid marked, then
+    /// every unique source's ground, finest first, class by class.
+    fn record_sphere_draws(&mut self, context: &FrameContext, placements: &[Placement]) {
+        self.records.clear();
+        self.placement_draws.clear();
+        self.draws.clear();
+        self.roads_start = 0;
+        self.sphere_marks.clear();
+        self.sphere_draws.clear();
+        let zoom = context.planning_zoom as f32;
+
+        // Coarse grids first, so a finer mark lies over a coarser one.
+        let mut ordered: Vec<&Placement> = placements.iter().collect();
+        ordered.sort_by_key(|placement| placement.place_in.tile.z);
+        for placement in ordered {
+            let tile = placement.place_in.tile;
+            let instance = self.record_sphere(tile, 0.0);
+            self.sphere_marks.push((instance, stencil::reference(placement.source.z), grid_cells(tile.z)));
+        }
+
+        // The unique sources, finest first; a source draws its lines where some placement of it does.
+        let mut sources: Vec<(T, bool)> = Vec::new();
+        for placement in placements {
+            match sources.iter_mut().find(|(tile, _)| *tile == placement.source) {
+                Some(source) => source.1 |= placement.rules.lines,
+                None => sources.push((placement.source, placement.rules.lines)),
+            }
+        }
+        sources.sort_by_key(|(tile, _)| std::cmp::Reverse(tile.z));
+        // One record a source serves every class: its place and dash scale do not change between them.
+        let render_map_size = context.view.presentation.flat.render_map_size;
+        let mut records = HashMap::new();
+        for &(tile, _) in &sources {
+            let source_tile_world_size = render_map_size / 2f64.powi(tile.z);
+            let dash = globe::coarse_tile_dash_scale(tile.z) * context.pixels_per_point * line_dash_units_per_pixel(source_tile_world_size, context.draw_height as f64);
+            records.insert(key(tile), self.record_sphere(tile, dash as f32));
+        }
+
+        let is_lines = |run: &GroundStyleRun| run.flags & RUN_LINES_CLASS != 0;
+        let is_opaque_fill = move |run: &GroundStyleRun| !is_lines(run) && run.flags & RUN_ALPHA_OPAQUE != 0 && style_fade_progress(run.zoom_fade, zoom) >= 1.0;
+        let is_translucent_fill = move |run: &GroundStyleRun| !is_lines(run) && !is_opaque_fill(run);
+        let is_visible_ribbon = move |run: &GroundStyleRun| is_lines(run) && style_fade_progress(run.zoom_fade, zoom) > 0.0;
+        fn ground(resident: &HashMap<TileKey, Resident>, tile: T) -> Option<&GpuGeometryLayer> {
+            resident.get(&key(tile)).and_then(|resident| resident.gpu.as_ref()).map(|gpu| &gpu.ground).filter(|layer| layer.styles.is_some())
+        }
+
+        let mut draws: Vec<SphereDraw> = Vec::new();
+        let mut push = |class: SphereTileClass, tile: T, layer: &GpuGeometryLayer, spans: Vec<(u32, u32)>| {
+            let (first_index, base_vertex) = (layer.first_index(), layer.base_vertex());
+            for (start, count) in spans {
+                draws.push(SphereDraw { class, tile: key(tile), first_index: first_index + start, count, base_vertex, instance: records[&key(tile)], stencil: stencil::reference(tile.z) });
+            }
+        };
+        for (class, filter) in [(SphereTileClass::OpaqueFills, &is_opaque_fill as &dyn Fn(&GroundStyleRun) -> bool), (SphereTileClass::Fills, &is_translucent_fill)] {
+            for &(tile, _) in &sources {
+                if let Some(layer) = ground(&self.resident, tile) {
+                    push(class, tile, layer, visible_run_spans(layer, zoom, filter));
+                }
+            }
+        }
+        // The second ribbon draw is paid only where a veiled stroke is on screen.
+        let lined: Vec<T> = sources.iter().filter(|(_, lines)| *lines).map(|(tile, _)| *tile).collect();
+        let veiled = lined.iter().filter_map(|&tile| ground(&self.resident, tile)).any(|layer| layer.runs.iter().any(|run| run.flags & RUN_SPHERE_VEILED != 0 && is_visible_ribbon(run)));
+        if veiled {
+            for &tile in &lined {
+                if let Some(layer) = ground(&self.resident, tile) {
+                    push(SphereTileClass::RibbonCores, tile, layer, highest_rank_first_spans(layer, is_visible_ribbon));
+                }
+            }
+        }
+        let ribbons = if veiled { SphereTileClass::RibbonFeathers } else { SphereTileClass::Ribbons };
+        for &tile in &lined {
+            if let Some(layer) = ground(&self.resident, tile) {
+                push(ribbons, tile, layer, visible_run_spans(layer, zoom, is_lines));
+            }
+        }
+        self.sphere_draws = draws;
+    }
+
+    /// The grid of `cells` cells a side, made the first time it is asked for.
+    fn ensure_grid(&mut self, cells: u32) -> Result<(), VulkanError> {
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.grids.entry(cells) {
+            let (vertices, indices) = grid_geometry(cells);
+            entry.insert(GridMesh::new(&self.device, "globe grid", &vertices, &indices, if cells <= 255 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 })?);
+        }
+        Ok(())
+    }
+
+    fn encode_sphere_marks(&self, pass: &mut Pass<'_>) {
+        if self.sphere_marks.is_empty() {
+            return;
+        }
+        pass.set_pipeline(self.pipelines.sphere_placement(self.morph));
+        pass.set_group(0, &self.frame_group);
+        pass.set_group(1, &self.draws_group);
+        let mut bound = None;
+        for &(instance, reference, cells) in &self.sphere_marks {
+            let Some(grid) = self.grids.get(&cells) else { continue };
+            if bound != Some(cells) {
+                bound = Some(cells);
+                pass.set_vertex_buffer(0, &grid.vertices, 0);
+                pass.set_index_buffer(&grid.indices, 0, grid.index_type);
+            }
+            pass.set_stencil_reference(reference);
+            pass.draw_indexed(0..grid.index_count, 0, instance..instance + 1);
+        }
+    }
+
+    fn encode_caps(&self, pass: &mut Pass<'_>) {
+        let Some(records) = self.cap_records else { return };
+        pass.set_pipeline(&self.pipelines.globe_cap);
+        pass.set_group(0, &self.frame_group);
+        pass.set_group(1, &self.draws_group);
+        for (cap, instance) in self.caps.iter().zip(records) {
+            pass.set_vertex_buffer(0, &cap.vertices, 0);
+            pass.set_index_buffer(&cap.indices, 0, cap.index_type);
+            pass.draw_indexed(0..cap.index_count, 0, instance..instance + 1);
+        }
+    }
+
+    fn encode_sphere_draws(&self, pass: &mut Pass<'_>) {
+        if self.sphere_draws.is_empty() {
+            return;
+        }
+        pass.set_group(0, &self.frame_group);
+        pass.set_group(1, &self.draws_group);
+        let (mut class, mut source, mut reference) = (None, None, None);
+        for draw in &self.sphere_draws {
+            let Some(gpu) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
+            let Some(styles) = &gpu.ground.styles else { continue };
+            if class != Some(draw.class) {
+                class = Some(draw.class);
+                pass.set_pipeline(self.pipelines.sphere(draw.class, self.morph));
+            }
+            if source != Some(draw.tile) {
+                source = Some(draw.tile);
+                pass.set_group(2, styles);
+                pass.set_vertex_buffer(0, &gpu.buffer, 0);
+                pass.set_index_buffer(&gpu.buffer, 0, gpu.ground.index_type);
+            }
+            // The tile-priority reference, the source's zoom: every class tests equal to the planner's marks.
+            if reference != Some(draw.stencil) {
+                reference = Some(draw.stencil);
+                pass.set_stencil_reference(draw.stencil);
+            }
+            pass.draw_indexed(draw.first_index..draw.first_index + draw.count, draw.base_vertex, draw.instance..draw.instance + 1);
+        }
+    }
+
+    fn encode_draws(&self, pass: &mut Pass<'_>, draws: &[Draw]) {
+        if draws.is_empty() {
+            return;
+        }
+        pass.set_group(0, &self.frame_group);
+        pass.set_group(1, &self.draws_group);
+        pass.set_group_at(3, &self.relief_group, 0);
+        let mut class = None;
+        let mut styles: Option<(TileKey, LayerRef)> = None;
+        let mut buffer: Option<(TileKey, vk::IndexType)> = None;
+        let mut reference = None;
+        for draw in draws {
+            let Some(gpu) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()) else {
+                continue;
+            };
+            let layer = match draw.layer {
+                LayerRef::Ground => &gpu.ground,
+                LayerRef::Road(index) => &gpu.roads[index],
+                LayerRef::Bridge => &gpu.bridge_overlay,
+            };
+            let Some(group) = &layer.styles else { continue };
+            if class != Some(draw.class) {
+                class = Some(draw.class);
+                pass.set_pipeline(self.pipelines.pipeline(draw.class));
+            }
+            if styles != Some((draw.tile, draw.layer)) {
+                styles = Some((draw.tile, draw.layer));
+                pass.set_group(2, group);
+            }
+            // The tile's whole arena is bound once: a layer is reached by its first vertex and first index.
+            if buffer != Some((draw.tile, layer.index_type)) {
+                if buffer.map(|bound| bound.0) != Some(draw.tile) {
+                    pass.set_vertex_buffer(0, &gpu.buffer, 0);
+                }
+                pass.set_index_buffer(&gpu.buffer, 0, layer.index_type);
+                buffer = Some((draw.tile, layer.index_type));
+            }
+            if reference != Some(draw.stencil) {
+                reference = Some(draw.stencil);
+                pass.set_stencil_reference(draw.stencil);
+            }
+            pass.draw_indexed(draw.first_index..draw.first_index + draw.count, draw.base_vertex, draw.instance..draw.instance + 1);
+        }
+    }
+}
+
+/// The flat map's horizon backdrop (the web's `TileWorkingSet.horizonBackdrops`):
+/// the world tile under every placement, flat on the plane. The rules' bands
+/// end somewhere, and from a tilted camera the ground beyond the last band
+/// would show the clear colour under the sky; the backdrop is the ground
+/// there, fogged like the rest. Its mark is the coarsest, so every other
+/// placement paints over it. The web draws it as a 64-texel texture; until
+/// the raster ground is ported it draws its fills, without lines or labels.
+const HORIZON_BACKDROP_TILE: T = T { z: 0, x: 0, y: 0 };
+const HORIZON_BACKDROP_RULES: Rules = Rules { lines: false, labels: false, raster: -1 };
+
+/// The backdrop once per world copy the targets stand in.
+fn horizon_backdrops(targets: &[(Slot, Rules)]) -> Vec<Placement> {
+    let mut wraps: Vec<i32> = targets.iter().map(|(slot, _)| slot.wrap).collect();
+    wraps.sort_unstable();
+    wraps.dedup();
+    wraps
+        .into_iter()
+        .map(|wrap| {
+            let slot = Slot { tile: HORIZON_BACKDROP_TILE, wrap };
+            Placement { source: HORIZON_BACKDROP_TILE, place_in: slot, slot, rules: HORIZON_BACKDROP_RULES, terrain: None, displacement: None }
+        })
+        .collect()
+}
+
+impl RenderSubsystem for FlatTilesSubsystem {
+    fn name(&self) -> &'static str {
+        "flat tiles"
+    }
+
+    fn layers(&self) -> &'static [RenderLayer] {
+        &[RenderLayer::PlacementStencil, RenderLayer::BuildingExtrusion, RenderLayer::FlatMapSurface, RenderLayer::FlatMapRoads, RenderLayer::GlobeVectorSurface, RenderLayer::GlobeCap]
+    }
+
+    fn update(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
+        self.use_clock += 1;
+        self.take_landed();
+        let view = context.view;
+        let far_targets = view.content.targets.iter().filter(|target| target.raster_size.is_some()).count();
+        let targets: Vec<(Slot, Rules)> = view
+            .content
+            .targets
+            .iter()
+            .filter(|target| self.draws_far_rings || target.raster_size.is_none())
+            .map(|target| {
+                let tile = T { z: target.tile.z, x: target.tile.x, y: target.tile.y };
+                // The far rings' raster ground is not ported: their targets draw their geometry.
+                (Slot { tile, wrap: target.tile.wrap }, Rules { lines: target.lines, labels: target.labels, raster: -1 })
+            })
+            .collect();
+        let flat = view.presentation.surface_mode == SurfaceMode::Flat && self.lays_backdrop;
+        // The plane's horizon backdrop wants the world tile too.
+        let backdrop_slot = (Slot { tile: HORIZON_BACKDROP_TILE, wrap: 0 }, HORIZON_BACKDROP_RULES);
+        self.want(&if flat { targets.iter().copied().chain([backdrop_slot]).collect() } else { targets.clone() });
+        let resident: Vec<T> = self.resident.keys().map(|&(z, x, y)| T { z, x, y }).collect();
+        let mut placements = planner::plan(&PlannerInput { targets: &targets, resident: &resident, backdrop_zoom: None, descendant_search_depth: i32::MAX, previous: &self.previous }, &mut NoRelief);
+        if flat && self.resident.get(&key(HORIZON_BACKDROP_TILE)).is_some_and(|resident| resident.gpu.is_some()) {
+            placements.extend(horizon_backdrops(&targets));
+        }
+        for tile in placements.iter().map(|placement| placement.source).chain(targets.iter().map(|(slot, _)| slot.tile)) {
+            if let Some(resident) = self.resident.get_mut(&key(tile)) {
+                resident.last_used = self.use_clock;
+            }
+        }
+        self.evict();
+        let presentation = &view.presentation;
+        self.sphere = presentation.surface_mode == SurfaceMode::Spherical;
+        self.morph = self.sphere && !globe::is_pure_sphere(presentation.surface_mode, presentation.globe.transition);
+        self.cap_records = None;
+        if self.sphere {
+            self.record_sphere_draws(context, &placements);
+            // The caps' records: each its colour in the first row, made opaque, as the planet past the last tile row.
+            let cap_colors = [context.base_colors.north_cap, context.base_colors.south_cap].map(|color| [color[0], color[1], color[2], 1.0]);
+            self.cap_records = Some(cap_colors.map(|color| {
+                let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
+                let mut values = [0.0f32; 20];
+                values[..4].copy_from_slice(&color);
+                for value in values {
+                    self.records.extend_from_slice(&value.to_le_bytes());
+                }
+                instance
+            }));
+            let cells: Vec<u32> = self.sphere_marks.iter().map(|mark| mark.2).collect();
+            for cells in cells {
+                self.ensure_grid(cells)?;
+            }
+        } else {
+            self.sphere_marks.clear();
+            self.sphere_draws.clear();
+            self.record_draws(context, &placements);
+        }
+        self.record_buildings(context, &placements);
+        self.record_trees(context, &placements);
+        if let Some(shared) = &self.label_sources {
+            let sources = label_sources(&placements, |tile| self.resident.get(&key(tile)).and_then(|resident| resident.gpu.as_ref()).map(|gpu| gpu.labels.clone()));
+            *shared.lock().expect("the label sources") = sources;
+        }
+        self.stats.placements = placements.len();
+        self.stats.far_targets = far_targets;
+        self.stats.draws = self.draws.len() + self.placement_draws.len() + self.sphere_draws.len() + self.sphere_marks.len() + self.building_draws.len() + self.tree_draws.len();
+        self.stats.loading = self.loader.is_busy();
+        self.previous = placements;
+
+        // The frame's uniforms and draw records.
+        let mut camera = [0u8; pipelines::CAMERA_BYTES as usize];
+        for (bytes, value) in camera.as_chunks_mut::<4>().0.iter_mut().zip(context.projection_view.iter().copied().chain(view.camera.eye.map(|value| value as f32))) {
+            bytes.copy_from_slice(&value.to_le_bytes());
+        }
+        frame.write(&self.camera_buffer, 0, &camera);
+        frame.write(&self.fog_buffer, 0, &context.ground_fog.bytes());
+        frame.write(&self.building_fog_buffer, 0, &context.building_fog.bytes());
+        // The globe: its matrices under the camera the GPU draws with, the
+        // sun at the camera's own zoom faded by the semantic transition, and
+        // the hand-over of its look to the plane's at the geometry's.
+        let gpu_camera = matrix::multiply(&map_camera::RenderCamera::gpu_clip_depth_adjustment(), &view.camera.projection_view);
+        let globe_uniform = presentation.globe;
+        let light = GlobeLight::resolve(&self.globe_light, globe::sun_world_direction(&self.globe_light, &globe_uniform), presentation.surface_mode, presentation.transition, presentation.camera_state.zoom);
+        let constants = GlobeFrameConstants::new(&globe_uniform, &gpu_camera);
+        frame.write(&self.globe_buffer, 0, &globe::globe_frame_bytes(&globe_uniform, &constants, &light, context.globe_handover));
+        // The frame's palette, as the labels read it too.
+        let colors = &context.palette[..context.palette.len().min(pipelines::PALETTE_CAPACITY * map_style::style::Palette::FRAME_FLOATS_PER_COLOR)];
+        frame.write(&self.palette_buffer, 0, &colors.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>());
+        let fade = overview_fade(context.pixels_per_point, context.planning_zoom, context.draw_width as f64, context.draw_height as f64, &view.camera.projection_view);
+        frame.write(&self.overview_fade_buffer, 0, &fade.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>());
+        if self.records.len() as u64 > self.draws_buffer.size() {
+            (self.draws_buffer, self.draws_group) = draws_of(&self.device, &self.pipelines.layouts.draws, (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES).next_power_of_two())?;
+        }
+        if !self.records.is_empty() {
+            frame.write(&self.draws_buffer, 0, &self.records);
+        }
+        self.write_trees(frame, context.planning_zoom)
+    }
+
+    fn encode(&self, layer: RenderLayer, pass: &mut Pass<'_>, _context: &FrameContext) {
+        match layer {
+            RenderLayer::PlacementStencil if self.sphere => self.encode_sphere_marks(pass),
+            RenderLayer::GlobeVectorSurface => self.encode_sphere_draws(pass),
+            RenderLayer::GlobeCap => self.encode_caps(pass),
+            RenderLayer::PlacementStencil => {
+                if self.placement_draws.is_empty() {
+                    return;
+                }
+                pass.set_pipeline(&self.pipelines.placement);
+                pass.set_group(0, &self.frame_group);
+                pass.set_group(1, &self.draws_group);
+                for &(instance, reference) in &self.placement_draws {
+                    pass.set_stencil_reference(reference);
+                    pass.draw(0..6, instance..instance + 1);
+                }
+            }
+            RenderLayer::BuildingExtrusion => {
+                self.encode_buildings(pass);
+                self.encode_trees(pass);
+            }
+            RenderLayer::FlatMapSurface => self.encode_draws(pass, &self.draws[..self.roads_start]),
+            RenderLayer::FlatMapRoads => self.encode_draws(pass, &self.draws[self.roads_start..]),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_road_bands_run_nearest_first_with_the_bridges_overlay_apart() {
+        let layers = depth_rank::layers_nearest_first();
+        assert_eq!(layers.len(), ROAD_STRUCTURES * ROAD_ROLES);
+        // The overlay roles sit past the bridge overlay's band, the bridges' fill under them.
+        assert_eq!(layers[0], (3, 4, depth_rank::BRIDGE_OVERLAY_BAND + 4));
+        assert!(layers.windows(2).all(|pair| pair[0].2 > pair[1].2));
+        assert_eq!(depth_rank::band(0, 0), 0);
+        assert_eq!(depth_rank::band(3, 3), 15);
+    }
+
+    #[test]
+    fn faded_runs_drop_and_contiguous_runs_merge() {
+        let run = |index_start, index_count, zoom_fade, flags| GroundStyleRun { index_start, index_count, zoom_fade, flags };
+        let layer = GpuGeometryLayer {
+            vertex_offset: 0,
+            index_offset: 0,
+            index_count: 30,
+            index_type: vk::IndexType::UINT16,
+            styles: None,
+            runs: vec![run(0, 6, [0.0, 0.0], RUN_ALPHA_OPAQUE), run(6, 6, [0.0, 0.0], RUN_ALPHA_OPAQUE), run(12, 6, [16.0, 17.0], RUN_ALPHA_OPAQUE), run(18, 12, [0.0, 0.0], RUN_ALPHA_OPAQUE)],
+            is_flattened: false,
+            road_styles: Vec::new(),
+            edge_line_index_start: None,
+        };
+        assert_eq!(visible_run_spans(&layer, 14.0, |_| true), vec![(0, 12), (18, 12)]);
+    }
+
+    #[test]
+    fn a_camera_looking_straight_down_finds_the_ground_at_its_height() {
+        // A perspective look down from z 10 over the plane, column-major:
+        // w the view depth (10 - z), depth 0 at z 9 and 1 at z -10.
+        let mut camera = [0.0; 16];
+        camera[0] = 1.0;
+        camera[5] = 1.0;
+        camera[10] = -20.0 / 19.0;
+        camera[14] = 180.0 / 19.0;
+        camera[11] = -1.0;
+        camera[15] = 10.0;
+        let depth = screen_centre_ground_depth(&camera);
+        assert!((depth - 10.0).abs() < 1e-6, "{depth}");
+    }
+}
