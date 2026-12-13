@@ -84,7 +84,7 @@ impl Output {
         &self.pass
     }
 
-    /// The pictures' size, in device pixels: the window's own, whatever was asked for.
+    /// The pictures' size, in device pixels.
     pub fn size(&self) -> (u32, u32) {
         (self.targets.width, self.targets.height)
     }

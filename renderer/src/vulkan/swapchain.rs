@@ -78,8 +78,8 @@ impl Swapchain {
         &self.views
     }
 
-    /// Makes the pictures again at the window's size now, which is `width`
-    /// by `height` where the window leaves it to the caller. Waits for the GPU.
+    /// Makes the pictures again, `width` by `height` as far as the window
+    /// allows. Waits for the GPU.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), VulkanError> {
         self.device.wait_idle();
         self.forget_pictures();
@@ -87,11 +87,9 @@ impl Swapchain {
         // Safety: the surface is live, and the GPU is done with the pictures before these.
         unsafe {
             let can = self.surfaces.get_physical_device_surface_capabilities(self.device.physical(), self.surface).map_err(failed)?;
-            self.extent = if can.current_extent.width != u32::MAX {
-                can.current_extent
-            } else {
-                vk::Extent2D { width: width.clamp(can.min_image_extent.width, can.max_image_extent.width), height: height.clamp(can.min_image_extent.height, can.max_image_extent.height) }
-            };
+            // The caller's word over the window's own: Android tells the app
+            // of a turned window before the window itself has the new size.
+            self.extent = vk::Extent2D { width: width.clamp(can.min_image_extent.width, can.max_image_extent.width), height: height.clamp(can.min_image_extent.height, can.max_image_extent.height) };
             let most = if can.max_image_count == 0 { u32::MAX } else { can.max_image_count };
             // The screen turns the picture itself when the phone is turned.
             let upright = vk::SurfaceTransformFlagsKHR::IDENTITY;

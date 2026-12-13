@@ -94,8 +94,9 @@ impl FramePass {
                 .dst_subpass(1)
                 .src_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT | depths)
                 .src_access_mask(color_written | depth_written)
-                .dst_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT | Stage::FRAGMENT_SHADER)
-                .dst_access_mask(color_used | Access::INPUT_ATTACHMENT_READ)
+                .dst_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT | Stage::FRAGMENT_SHADER | depths)
+                // The last is the end of the world's depth, dropped with the pass.
+                .dst_access_mask(color_used | Access::INPUT_ATTACHMENT_READ | depth_used)
                 .dependency_flags(vk::DependencyFlags::BY_REGION),
             vk::SubpassDependency::default()
                 .src_subpass(1)

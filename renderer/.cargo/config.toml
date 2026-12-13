@@ -3,3 +3,5 @@
 # `brew install vulkan-loader molten-vk vulkan-validationlayers`
 [env]
 DYLD_LIBRARY_PATH = "/opt/homebrew/lib:/opt/homebrew/opt/vulkan-validationlayers/lib"
+# The order of what the GPU reads and writes too, not only each call on its own.
+VK_LAYER_VALIDATE_SYNC = "1"
