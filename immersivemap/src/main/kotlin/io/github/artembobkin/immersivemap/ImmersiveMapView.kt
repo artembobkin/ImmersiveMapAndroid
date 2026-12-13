@@ -77,6 +77,14 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             requestFrame()
         }
 
+    /**
+     * Where the glyphs of the labels' text come from: the device's fonts,
+     * every script it has a font for, or the library's baked atlases. Read
+     * when the view makes its engine.
+     */
+    @Volatile
+    var glyphs: ImmersiveMapGlyphs = ImmersiveMapGlyphs.SYSTEM
+
     private val renderThread = HandlerThread("ImmersiveMapRender").apply { start() }
     private val render = Handler(renderThread.looper)
 
@@ -237,7 +245,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             } else {
                 ImmersiveMapEngine(
                     window, context.cacheDir.absolutePath, surfaceWidth, surfaceHeight, density, bytes, systemLanguage(),
-                    OverviewArchive.read(context), labels, TreeModel.read(context),
+                    OverviewArchive.read(context), labels, if (glyphs == ImmersiveMapGlyphs.SYSTEM) SystemFonts else null,
+                    TreeModel.read(context),
                 )
             }
         } catch (failure: MapEngineException) {
@@ -330,7 +339,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      * `"pt-BR"`), over what the style file says. Null leaves it to the
      * file, which names a language or takes the device's. What a name the
      * map has not in that language falls back to is the file's too. The
-     * built-in font has Latin and Cyrillic letters only. The map stays on
+     * device's fonts write every script they have ([glyphs]); the baked
+     * atlases have Latin and Cyrillic letters only. The map stays on
      * screen while its tiles are made again.
      */
     fun setLabelLanguage(code: String?) {
