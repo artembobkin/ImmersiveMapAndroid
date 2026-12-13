@@ -78,6 +78,30 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             requestFrame()
         }
 
+    /**
+     * Where the glyphs of the labels' text come from, over what the style
+     * file says (`labels.glyphs`): the device's fonts, every script it has
+     * a font for, or the library's baked atlases. Null leaves it to the
+     * file. An engine takes its glyphs when it is made, so a change makes
+     * a new one where the camera is. Main thread.
+     */
+    var glyphs: ImmersiveMapGlyphs? = null
+        set(value) {
+            if (field == value) return
+            field = value
+            render.post {
+                labelGlyphs = value
+                val current = engine ?: return@post
+                pendingCamera = current.cameraPosition().toDoubleArray()
+                destroyEngine()
+                makeEngine()
+            }
+            requestFrame()
+        }
+
+    /** [glyphs], as the render thread reads it. */
+    private var labelGlyphs: ImmersiveMapGlyphs? = null
+
     private val renderThread = HandlerThread("ImmersiveMapRender").apply { start() }
     private val render = Handler(renderThread.looper)
 
@@ -106,7 +130,6 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      */
     private var labelsEnabled: Boolean? = null
     private var labelLanguage: String? = null
-    private var labelGlyphs: ImmersiveMapGlyphs? = null
 
     /** Why the map is not drawn, shown in its place, null while it is. Main thread only. */
     private var error: String? = null
@@ -344,31 +367,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      * map has not in that language falls back to is the file's too. The
      * device's fonts write every script they have; the baked atlases,
      * for a file that asks for them (`labels.glyphs`) or an app that does
-     * ([setLabelGlyphs]), have Latin and Cyrillic letters only. The map
+     * ([glyphs]), have Latin and Cyrillic letters only. The map
      * stays on screen while its tiles are made again.
      */
     fun setLabelLanguage(code: String?) {
         render.post {
             labelLanguage = code
             engine?.setLabels(labelsEnabled, labelLanguage)
-        }
-        requestFrame()
-    }
-
-    /**
-     * Draws the text with the device's fonts or from the library's baked
-     * atlases, over what the style file says (`labels.glyphs`). Null
-     * leaves it to the file. An engine takes its glyphs when it is made,
-     * so the view makes a new one where the camera is.
-     */
-    fun setLabelGlyphs(glyphs: ImmersiveMapGlyphs?) {
-        render.post {
-            if (labelGlyphs == glyphs) return@post
-            labelGlyphs = glyphs
-            val current = engine ?: return@post
-            pendingCamera = current.cameraPosition().toDoubleArray()
-            destroyEngine()
-            makeEngine()
         }
         requestFrame()
     }

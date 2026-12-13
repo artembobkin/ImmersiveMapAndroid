@@ -41,8 +41,6 @@ class ImmersiveMapState internal constructor() {
     /** Whether a label command is kept: null is itself a command, leaving the labels to the file. */
     private var hasPendingLabelsEnabled = false
     private var hasPendingLabelLanguage = false
-    private var pendingLabelGlyphs: ImmersiveMapGlyphs? = null
-    private var hasPendingLabelGlyphs = false
 
     /** Puts the camera at a latitude and longitude in degrees, the bearing and the pitch in radians. */
     fun setCameraPosition(latitude: Double, longitude: Double, zoom: Double, bearing: Double = 0.0, pitch: Double = 0.0) {
@@ -84,21 +82,6 @@ class ImmersiveMapState internal constructor() {
         }
     }
 
-    /**
-     * Draws the text with the device's fonts or from the library's baked
-     * atlases, over what the style file says (`labels.glyphs`): null
-     * leaves it to the file.
-     */
-    fun setLabelGlyphs(glyphs: ImmersiveMapGlyphs?) {
-        val current = view
-        if (current == null) {
-            pendingLabelGlyphs = glyphs
-            hasPendingLabelGlyphs = true
-        } else {
-            current.setLabelGlyphs(glyphs)
-        }
-    }
-
     /** Tilts the camera by an angle in radians. */
     fun tiltBy(radians: Double) {
         view?.tiltBy(radians)
@@ -114,9 +97,6 @@ class ImmersiveMapState internal constructor() {
         if (hasPendingLabelLanguage) view.setLabelLanguage(pendingLabelLanguage)
         hasPendingLabelLanguage = false
         pendingLabelLanguage = null
-        if (hasPendingLabelGlyphs) view.setLabelGlyphs(pendingLabelGlyphs)
-        hasPendingLabelGlyphs = false
-        pendingLabelGlyphs = null
     }
 
     internal fun detach() {
@@ -148,12 +128,16 @@ private const val CREDIT_SEPARATOR = " · "
  * credit always, the overview's biomes below the zoom the file names.
  * [onFrame] is called after every frame with the number of tiles it drew:
  * frames are drawn on demand, so it is quiet while nothing moves.
+ *
+ * [glyphs] says where the text's glyphs come from over the file's
+ * `labels.glyphs`: null, as it is unless the app says, leaves it to the file.
  */
 @Composable
 fun ImmersiveMap(
     styleFile: ImmersiveMapStyleFile,
     modifier: Modifier = Modifier,
     state: ImmersiveMapState = rememberImmersiveMapState(),
+    glyphs: ImmersiveMapGlyphs? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
@@ -164,6 +148,7 @@ fun ImmersiveMap(
             factory = { context ->
                 ImmersiveMapView(context).also { view ->
                     view.styleFile = styleFile
+                    view.glyphs = glyphs
                     view.onCredits = { credits = it }
                     state.attach(view)
                 }
@@ -171,6 +156,7 @@ fun ImmersiveMap(
             update = { view ->
                 view.onFrame = onFrame
                 view.styleFile = styleFile
+                view.glyphs = glyphs
             },
             onRelease = { state.detach() },
         )

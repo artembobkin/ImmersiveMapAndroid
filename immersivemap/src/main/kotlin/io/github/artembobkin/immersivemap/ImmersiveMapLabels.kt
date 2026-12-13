@@ -12,7 +12,7 @@ import java.io.IOException
 /**
  * Where the glyphs of the map's text come from, for an app that says so
  * in code over the style file's `labels.glyphs`
- * ([ImmersiveMapState.setLabelGlyphs]).
+ * (the `glyphs` of [ImmersiveMap] and [ImmersiveMapView]).
  */
 enum class ImmersiveMapGlyphs {
     /**
