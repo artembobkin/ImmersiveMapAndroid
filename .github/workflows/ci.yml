@@ -51,7 +51,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: engine
+          workspaces: |
+            engine
+            renderer
 
       - uses: taiki-e/install-action@v2
         with:
@@ -66,6 +68,11 @@ jobs:
 
       - name: Clippy, the binding
         working-directory: engine
+        run: cargo ndk -t arm64-v8a --platform 29 clippy --locked -- -D warnings
+
+      # The window's half of the renderer is built for Android alone.
+      - name: Clippy, the renderer for Android
+        working-directory: renderer
         run: cargo ndk -t arm64-v8a --platform 29 clippy --locked -- -D warnings
 
       # The app is the debug build, signed with the runner's own debug key:
@@ -88,10 +95,57 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The renderer draws its frames with Mesa's Vulkan on the CPU, every call
+  # checked by the validation layer. That Vulkan has the clip distances the
+  # globe's shaders use where they can, which a Mali and a Mac do not.
+  renderer:
+    name: The renderer's tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # ImmersiveMap Web's commit the tiles of the tests are taken at.
+      FIXTURES_COMMIT: 18d354e76aec0e7dac6d0893c459f0483e6f8aa7
+      FIXTURES: ${{ github.workspace }}/fixtures
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Vulkan on the CPU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+
+      - name: Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: renderer
+
+      - name: The tiles of the tests
+        run: |
+          mkdir -p "$FIXTURES"
+          curl --fail --silent --show-error --location --output "$FIXTURES/fixtures.pmtiles" \
+            "https://raw.githubusercontent.com/artembobkin/ImmersiveMapWeb/$FIXTURES_COMMIT/fixtures/fixtures.pmtiles"
+
+      - name: Clippy
+        working-directory: renderer
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      # A test that finds no GPU or no tiles passes without drawing, which here is a failure.
+      - name: Tests
+        working-directory: renderer
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -- --nocapture 2>&1 | tee tests.log
+          ! grep -E "skipped|not tested" tests.log
+
   release:
     name: Release
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    needs: [build, renderer]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
