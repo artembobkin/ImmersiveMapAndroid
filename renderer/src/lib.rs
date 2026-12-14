@@ -13,6 +13,7 @@
 pub mod camera_motion;
 pub mod engine;
 pub mod frame;
+pub mod fxaa;
 pub mod globe;
 pub mod ground_fog;
 pub mod horizon;
@@ -32,7 +33,7 @@ pub mod vulkan;
 
 pub use tiles::loader::LabelSettings;
 pub use labels::system_glyphs::{GlyphChoice, GlyphHost, SystemFonts};
-pub use engine::{EngineError, FrameStats, MapEngine, OVERVIEW_CREDIT, OverviewSettings, TileArchiveLocation, TileSettings};
+pub use engine::{EngineError, FrameStats, MapEngine, OVERVIEW_CREDIT, OverviewSettings, OverviewSource, TileArchiveLocation, TileSettings};
 pub use map_style::support::{LabelFallbackPolicy, LabelLanguage};
 pub use globe::GlobeLightSettings;
 pub use map_camera::flight::{FlightAltitude, FlightRoute};

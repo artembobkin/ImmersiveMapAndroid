@@ -1518,3 +1518,56 @@ fn a_globe_in_a_transparent_space_is_opaque_itself() {
     assert!(partial * 200 < inside, "{partial} pixels are neither");
     assert_eq!(pixels[(4 * 1080 + 4) * 4 + 3], 0, "a corner of the frame is space");
 }
+
+#[test]
+fn a_frame_is_smoothed_after_it_is_drawn() {
+    // Tilted over the city, where the buildings' edges are.
+    let position = |engine: &mut MapEngine| engine.set_camera_position(55.752, 37.618, 16.0, 0.4, 1.0).expect("the city");
+    let Some(mut plain) = engine() else { return };
+    position(&mut plain);
+    frame_with_tiles(&mut plain);
+    let drawn = plain.read_pixels().expect("offscreen");
+    let Some(mut smoothed) = engine_drawing(&tile_settings(), &MapSettings { fxaa_enabled: true, ..day() }) else { return };
+    position(&mut smoothed);
+    frame_with_tiles(&mut smoothed);
+    validated_frame(&mut smoothed);
+    let after = smoothed.read_pixels().expect("offscreen");
+    keep_frame(&after, 1080, 1920, "fxaa");
+    // The same picture, upright as it was, with its edges softened: most pixels are as drawn, and some are not.
+    let differing = |a: &[u8], b: &[u8], by: u8| a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > by)).count();
+    let (changed, far_off) = (differing(&drawn, &after, 2), differing(&drawn, &after, 96));
+    assert!(changed > 2_000, "the edges are smoothed: {changed} pixels changed");
+    assert!(changed < 1080 * 1920 / 4, "the picture is the same one: {changed} pixels changed");
+    assert!(far_off < 1080 * 1920 / 200, "no pixel is far from where it was drawn: {far_off} are");
+    // The switch is taken by a running engine, both ways.
+    plain.set_settings(&MapSettings { fxaa_enabled: true, ..day() });
+    validated_frame(&mut plain);
+    assert_eq!(differing(&plain.read_pixels().expect("offscreen"), &after, 2), 0, "smoothed as the engine made so");
+    plain.set_settings(&day());
+    validated_frame(&mut plain);
+    assert_eq!(differing(&plain.read_pixels().expect("offscreen"), &drawn, 2), 0, "and as drawn again");
+}
+
+#[test]
+fn the_deepest_tiles_ground_is_one_layer() {
+    // In the street, among the tileset's deepest tiles.
+    let position = |engine: &mut MapEngine| engine.set_camera_position(55.752, 37.618, 17.0, 0.0, 0.6).expect("the street");
+    let Some(mut engine) = engine() else { return };
+    position(&mut engine);
+    frame_with_tiles(&mut engine);
+    validated_frame(&mut engine);
+    let (flattened, layered) = engine.grounds();
+    assert!(flattened > 0, "the day's file flattens the deepest tiles: {flattened} flattened, {layered} in layers");
+    let flat = engine.read_pixels().expect("offscreen");
+    keep_frame(&flat, 1080, 1920, "ground-flattened");
+    // Off, the same tiles are parsed again in their layers, and the ground looks the same.
+    let mut layers = day();
+    layers.ground_flattening.is_enabled = false;
+    engine.set_settings(&layers);
+    frame_with_tiles(&mut engine);
+    validated_frame(&mut engine);
+    assert_eq!(engine.grounds().0, 0, "no ground is flattened with the flattening off");
+    let stacked = engine.read_pixels().expect("offscreen");
+    let differing = flat.as_chunks::<4>().0.iter().zip(stacked.as_chunks::<4>().0).filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 24)).count();
+    assert!(differing < 1080 * 1920 / 50, "the ground is the same either way: {differing} pixels differ");
+}

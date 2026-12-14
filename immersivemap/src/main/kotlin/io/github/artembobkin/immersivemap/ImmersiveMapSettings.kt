@@ -320,6 +320,31 @@ class ImmersiveMapSettings private constructor(
         "renderLoop.labelFadeFramesPerSecond" to labelFadeFramesPerSecond?.coerceAtLeast(1)?.json(),
     )
 
+    /**
+     * The flattened ground: from [fromTileZoom] on a tile's ground fills
+     * are one layer of triangles that overlap nowhere, cut to a grid of
+     * [grid] cells a side, in place of the layers a coarser tile stacks.
+     * Nothing of such a ground is ordered in depth, which keeps the near
+     * ground whole with the camera in the street and the tiles many
+     * screens wide. The engine's style files flatten the tileset's
+     * deepest zoom on a grid of 16. [gridByTileZoom] gives a tile zoom a
+     * grid of its own, over [grid]. Null leaves a value as it is. A
+     * change parses the tiles again.
+     */
+    fun groundFlattening(fromTileZoom: Int? = null, grid: Int? = null, gridByTileZoom: Map<Int, Int>? = null) = changed(
+        "tiles.groundFlattening.fromTileZoom" to fromTileZoom?.json(),
+        "tiles.groundFlattening.grid" to grid?.coerceIn(GROUND_GRID_RANGE)?.json(),
+        "tiles.groundFlattening.gridByTileZoom" to gridByTileZoom?.let { grids ->
+            JSONObject().apply { grids.forEach { (zoom, cells) -> put(zoom.toString(), cells.coerceIn(GROUND_GRID_RANGE)) } }.toString()
+        },
+    )
+
+    /** The flattened ground on or off. Off, every tile keeps its layers at every zoom. */
+    fun groundFlattening(isEnabled: Boolean) = changed("tiles.groundFlattening.isEnabled" to isEnabled.json())
+
+    /** The flattening from the tileset's deepest zoom again, as the engine's style files have it. */
+    fun groundFlatteningFromDeepestZoom() = changed("tiles.groundFlattening.fromTileZoom" to NULL)
+
     // The credits.
 
     /**
@@ -450,11 +475,37 @@ class ImmersiveMapSettings private constructor(
     /**
      * The overview of the globe laid into the tiles of the low zooms, or
      * not, and the camera's zoom its credit stays on the line up to.
+     * [source] is where its tiles come from: the engine's own archive, or
+     * one of the app's in the same layers, which then credits itself
+     * ([attribution]). Null leaves a value as it is.
      */
-    fun overviewTiles(isEnabled: Boolean? = null, creditMaximumZoom: Double? = null) = changed(
+    fun overviewTiles(isEnabled: Boolean? = null, creditMaximumZoom: Double? = null, source: ImmersiveMapOverviewSource? = null) = changed(
         "tiles.overview.isEnabled" to isEnabled?.json(),
         "tiles.overview.creditMaximumZoom" to creditMaximumZoom?.json(),
+        "tiles.overview.source" to source?.json(),
     )
+
+    // The style.
+
+    /**
+     * Changes the theme of the built-in style the style file draws by:
+     * the file's colours and the looks of its labels with a few
+     * differences made in code.
+     *
+     *     settings.mapTheme {
+     *         color("layers.water", 0xFF99C7EB.toInt())
+     *         number("labels.city.sizePoints", 17)
+     *     }
+     *
+     * A value is named by its path in the file's `mapStyle.theme`, which
+     * the style file's schema lists. A path the theme does not have, or a
+     * value it cannot hold, shows in the map's place when the settings
+     * are taken.
+     */
+    fun mapTheme(change: ImmersiveMapThemeChanges.() -> Unit): ImmersiveMapSettings {
+        val theme = ImmersiveMapThemeChanges().apply(change)
+        return changed(*theme.changes.map { (path, value) -> "mapStyle.theme.$path" to value }.toTypedArray())
+    }
 
     // The labels.
 
@@ -780,6 +831,22 @@ class ImmersiveMapSettings private constructor(
      */
     fun msaa(isEnabled: Boolean = true) = changed("postProcessing.multisampleCount" to (if (isEnabled) 4 else 1).json())
 
+    /**
+     * The finished frame smoothed along its edges (FXAA), the labels and
+     * the pins with it. Off in the engine's style files: the map's own
+     * lines are smoothed where they are drawn, and this softens the
+     * outlines of the buildings for one more pass over every pixel and a
+     * picture of the map's size to draw the frame into first. A map
+     * without it has neither.
+     */
+    fun fxaa(isEnabled: Boolean = true) = changed("postProcessing.fxaaEnabled" to isEnabled.json())
+
+    /** Both smoothings at once: [fxaa], and the samples a pixel of the world is drawn with, 1 or 4 ([msaa]). Null leaves one as it is. */
+    fun postProcessingSettings(fxaaEnabled: Boolean? = null, multisampleCount: Int? = null) = changed(
+        "postProcessing.fxaaEnabled" to fxaaEnabled?.json(),
+        "postProcessing.multisampleCount" to multisampleCount?.json(),
+    )
+
     override fun equals(other: Any?): Boolean =
         other is ImmersiveMapSettings && styleFile == other.styleFile && changes.entries.toList() == other.changes.entries.toList()
 
@@ -788,6 +855,9 @@ class ImmersiveMapSettings private constructor(
     companion object {
         /** The value of a setting the file states as none. */
         private const val NULL = "null"
+
+        /** The cells a side a flattened tile's grid may have. */
+        private val GROUND_GRID_RANGE = 1..256
 
         private fun Boolean.json() = toString()
 

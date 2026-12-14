@@ -19,10 +19,10 @@ use serde::Deserialize;
 pub use map_style_file::presets::{DAY_FILE, NIGHT_FILE};
 
 use crate::camera_motion::{CameraMotionSettings, GlobeBearingLimit, GlobeUprightPullSettings};
-use crate::engine::{OverviewSettings, TileArchiveLocation};
+use crate::engine::{OverviewSettings, OverviewSource, TileArchiveLocation};
 use crate::labels::prepare::LabelBaseSettings;
 use crate::scene::SceneSettings;
-use crate::tiles::loader::LabelSettings;
+use crate::tiles::loader::{GroundFlatteningSettings, LabelSettings};
 
 /// How a gesture of the host turns into a move of the camera, beyond what
 /// the camera state itself reads (`CameraSettings`): the style file's
@@ -207,11 +207,15 @@ pub struct MapSettings {
     pub maximum_zoom_level: i32,
     /// The overview laid into the tiles (`tiles.overview`).
     pub overview: OverviewSettings,
+    /// The ground flattened into one layer from a tile zoom on (`tiles.groundFlattening`).
+    pub ground_flattening: GroundFlatteningSettings,
     /// The samples a pixel of the world is drawn with
     /// (`postProcessing.multisampleCount`): more than one smooths its edges
     /// (`FramePass::new`). Read when the engine is made: another count needs
     /// a new one.
     pub multisample_count: u32,
+    /// Whether the finished frame is smoothed along its edges (`postProcessing.fxaaEnabled`, `fxaa`).
+    pub fxaa_enabled: bool,
     /// How far past the ground the camera sees the far rings' pictures
     /// reach, as a share of it (`tiles.coverage.rasterBandMarginShare`).
     pub raster_band_margin_share: f64,
@@ -389,6 +393,7 @@ struct AttributionCreditRepr {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PostProcessingRepr {
+    fxaa_enabled: bool,
     multisample_count: u32,
 }
 
@@ -517,6 +522,8 @@ struct TilesRepr {
     network: NetworkRepr,
     cache: CacheRepr,
     parsing: ParsingRepr,
+    #[serde(rename = "groundFlattening")]
+    ground_flattening: GroundFlatteningRepr,
     overview: OverviewRepr,
     rasterization: RasterizationSettings,
 }
@@ -557,9 +564,28 @@ struct ParsingRepr {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct GroundFlatteningRepr {
+    is_enabled: bool,
+    from_tile_zoom: Option<i32>,
+    grid: i32,
+    /// By the tile zoom, written as the file's keys.
+    grid_by_tile_zoom: std::collections::BTreeMap<String, i32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct OverviewRepr {
     is_enabled: bool,
     credit_maximum_zoom: f64,
+    source: OverviewSourceRepr,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+enum OverviewSourceRepr {
+    BuiltIn,
+    Asset { name: String },
+    Url { url: String },
 }
 
 #[derive(Deserialize)]
@@ -727,8 +753,30 @@ impl MapSettings {
             label_glyphs: labels.glyphs,
             tile_source,
             maximum_zoom_level: repr.tiles.coverage.maximum_zoom_level.unwrap_or(i32::from(network.tile_url_maximum_zoom)),
-            overview: OverviewSettings { is_enabled: repr.tiles.overview.is_enabled, credit_maximum_zoom: repr.tiles.overview.credit_maximum_zoom },
+            overview: OverviewSettings {
+                source: match repr.tiles.overview.source {
+                    OverviewSourceRepr::BuiltIn => OverviewSource::BuiltIn,
+                    OverviewSourceRepr::Url { url } => OverviewSource::Url(url),
+                    OverviewSourceRepr::Asset { name } => {
+                        let asset = file.assets.iter().find(|asset| asset.name == name).ok_or_else(|| SettingsError::Value(format!("tiles.overview.source: the file carries no {name}")))?;
+                        OverviewSource::Asset { name, bytes: asset.data.as_slice().into() }
+                    }
+                },
+                is_enabled: repr.tiles.overview.is_enabled,
+                credit_maximum_zoom: repr.tiles.overview.credit_maximum_zoom,
+            },
+            ground_flattening: {
+                let flattening = repr.tiles.ground_flattening;
+                GroundFlatteningSettings {
+                    is_enabled: flattening.is_enabled,
+                    from_tile_zoom: flattening.from_tile_zoom,
+                    grid: flattening.grid,
+                    // The schema keeps the keys to zooms.
+                    grid_by_tile_zoom: flattening.grid_by_tile_zoom.iter().filter_map(|(zoom, &grid)| Some((zoom.parse().ok()?, grid))).collect(),
+                }
+            },
             multisample_count: repr.post_processing.multisample_count,
+            fxaa_enabled: repr.post_processing.fxaa_enabled,
             raster_band_margin_share: repr.tiles.coverage.raster_band_margin_share,
             rasterization: repr.tiles.rasterization,
             tile_loading: TileLoadingSettings {
@@ -779,7 +827,7 @@ pub fn style_file_with(bytes: &[u8], changes: &[(String, String)]) -> Result<Vec
         }
         // A name the file does not have is no setting: the schema would say so less plainly.
         match at.get_mut(name) {
-            Some(setting) => *setting = value,
+            Some(setting) => *setting = fitted_color(value, setting),
             None => return Err(SettingsError::Value(format!("{path}: the file has no such setting"))),
         }
     }
@@ -788,6 +836,21 @@ pub fn style_file_with(bytes: &[u8], changes: &[(String, String)]) -> Result<Vec
         [] => Ok(map_style_file::write(&file)),
         problems => Err(SettingsError::Value(problems.iter().map(|problem| problem.to_string()).collect::<Vec<_>>().join("; "))),
     }
+}
+
+/// A colour given as `{"$color": [red, green, blue, alpha]}` in the shape
+/// the setting it replaces has: some of the file's colours have an
+/// opacity and some have none, and the code that names a colour need not
+/// know which. A colour that ran by the zoom becomes the one colour at
+/// every zoom. Any other value is itself.
+fn fitted_color(value: serde_json::Value, replaced: &serde_json::Value) -> serde_json::Value {
+    let Some(color) = value.as_object().filter(|object| object.len() == 1).and_then(|object| object.get("$color")).and_then(serde_json::Value::as_array) else {
+        return value;
+    };
+    let channels = |value: &serde_json::Value| value.as_array().map(Vec::len);
+    // A curve's stops are colours of one shape.
+    let count = channels(replaced).or_else(|| replaced.as_object().and_then(|stops| stops.values().find_map(channels))).unwrap_or(color.len());
+    serde_json::Value::Array(color.iter().take(count.clamp(3, 4)).cloned().collect())
 }
 
 #[cfg(test)]
@@ -883,6 +946,12 @@ mod tests {
         let rgb = r#"{"3":[0.1,0.2,0.3]}"#;
         let rgba = r#"{"3":[0.1,0.2,0.3,1]}"#;
         let paths: &[(&str, &str)] = &[
+            ("postProcessing.fxaaEnabled", "true"),
+            ("tiles.overview.source", r#"{"kind":"url","url":"https://example.org/overview.pmtiles"}"#),
+            ("tiles.groundFlattening.isEnabled", "true"),
+            ("tiles.groundFlattening.fromTileZoom", "14"),
+            ("tiles.groundFlattening.grid", "32"),
+            ("tiles.groundFlattening.gridByTileZoom", r#"{"12":128,"13":64}"#),
             ("attribution.isVisible", "false"),
             ("attribution.size", r#""large""#),
             ("attribution.position", r#""topCenter""#),
@@ -993,6 +1062,9 @@ mod tests {
         assert_eq!((settings.camera_motion.pitch_follow, settings.camera_motion.maximum_absolute_bearing), (None, Some(1.5)));
         assert_eq!(settings.render_loop, RenderLoopSettings { force_continuous_rendering: true, interaction_frames_per_second: 90, label_fade_frames_per_second: 20 });
         assert!(!settings.labels.is_prepared);
+        assert!(settings.fxaa_enabled);
+        assert_eq!(settings.overview.source, OverviewSource::Url("https://example.org/overview.pmtiles".to_owned()));
+        assert_eq!(settings.ground_flattening, GroundFlatteningSettings { is_enabled: true, from_tile_zoom: Some(14), grid: 32, grid_by_tile_zoom: [(12, 128), (13, 64)].into() });
         let badge = &settings.attribution;
         assert_eq!((badge.is_visible, badge.size, badge.position, badge.margin), (false, AttributionSize::Large, AttributionPosition::TopCenter, 12.0));
         assert_eq!((badge.text_color, badge.shows_engine_credit, badge.scroll_speed), (Some([0.1, 0.2, 0.3, 0.5]), false, 45.0));
@@ -1000,6 +1072,13 @@ mod tests {
         let loading = &settings.tile_loading;
         assert_eq!(loading.request_headers, [("Authorization".to_owned(), "Bearer of-a-test".to_owned())]);
         assert_eq!((loading.maximum_concurrent_loads, loading.keeps_on_disk, loading.clears_disk_on_launch, loading.disk_time_to_live, loading.disk_bytes), (2, false, true, 3600.0, 1_048_576));
+        // A colour takes the shape of the one it replaces: with an opacity, without one, or in place of a curve.
+        let color = r#"{"$color":[0.25,0.5,0.75,0.5]}"#;
+        let themed = style_file_with(day, &[change("mapStyle.theme.layers.water", color), change("mapStyle.theme.labels.city.fillColor", color), change("mapStyle.theme.layers.roads.motorway", color)]).expect("a theme's colours");
+        let theme = map_style_file::to_engine_json(&map_style_file::read(&themed).expect("the file").settings)["mapStyle"]["theme"].clone();
+        assert_eq!(theme["layers"]["water"], serde_json::json!([0.25, 0.5, 0.75, 0.5]));
+        assert_eq!(theme["labels"]["city"]["fillColor"], serde_json::json!([0.25, 0.5, 0.75]));
+        assert_eq!(theme["layers"]["roads"]["motorway"], serde_json::json!([0.25, 0.5, 0.75, 0.5]));
         // A setting of a group the file leaves null changes nothing.
         let none = style_file_with(day, &[change("camera.globeUprightPull", "null"), change("camera.globeUprightPull?.halfLife", "0.3")]).expect("no pull");
         assert_eq!(MapSettings::from_style_file(&none, "en").expect("read back").camera_motion.globe_upright_pull, None);

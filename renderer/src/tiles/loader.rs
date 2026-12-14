@@ -94,6 +94,29 @@ pub struct LabelSettings {
     pub fallback_policy: LabelFallbackPolicy,
 }
 
+/// The flattened ground (`tiles.groundFlattening`, the Swift
+/// `GroundFlatteningSettings`): from a tile zoom on, a tile's ground fills
+/// are one layer of triangles that overlap nowhere, cut to a grid, in
+/// place of the layers a coarser tile stacks. Nothing of such a ground is
+/// ordered in depth, which keeps the near ground whole with the camera in
+/// the street and the tiles many screens wide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroundFlatteningSettings {
+    pub is_enabled: bool,
+    /// The first tile zoom that is flattened, the tileset's deepest without one.
+    pub from_tile_zoom: Option<i32>,
+    /// The grid's cells a side, and those of the tile zooms that have their own.
+    pub grid: i32,
+    pub grid_by_tile_zoom: std::collections::BTreeMap<i32, i32>,
+}
+
+impl GroundFlatteningSettings {
+    /// None of it: every tile keeps its layers.
+    pub fn off() -> GroundFlatteningSettings {
+        GroundFlatteningSettings { is_enabled: false, from_tile_zoom: None, grid: 16, grid_by_tile_zoom: Default::default() }
+    }
+}
+
 /// What the workers parse with: the style and the label settings.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParseSettings {
@@ -103,6 +126,7 @@ pub struct ParseSettings {
     /// The most trees a tile stands, 0 for none: trees off, or no tree
     /// model to draw them with.
     pub trees_maximum_per_tile: i32,
+    pub ground_flattening: GroundFlatteningSettings,
 }
 
 pub struct Landed {
@@ -163,7 +187,8 @@ pub struct TileLoader {
 /// The parser a worker parses with: the built-in style in the settings'
 /// palette, with the labels `labels` can set (the baked atlases' Latin and
 /// Cyrillic, or every script of the system's fonts) in the settings'
-/// language when there is a layout and the settings say, without the relief, which this port does not draw yet.
+/// language when there is a layout and the settings say, the ground
+/// flattened as they say, without the relief, which this port does not draw yet.
 /// The buildings are extruded from `buildings::MINIMUM_SOURCE_ZOOM`, and a
 /// tile coarser than `deepest_zoom`, the tileset's deepest, keeps them by
 /// quarters, its merged buildings standing as groups (the web's
@@ -175,8 +200,13 @@ fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom
     let runtime = MapStyleRuntime::new(&AnyMapStyle::new(&settings.style));
     let coverage = text.map_or_else(|| GlyphCoverage::new([]), |text| text.source().glyph_coverage());
     let decisions = TileLabelDecisions::new(runtime.style.as_ref(), coverage, &settings.labels.language, settings.labels.fallback_policy);
+    let flattening = &settings.ground_flattening;
     let options = TileParseOptions {
         building_deepest_source_zoom: Some(deepest_zoom),
+        // Without a zoom of its own the flattening is the deepest tiles': the ones the camera stands among.
+        ground_flattening_from_tile_zoom: flattening.is_enabled.then(|| flattening.from_tile_zoom.unwrap_or(deepest_zoom)),
+        ground_flattening_grid: flattening.grid.clamp(*TileParseOptions::GROUND_FLATTENING_GRID_RANGE.start(), *TileParseOptions::GROUND_FLATTENING_GRID_RANGE.end()),
+        ground_flattening_grid_by_tile_zoom: flattening.grid_by_tile_zoom.iter().map(|(&zoom, &grid)| (zoom, grid.clamp(*TileParseOptions::GROUND_FLATTENING_GRID_RANGE.start(), *TileParseOptions::GROUND_FLATTENING_GRID_RANGE.end()))).collect(),
         tree_minimum_source_zoom: (settings.trees_maximum_per_tile > 0).then_some(super::buildings::MINIMUM_SOURCE_ZOOM),
         tree_maximum_per_tile: settings.trees_maximum_per_tile.max(0),
         ..TileParseOptions::basic(labels, super::buildings::MINIMUM_SOURCE_ZOOM)

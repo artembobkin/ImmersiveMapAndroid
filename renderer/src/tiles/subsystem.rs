@@ -834,9 +834,21 @@ impl FlatTilesSubsystem {
         self.globe_light = light;
     }
 
+    /// How many of the tiles in memory have their ground flattened into one layer, and how many have it in layers.
+    pub fn grounds(&self) -> (usize, usize) {
+        let grounds = self.resident.values().filter_map(|resident| resident.gpu.as_ref()).filter(|tile| !tile.ground.runs.is_empty());
+        grounds.fold((0, 0), |(flattened, layered), tile| if tile.ground.is_flattened { (flattened + 1, layered) } else { (flattened, layered + 1) })
+    }
+
     /// Whether buildings or trees are rising out of the ground: an animation, frames keep coming until it ends.
     pub fn is_rising(&self) -> bool {
         self.rise.is_animating() || self.tree_rise.is_animating()
+    }
+
+    /// Flattens the ground of the tiles as `flattening` says from now on. A change parses the tiles again, as `set_style` does.
+    pub fn set_ground_flattening(&mut self, ground_flattening: super::loader::GroundFlatteningSettings) {
+        let settings = ParseSettings { ground_flattening, ..self.loader.parse_settings() };
+        self.set_parse_settings(settings);
     }
 
     pub fn set_style(&mut self, style: ProtomapsBasemapMapStyle) {

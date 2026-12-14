@@ -98,12 +98,36 @@ pub enum TileArchiveLocation {
     File(std::path::PathBuf),
 }
 
+/// Where the overview's tiles come from (the Swift
+/// `ImmersiveMapOverviewSource`, the style file's `tiles.overview.source`).
+#[derive(Clone, PartialEq)]
+pub enum OverviewSource {
+    /// The engine's own archive, which the host ships (`TileSettings::with_overview`).
+    BuiltIn,
+    /// An archive the style file carries, by its name there.
+    Asset { name: String, bytes: Arc<[u8]> },
+    /// A PMTiles archive of the app's: a file by its path or a `file:` URL, or one fetched by ranges.
+    Url(String),
+}
+
+impl std::fmt::Debug for OverviewSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OverviewSource::BuiltIn => f.write_str("BuiltIn"),
+            OverviewSource::Asset { name, bytes } => write!(f, "Asset({name}, {} bytes)", bytes.len()),
+            OverviewSource::Url(url) => write!(f, "Url({url})"),
+        }
+    }
+}
+
 /// The overview of the globe the host ships (`map_assets::OVERVIEW`): the
 /// biomes, lakes and roads laid into the tiles of zooms 0 to 7. The web's
 /// and iOS's `TileSettings.OverviewSettings`, the style file's
 /// `tiles.overview`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct OverviewSettings {
+    /// Where the overview's tiles come from.
+    pub source: OverviewSource,
     /// Whether the overview's layers are laid into the tiles. Off, the
     /// overview zooms draw the tile source's own land cover alone.
     pub is_enabled: bool,
@@ -202,9 +226,26 @@ impl TileSettings {
         }
     }
 
-    /// Whether the overview is laid into the tiles: shipped and enabled.
+    /// Whether the overview is laid into the tiles: enabled, and the engine's own shipped where it is that one.
     pub fn lays_overview(&self, overview: &OverviewSettings) -> bool {
-        overview.is_enabled && self.overview_archive.is_some()
+        overview.is_enabled && (overview.source != OverviewSource::BuiltIn || self.overview_archive.is_some())
+    }
+
+    /// The overview's archive as the settings name it, none with the overview off or not shipped.
+    fn overview(&self, overview: &OverviewSettings) -> Option<Archive> {
+        if !overview.is_enabled {
+            return None;
+        }
+        let ranges: Box<dyn crate::tiles::archive::ByteRanges> = match &overview.source {
+            OverviewSource::BuiltIn => Box::new(MemoryRanges::new("overview", self.overview_archive.clone()?)),
+            OverviewSource::Asset { name, bytes } => Box::new(MemoryRanges::new(name.clone(), bytes.clone())),
+            OverviewSource::Url(url) => match url.strip_prefix("file://").or_else(|| url.starts_with('/').then_some(url.as_str())) {
+                Some(path) => Box::new(FileRanges::new(path)),
+                // The tiles' own headers are their host's, and are not sent to another.
+                None => Box::new(HttpRanges::new(url.clone(), Vec::new())),
+            },
+        };
+        Some(Archive::new(ranges))
     }
 
     /// The credits the badge shows by the settings: the app's own or the
@@ -213,7 +254,9 @@ impl TileSettings {
     /// Without the relief's, which this port does not draw yet.
     pub fn resolved_attribution(&self, settings: &MapSettings) -> Attribution {
         let overview = &settings.overview;
-        let credit = self.lays_overview(overview).then(|| AttributionCredit::in_zooms(OVERVIEW_CREDIT, 0.0..overview.credit_maximum_zoom));
+        // The engine's credit is for the engine's own archive: another one credits itself.
+        let credited = self.lays_overview(overview) && overview.source == OverviewSource::BuiltIn;
+        let credit = credited.then(|| AttributionCredit::in_zooms(OVERVIEW_CREDIT, 0.0..overview.credit_maximum_zoom));
         settings.attribution.resolved(&self.attribution, credit)
     }
 
@@ -229,8 +272,8 @@ impl TileSettings {
         // Named by the source's identity alone: made without the network, read offline.
         let time_to_live = std::time::Duration::try_from_secs_f64(loading.disk_time_to_live).unwrap_or(std::time::Duration::MAX);
         let cache = self.cache_dir.as_ref().filter(|_| loading.keeps_on_disk).and_then(|dir| DiskCache::open(dir, &source.identity(), loading.disk_bytes, time_to_live, loading.clears_disk_on_launch).map_err(|why| log::warn!("no tile cache in {}: {why}", dir.display())).ok());
-        let overview = self.overview_archive.as_ref().filter(|_| settings.overview.is_enabled).map(|bytes| Archive::new(Box::new(MemoryRanges::new("overview", bytes.clone()))));
-        TileLoader::new(source, overview, cache, self.loader_threads.unwrap_or_else(|| TileLoader::default_threads(loading.maximum_concurrent_loads)), ParseSettings { style: settings.style.clone(), labels: LabelSettings { is_enabled: true, ..settings.labels.clone() }, trees_maximum_per_tile: 0 }, labels, maker)
+        let overview = self.overview(&settings.overview);
+        TileLoader::new(source, overview, cache, self.loader_threads.unwrap_or_else(|| TileLoader::default_threads(loading.maximum_concurrent_loads)), ParseSettings { style: settings.style.clone(), labels: LabelSettings { is_enabled: true, ..settings.labels.clone() }, trees_maximum_per_tile: 0, ground_flattening: settings.ground_flattening.clone() }, labels, maker)
     }
 }
 
@@ -345,7 +388,7 @@ pub struct MapEngine {
     smooth_edges: bool,
     /// Where the tiles come from and whether the overview is laid into
     /// them, as the loader was made.
-    tile_source: (TileArchiveLocation, bool),
+    tile_source: (TileArchiveLocation, Option<OverviewSource>),
     /// How the far tiles' pictures are read, which the pipelines were made with.
     rasterization: crate::settings::RasterizationSettings,
     /// How the tiles are fetched and kept, as the loader was made.
@@ -458,7 +501,7 @@ impl MapEngine {
     pub unsafe fn with_window(window: *mut std::ffi::c_void, width: u32, height: u32, pixels_per_point: f64, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let device = open_device(tiles)?;
         // Safety: the caller's word.
-        let output = unsafe { Output::window(&device, window.cast(), width.max(1), height.max(1), settings.smooths_edges())? };
+        let output = unsafe { Output::window(&device, window.cast(), width.max(1), height.max(1), settings.smooths_edges(), settings.fxaa_enabled)? };
         MapEngine::new(device, output, pixels_per_point, tiles, settings)
     }
 
@@ -470,7 +513,7 @@ impl MapEngine {
     /// The same, with the map turned by `turn` in the picture, as a window's is for a phone held sideways.
     pub fn offscreen_turned(width: u32, height: u32, turn: Turn, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let device = open_device(tiles)?;
-        let output = Output::picture(&device, width.max(1), height.max(1), turn, settings.smooths_edges())?;
+        let output = Output::picture(&device, width.max(1), height.max(1), turn, settings.smooths_edges(), settings.fxaa_enabled)?;
         MapEngine::new(device, output, 1.0, tiles, settings)
     }
 
@@ -555,7 +598,7 @@ impl MapEngine {
             render_loop: settings.render_loop,
             draws_system_glyphs,
             smooth_edges: settings.smooths_edges(),
-            tile_source: (settings.tile_source.clone(), tiles.lays_overview(&settings.overview)),
+            tile_source: (settings.tile_source.clone(), tiles.lays_overview(&settings.overview).then(|| settings.overview.source.clone())),
             rasterization: settings.rasterization,
             tile_loading: settings.tile_loading.clone(),
             width,
@@ -636,6 +679,11 @@ impl MapEngine {
         self.fixed_time = seconds;
     }
 
+    /// How many tiles in memory have a flattened ground, and how many a ground in layers (`tiles.groundFlattening`).
+    pub fn grounds(&self) -> (usize, usize) {
+        self.flat_tiles.grounds()
+    }
+
     /// The star draws encoded so far: whether the stars were drawn, for the tests.
     pub fn star_draws(&self) -> u64 {
         self.starfield.draws_encoded()
@@ -652,7 +700,7 @@ impl MapEngine {
             && settings.tile_source == self.tile_source.0
             && settings.rasterization == self.rasterization
             && settings.tile_loading == self.tile_loading
-            && tiles.lays_overview(&settings.overview) == self.tile_source.1
+            && tiles.lays_overview(&settings.overview).then_some(&settings.overview.source) == self.tile_source.1.as_ref()
     }
 
     /// The camera's place: the latitude and longitude it looks at, degrees,
@@ -684,6 +732,10 @@ impl MapEngine {
         self.camera_settings = settings.camera;
         self.gestures = settings.gestures;
         self.render_loop = settings.render_loop;
+        self.flat_tiles.set_ground_flattening(settings.ground_flattening.clone());
+        if let Err(error) = self.output.set_fxaa(settings.fxaa_enabled) {
+            log::error!("the frame's smoothing was not changed: {error}");
+        }
         self.attribution = self.credit_sources.resolved_attribution(settings);
         self.attribution_settings = settings.attribution.clone();
         self.motion = settings.camera_motion;

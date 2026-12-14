@@ -11,6 +11,7 @@ use std::sync::Arc;
 use ash::vk;
 
 use crate::frame::{self, FrameContext, Picture, RenderSubsystem};
+use crate::fxaa::Fxaa;
 use crate::render_layer::RenderPassAvailability;
 use crate::shadow_pass::ShadowTargets;
 use crate::vulkan::passes::{FramePass, Targets};
@@ -63,7 +64,13 @@ pub struct Output {
     ring: Ring,
     pass: FramePass,
     targets: Targets,
+    /// The last pass of a frame smoothed after it is drawn, and the picture the frame is drawn into for it.
+    fxaa: Option<Fxaa>,
     target: Target,
+    /// The pictures' format and the layout a frame leaves one in, and whether the world's edges are smooth.
+    format: vk::Format,
+    left_in: vk::ImageLayout,
+    smooth: bool,
 }
 
 impl Output {
@@ -72,23 +79,47 @@ impl Output {
     /// # Safety
     /// `window` is a live native window, and the caller keeps it longer than the output.
     #[cfg(target_os = "android")]
-    pub unsafe fn window(device: &Arc<Device>, window: *mut vk::ANativeWindow, width: u32, height: u32, smooth: bool) -> Result<Output, VulkanError> {
+    pub unsafe fn window(device: &Arc<Device>, window: *mut vk::ANativeWindow, width: u32, height: u32, smooth: bool, fxaa: bool) -> Result<Output, VulkanError> {
         // Safety: the caller's word.
         let swapchain = unsafe { Swapchain::new(device, window, width, height)? };
-        Output::new(device, swapchain.format(), vk::ImageLayout::PRESENT_SRC_KHR, smooth, Target::Window(Box::new(swapchain)))
+        Output::new(device, swapchain.format(), vk::ImageLayout::PRESENT_SRC_KHR, smooth, fxaa, Target::Window(Box::new(swapchain)))
     }
 
     /// Draws the map `width` by `height` into a picture, turned in it by `turn`, read back with `read_pixels`.
-    pub fn picture(device: &Arc<Device>, width: u32, height: u32, turn: Turn, smooth: bool) -> Result<Output, VulkanError> {
+    pub fn picture(device: &Arc<Device>, width: u32, height: u32, turn: Turn, smooth: bool, fxaa: bool) -> Result<Output, VulkanError> {
         let (width, height) = turn.size((width, height));
         let image = Image::picture(device, PICTURE_FORMAT, width, height)?;
-        Output::new(device, PICTURE_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, smooth, Target::Picture(image, turn))
+        Output::new(device, PICTURE_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, smooth, fxaa, Target::Picture(image, turn))
     }
 
-    fn new(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, target: Target) -> Result<Output, VulkanError> {
-        let pass = FramePass::new(device, format, left_in, smooth)?;
-        let targets = Targets::new(device, &pass, target.size(), target.turn(), &target.views())?;
-        Ok(Output { device: device.clone(), ring: Ring::new(device)?, pass, targets, target })
+    fn new(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, fxaa: bool, target: Target) -> Result<Output, VulkanError> {
+        let (pass, targets, fxaa) = Output::passes(device, format, left_in, smooth, fxaa, &target)?;
+        Ok(Output { device: device.clone(), ring: Ring::new(device)?, pass, targets, fxaa, target, format, left_in, smooth })
+    }
+
+    /// The frame's pass and what it draws into: the target's pictures, or
+    /// with `fxaa` a picture of the engine's own, which the last pass then
+    /// carries onto them. The two passes of the frame differ in nothing a
+    /// pipeline is built by, so the pipelines of the one draw in the other.
+    fn passes(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, fxaa: bool, target: &Target) -> Result<(FramePass, Targets, Option<Fxaa>), VulkanError> {
+        if !fxaa {
+            let pass = FramePass::new(device, format, left_in, smooth)?;
+            let targets = Targets::new(device, &pass, target.size(), target.turn(), &target.views())?;
+            return Ok((pass, targets, None));
+        }
+        let fxaa = Fxaa::new(device, format, left_in, target.size(), &target.views())?;
+        let pass = FramePass::new(device, format, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, smooth)?;
+        let targets = Targets::new(device, &pass, target.size(), target.turn(), &[fxaa.scene().view()])?;
+        Ok((pass, targets, Some(fxaa)))
+    }
+
+    /// Smooths the frames to come after they are drawn (`fxaa`), or no longer does.
+    pub fn set_fxaa(&mut self, fxaa: bool) -> Result<(), VulkanError> {
+        if fxaa == self.fxaa.is_some() {
+            return Ok(());
+        }
+        (self.pass, self.targets, self.fxaa) = Output::passes(&self.device, self.format, self.left_in, self.smooth, fxaa, &self.target)?;
+        Ok(())
     }
 
     pub fn pass(&self) -> &FramePass {
@@ -120,7 +151,15 @@ impl Output {
                 *image = Image::picture(&self.device, PICTURE_FORMAT, width, height)?;
             }
         }
-        self.targets = Targets::new(&self.device, &self.pass, self.target.size(), self.target.turn(), &self.target.views())?;
+        let views = self.target.views();
+        let pictures = match &mut self.fxaa {
+            Some(fxaa) => {
+                fxaa.resize(&self.device, self.format, self.target.size(), &views)?;
+                vec![fxaa.scene().view()]
+            }
+            None => views,
+        };
+        self.targets = Targets::new(&self.device, &self.pass, self.target.size(), self.target.turn(), &pictures)?;
         Ok(())
     }
 
@@ -144,8 +183,12 @@ impl Output {
             self.ring.submit(frame, None)?;
             return Ok(false);
         };
-        let picture = Picture { pass: &self.pass, targets: &self.targets, index, clear_color, shadows };
+        // A frame smoothed after it is drawn goes into the one picture of the engine's own.
+        let picture = Picture { pass: &self.pass, targets: &self.targets, index: if self.fxaa.is_some() { 0 } else { index }, clear_color, shadows };
         frame::draw(&self.device, &frame, &picture, &layers, context, subsystems);
+        if let Some(fxaa) = &self.fxaa {
+            fxaa.draw(&self.device, &frame, index);
+        }
         match &self.target {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => {

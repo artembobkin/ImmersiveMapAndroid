@@ -242,6 +242,12 @@ impl Image {
         }
     }
 
+    /// The frame as its own pass draws it, read by the pass that carries it onto the screen's picture (`fxaa`).
+    pub fn scene(device: &Arc<Device>, format: vk::Format, width: u32, height: u32) -> Result<Image, VulkanError> {
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
+        Image::new(device, "the frame before the last pass", format, width, height, usage, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])
+    }
+
     /// A picture a pass draws into, kept after it to be copied out.
     pub fn picture(device: &Arc<Device>, format: vk::Format, width: u32, height: u32) -> Result<Image, VulkanError> {
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;

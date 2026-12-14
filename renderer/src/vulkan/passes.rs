@@ -231,6 +231,34 @@ impl FramePass {
         Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color: format, world_samples: vk::SampleCountFlags::TYPE_1, has_color })))
     }
 
+    /// The pass that ends a frame drawn into a picture of the engine's own
+    /// (`fxaa`): it reads that picture and writes every pixel of the
+    /// screen's, of `format`, which it leaves in `left_in`. It has no depth.
+    pub fn last(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout) -> Result<FramePass, VulkanError> {
+        use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+        // Every pixel is written, so what the picture held is not read.
+        let attachments = [vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(Layout::UNDEFINED)
+            .final_layout(left_in)];
+        let references = [vk::AttachmentReference { attachment: 0, layout: Layout::COLOR_ATTACHMENT_OPTIMAL }];
+        let subpasses = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&references)];
+        let (stage, written) = (Stage::COLOR_ATTACHMENT_OUTPUT, Access::COLOR_ATTACHMENT_WRITE);
+        // The frame's own pass wrote what this one reads, and the picture waits for the screen to let go of it.
+        let dependencies = [
+            vk::SubpassDependency::default().src_subpass(vk::SUBPASS_EXTERNAL).dst_subpass(0).src_stage_mask(stage).src_access_mask(written).dst_stage_mask(Stage::FRAGMENT_SHADER | stage).dst_access_mask(Access::SHADER_READ | written),
+            vk::SubpassDependency::default().src_subpass(0).dst_subpass(vk::SUBPASS_EXTERNAL).src_stage_mask(stage).src_access_mask(written).dst_stage_mask(stage | Stage::TRANSFER).dst_access_mask(Access::TRANSFER_READ),
+        ];
+        // Safety: the description lives through the call.
+        let raw = unsafe { device.raw().create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }.map_err(VulkanError::at("the last pass"))?;
+        Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color: format, world_samples: vk::SampleCountFlags::TYPE_1, has_color: true })))
+    }
+
     /// The pass a far tile's ground is drawn in (`tiles::raster`): into
     /// four samples a texel, which stay in the pass's tile memory, and out
     /// of them into the first level of the tile's image, which it leaves to
@@ -316,6 +344,38 @@ impl Targets {
 }
 
 impl Drop for Targets {
+    fn drop(&mut self) {
+        for framebuffer in self.framebuffers.drain(..) {
+            self.device.discard(Garbage::Framebuffer(framebuffer));
+        }
+    }
+}
+
+/// What the last pass (`FramePass::last`) draws into: the caller's pictures.
+pub struct LastTargets {
+    device: Arc<Device>,
+    pub width: u32,
+    pub height: u32,
+    framebuffers: Vec<vk::Framebuffer>,
+}
+
+impl LastTargets {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, (width, height): (u32, u32), pictures: &[vk::ImageView]) -> Result<LastTargets, VulkanError> {
+        let mut targets = LastTargets { device: device.clone(), width, height, framebuffers: Vec::with_capacity(pictures.len()) };
+        for picture in pictures {
+            // Safety: the view is live, and what is made goes before it.
+            let framebuffer = unsafe { device.raw().create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(pass.raw()).attachments(std::slice::from_ref(picture)).width(width).height(height).layers(1), None) }.map_err(VulkanError::at("a framebuffer"))?;
+            targets.framebuffers.push(framebuffer);
+        }
+        Ok(targets)
+    }
+
+    pub(super) fn framebuffer(&self, picture: usize) -> vk::Framebuffer {
+        self.framebuffers[picture]
+    }
+}
+
+impl Drop for LastTargets {
     fn drop(&mut self) {
         for framebuffer in self.framebuffers.drain(..) {
             self.device.discard(Garbage::Framebuffer(framebuffer));
