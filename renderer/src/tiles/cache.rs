@@ -21,12 +21,21 @@ pub struct DiskCache {
 
 impl DiskCache {
     /// The cache of an archive under `root`. The folders of other archives
-    /// are removed, and this one's oldest files go past `byte_budget`.
-    pub fn open(root: &Path, archive_identity: &str, byte_budget: u64) -> std::io::Result<DiskCache> {
+    /// are removed, the files older than `time_to_live` go, and then this
+    /// one's oldest past `byte_budget`. With `clears` the folder starts
+    /// empty, once in the life of the process: the style file's clearing
+    /// of the disk as the app starts.
+    pub fn open(root: &Path, archive_identity: &str, byte_budget: u64, time_to_live: std::time::Duration, clears: bool) -> std::io::Result<DiskCache> {
+        static CLEARED: std::sync::Once = std::sync::Once::new();
         let mut hasher = DefaultHasher::new();
         archive_identity.hash(&mut hasher);
         let name = format!("{:016x}", hasher.finish());
         let tiles = root.join("immersivemap-tiles");
+        if clears {
+            CLEARED.call_once(|| {
+                let _ = std::fs::remove_dir_all(&tiles);
+            });
+        }
         std::fs::create_dir_all(tiles.join(&name))?;
         for entry in std::fs::read_dir(&tiles)?.flatten() {
             if entry.file_name() != name.as_str() {
@@ -34,7 +43,7 @@ impl DiskCache {
             }
         }
         let cache = DiskCache { folder: tiles.join(name) };
-        cache.trim(byte_budget);
+        cache.trim(byte_budget, time_to_live);
         Ok(cache)
     }
 
@@ -69,8 +78,9 @@ impl DiskCache {
         }
     }
 
-    /// Removes the least recently written files until the folder fits the budget.
-    fn trim(&self, byte_budget: u64) {
+    /// Removes the files written longer ago than `time_to_live`, and then
+    /// the least recently written until the folder fits the budget.
+    fn trim(&self, byte_budget: u64, time_to_live: std::time::Duration) {
         let Ok(entries) = std::fs::read_dir(&self.folder) else {
             return;
         };
@@ -82,6 +92,12 @@ impl DiskCache {
                 Some((metadata.modified().ok()?, metadata.len(), entry.path()))
             })
             .collect();
+        // A clock set back leaves a file in the future: it is not old.
+        let now = std::time::SystemTime::now();
+        files.retain(|(written, _, path)| {
+            let is_old = now.duration_since(*written).is_ok_and(|age| age > time_to_live);
+            !(is_old && std::fs::remove_file(path).is_ok())
+        });
         let mut total: u64 = files.iter().map(|file| file.1).sum();
         if total <= byte_budget {
             return;
@@ -95,5 +111,38 @@ impl DiskCache {
                 total -= length;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tile_kept_too_long_or_past_the_budget_goes() {
+        let root = std::env::temp_dir().join(format!("immersivemap-cache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let day = std::time::Duration::from_secs(86_400);
+        let tile = |x| T { z: 3, x, y: 1 };
+        let cache = DiskCache::open(&root, "an archive", 1 << 20, day, false).expect("a cache");
+        cache.put(tile(0), &[1; 600]);
+        cache.put(tile(1), &[2; 600]);
+        // Written two days ago.
+        let old = std::fs::File::options().write(true).open(cache.path(tile(0))).expect("the file");
+        old.set_modified(std::time::SystemTime::now() - 2 * day).expect("a time");
+        drop(old);
+
+        let cache = DiskCache::open(&root, "an archive", 1 << 20, day, false).expect("a cache");
+        assert_eq!(cache.get(tile(0)), None, "older than a day");
+        assert_eq!(cache.get(tile(1)).map(|bytes| bytes.len()), Some(600));
+
+        cache.put(tile(2), &[3; 600]);
+        let cache = DiskCache::open(&root, "an archive", 1000, day, false).expect("a cache");
+        assert_eq!([cache.get(tile(1)).is_some(), cache.get(tile(2)).is_some()].iter().filter(|kept| **kept).count(), 1, "one fits the budget");
+
+        // Another archive's tiles are not this one's.
+        let other = DiskCache::open(&root, "another archive", 1 << 20, day, false).expect("a cache");
+        assert_eq!(other.get(tile(2)), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

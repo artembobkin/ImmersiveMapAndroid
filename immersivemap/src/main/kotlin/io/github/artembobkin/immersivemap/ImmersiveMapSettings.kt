@@ -283,16 +283,69 @@ class ImmersiveMapSettings private constructor(
         "presentation.airHandoverEnd" to airHandoverEnd?.json(),
     )
 
+    /**
+     * How often the map is drawn. With [forceContinuousRendering] a frame
+     * is drawn at every refresh of the screen, with nothing moving too:
+     * for measuring, it costs the battery. [labelFadeFramesPerSecond] is
+     * the rate of the labels' fades with the camera at rest, 30 in the
+     * engine's style files: half the frames of a 60 Hz screen for a fade
+     * the eye reads the same. A moving camera is drawn at every refresh.
+     */
+    fun renderLoopSettings(forceContinuousRendering: Boolean? = null, labelFadeFramesPerSecond: Int? = null) = changed(
+        "renderLoop.forceContinuousRendering" to forceContinuousRendering?.json(),
+        "renderLoop.labelFadeFramesPerSecond" to labelFadeFramesPerSecond?.coerceAtLeast(1)?.json(),
+    )
+
     // The tiles.
 
-    /** The tiles from a PMTiles archive such as `https://tiles.example.com/planet.pmtiles`. */
-    fun tileArchive(archiveUrl: String) = changed("tiles.network.tileArchiveURL" to archiveUrl.json())
+    /**
+     * The tiles from a PMTiles archive such as
+     * `https://tiles.example.com/planet.pmtiles`. The query string is sent
+     * as written, so a key can live in the URL, and [headers] are added to
+     * every request, for credentials that travel as headers.
+     */
+    fun tileArchive(archiveUrl: String, headers: Map<String, String> = emptyMap()) = changed(
+        "tiles.network.tileArchiveURL" to archiveUrl.json(),
+        "tiles.network.tileRequestHeaders" to JSONObject(headers).toString(),
+    )
 
-    /** The tiles by address, such as `https://tiles.example.com/{z}/{x}/{y}.mvt`, down to [maximumZoom]. */
-    fun tileURLTemplate(template: String, maximumZoom: Int) = changed(
+    /**
+     * The tiles by address, such as
+     * `https://tiles.example.com/{z}/{x}/{y}.mvt`, down to [maximumZoom],
+     * every request carrying [headers].
+     */
+    fun tileURLTemplate(template: String, maximumZoom: Int, headers: Map<String, String> = emptyMap()) = changed(
         "tiles.network.tileArchiveURL" to NULL,
         "tiles.network.tileURLTemplate" to template.json(),
         "tiles.network.tileURLMaximumZoom" to maximumZoom.json(),
+        "tiles.network.tileRequestHeaders" to JSONObject(headers).toString(),
+    )
+
+    /**
+     * The most tiles read and parsed at once, 4 in the engine's style
+     * files. The device's cores decide under it: one is always left to the
+     * frames. Lower it when a fast zoom crowds a small device.
+     */
+    fun tileParsing(maximumConcurrentParses: Int) = changed("tiles.parsing.maximumConcurrentParses" to maximumConcurrentParses.coerceAtLeast(1).json())
+
+    /**
+     * The tiles kept on the disk, under the app's cache folder: whether
+     * they are kept at all, how long, how much of the disk they may take,
+     * the oldest leaving past it, and whether the disk is emptied once as
+     * the app starts. Android keeps the tiles as they were fetched, so
+     * they stay good across a change of the style. A null value is left as
+     * the style file has it.
+     */
+    fun tileCache(
+        isEnabled: Boolean? = null,
+        timeToLive: kotlin.time.Duration? = null,
+        sizeInBytes: Long? = null,
+        clearDiskCachesOnLaunch: Boolean? = null,
+    ) = changed(
+        "tiles.cache.preparedTileCacheEnabled" to isEnabled?.json(),
+        "tiles.cache.preparedDiskTimeToLive" to timeToLive?.inWholeSeconds?.coerceAtLeast(0)?.json(),
+        "tiles.cache.preparedDiskCacheSizeInBytes" to sizeInBytes?.coerceAtLeast(0)?.json(),
+        "tiles.cache.clearDiskCachesOnLaunch" to clearDiskCachesOnLaunch?.json(),
     )
 
     /**
@@ -313,9 +366,17 @@ class ImmersiveMapSettings private constructor(
 
     // The labels.
 
-    /** The labels shown or hidden, and where the glyphs of their text come from. */
-    fun labels(isEnabled: Boolean? = null, glyphs: ImmersiveMapGlyphs? = null) = changed(
+    /**
+     * The labels shown or hidden, whether the tiles carry them at all, and
+     * where the glyphs of their text come from. [isEnabled] applies at
+     * once and prepares no tile again, so a control the user flips can
+     * drive it. [isPrepared] is for a map that never shows a label: off,
+     * the tiles are prepared without their text, which loads them for
+     * less, and a change prepares them again.
+     */
+    fun labels(isEnabled: Boolean? = null, isPrepared: Boolean? = null, glyphs: ImmersiveMapGlyphs? = null) = changed(
         "labels.isEnabled" to isEnabled?.json(),
+        "labels.isPrepared" to isPrepared?.json(),
         "labels.glyphs" to glyphs?.let { if (it == ImmersiveMapGlyphs.SYSTEM) "system" else "baked" }?.json(),
     )
 

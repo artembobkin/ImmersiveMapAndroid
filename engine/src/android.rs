@@ -206,6 +206,17 @@ pub struct EnginePin {
     pub is_event: bool,
 }
 
+/// How often the map is drawn (the style file's `renderLoop`).
+#[derive(uniffi::Record)]
+pub struct RenderLoop {
+    /// Whether a frame is drawn at every refresh of the screen, with nothing moving too.
+    pub force_continuous_rendering: bool,
+    /// The frames a second while the camera moves.
+    pub interaction_frames_per_second: u32,
+    /// The frames a second of the labels' fades with the camera at rest.
+    pub label_fade_frames_per_second: u32,
+}
+
 /// What the app's code sets over the style file's labels: `None` leaves
 /// what the file says.
 #[derive(Default)]
@@ -219,6 +230,7 @@ impl LabelModifiers {
     fn over(&self, file: &LabelSettings) -> LabelSettings {
         LabelSettings {
             is_enabled: self.is_enabled.unwrap_or(file.is_enabled),
+            is_prepared: file.is_prepared,
             language: self.language.as_deref().map_or_else(|| file.language.clone(), LabelLanguage::new),
             fallback_policy: file.fallback_policy,
         }
@@ -557,6 +569,17 @@ impl ImmersiveMapEngine {
     /// The bearing and the pitch a control asks for, radians: the camera eases to them from `now`, seconds.
     pub fn set_angle_target(&self, bearing: f64, pitch: f64, now: f64) {
         self.engine().set_angle_target(bearing, pitch, now);
+    }
+
+    /// How often the view draws, as the style file states it.
+    pub fn render_loop(&self) -> RenderLoop {
+        let settings = self.engine().render_loop_settings();
+        RenderLoop { force_continuous_rendering: settings.force_continuous_rendering, interaction_frames_per_second: settings.interaction_frames_per_second, label_fade_frames_per_second: settings.label_fade_frames_per_second }
+    }
+
+    /// Whether the frames to come are the labels' fades alone, the camera at rest: the view may draw them at the fades' own rate.
+    pub fn is_fading_slowly(&self) -> bool {
+        self.engine().is_fading_slowly()
     }
 
     /// Whether a double tap zooms in, as the style file states it: with it off a tap need not wait for a second one.

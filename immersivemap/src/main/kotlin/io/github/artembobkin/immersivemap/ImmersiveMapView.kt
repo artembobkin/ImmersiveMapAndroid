@@ -323,9 +323,12 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 credits = now
                 post { onCredits?.invoke(now) }
             }
-            // A camera animation or a label fade goes on at the next vsync.
-            if (animating || engine.isFading()) {
+            if (forcesFrames || animating) {
+                // A moving camera is drawn at every refresh of the screen.
                 requestFrame()
+            } else if (engine.isFading()) {
+                // The labels' fades with the camera at rest are drawn at their own rate: fewer frames, less power.
+                requestFrame(if (engine.isFadingSlowly()) fadeFrameDelayMillis else 0L)
             } else if (engine.isLoading()) {
                 // Tiles are on their way: a frame a little later takes in the ones that landed.
                 requestFrame(LOADING_FRAME_DELAY_MILLIS)
@@ -415,7 +418,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         when (taken) {
             true -> {
                 report(null)
-                doubleTapZooms = current.isDoubleTapZoomEnabled()
+                readSettings(current)
             }
             // The settings ask for what an engine reads as it is made: a new one, where the camera is.
             false -> {
@@ -426,6 +429,25 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             // With no file to draw by there is no map: the reason stands in its place.
             null -> destroyEngine()
         }
+    }
+
+    /** Whether a frame is drawn at every refresh with nothing moving (`renderLoop.forceContinuousRendering`). Render thread only. */
+    private var forcesFrames = false
+
+    /**
+     * How long after a frame of the labels' fades the next is asked for:
+     * the fades' own interval (`renderLoop.labelFadeFramesPerSecond`) less
+     * a little, so the frame is drawn at the refresh that ends the
+     * interval on a screen of any rate. Render thread only.
+     */
+    private var fadeFrameDelayMillis = 0L
+
+    /** Takes what the view itself goes by of the style file the engine draws by. Render thread. */
+    private fun readSettings(engine: ImmersiveMapEngine) {
+        doubleTapZooms = engine.isDoubleTapZoomEnabled()
+        val loop = engine.renderLoop()
+        forcesFrames = loop.forceContinuousRendering
+        fadeFrameDelayMillis = (MILLIS_PER_SECOND / loop.labelFadeFramesPerSecond.toInt().coerceAtLeast(1) - FADE_FRAME_MARGIN_MILLIS).coerceAtLeast(0L)
     }
 
     /** Makes the engine over the surface, when there is one and a style file to draw by. Render thread. */
@@ -451,7 +473,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
         val made = engine ?: return
         report(null)
-        doubleTapZooms = made.isDoubleTapZoomEnabled()
+        readSettings(made)
         pendingCamera?.let { camera ->
             made.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
             pendingCamera = null
@@ -839,6 +861,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
         /** `VelocityTracker.computeCurrentVelocity`'s unit: per second. */
         private const val MILLIS_PER_SECOND = 1000
+
+        /** How much sooner than the fades' interval their next frame is asked for: under a refresh of a 120 Hz screen. */
+        const val FADE_FRAME_MARGIN_MILLIS = 4L
 
         /** How long after a frame the next one comes while tiles are on their way. */
         const val LOADING_FRAME_DELAY_MILLIS = 50L

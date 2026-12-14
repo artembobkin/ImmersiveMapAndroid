@@ -941,14 +941,24 @@ fn the_labels_go_off_and_change_their_language() {
     assert!(english.labels_shown > 0, "{english:?}");
     assert_eq!(engine.label_settings(), day().labels);
 
-    // Off: the tiles are parsed again without text, and nothing is placed meanwhile.
+    // Not shown: nothing is placed, and nothing is parsed, so they are back in the next frame.
     engine.set_label_settings(map_renderer::LabelSettings { is_enabled: false, ..day().labels });
+    let hidden = validated_frame(&mut engine);
+    assert_eq!(hidden.labels_shown + hidden.surface_names_shown, 0, "{hidden:?}");
+    assert!(!engine.is_loading(), "the tiles keep their text");
+    let hidden_pixels = engine.read_pixels().expect("offscreen");
+    engine.set_label_settings(day().labels);
+    assert!(validated_frame(&mut engine).labels_shown > 0, "shown again with nothing loaded");
+
+    // Not prepared: the tiles are parsed again without text, and nothing is placed meanwhile.
+    engine.set_label_settings(map_renderer::LabelSettings { is_prepared: false, ..day().labels });
     let first = validated_frame(&mut engine);
     assert_eq!(first.labels_shown + first.surface_names_shown, 0, "{first:?}");
     assert!(engine.is_loading(), "the tiles are parsed again");
     let off = frame_with_tiles(&mut engine);
     assert_eq!(off.labels_shown, 0, "{off:?}");
     let off_pixels = engine.read_pixels().expect("offscreen");
+    assert_eq!(hidden_pixels, off_pixels, "a map that hides its labels is the map without them");
 
     // On again, in Russian: the names are other words.
     engine.set_label_settings(map_renderer::LabelSettings { language: map_renderer::LabelLanguage::new("ru"), ..day().labels });

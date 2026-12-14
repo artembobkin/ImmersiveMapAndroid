@@ -29,12 +29,13 @@ pub struct TileAddresses {
 }
 
 impl TileAddresses {
-    /// The tiles at `template` over HTTP, down to `max_zoom`.
-    pub fn new(template: impl Into<String>, max_zoom: u8) -> TileAddresses {
+    /// The tiles at `template` over HTTP, down to `max_zoom`, every request carrying `headers`.
+    pub fn new(template: impl Into<String>, max_zoom: u8, headers: Vec<(String, String)>) -> TileAddresses {
         let agent = http_agent();
         TileAddresses::with_fetch(template, max_zoom, move |url| {
             let unreachable = |error: String| ArchiveError::Unreachable(error);
-            let mut response = agent.get(url).config().http_status_as_error(false).build().call().map_err(|error| unreachable(error.to_string()))?;
+            let request = headers.iter().fold(agent.get(url), |request, (name, value)| request.header(name, value));
+            let mut response = request.config().http_status_as_error(false).build().call().map_err(|error| unreachable(error.to_string()))?;
             let status = response.status().as_u16();
             let retry_after = retry_after(response.headers());
             let mut body = Vec::new();

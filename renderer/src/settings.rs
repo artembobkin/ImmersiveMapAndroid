@@ -52,6 +52,40 @@ pub enum LabelGlyphs {
     Baked,
 }
 
+/// How often the map is drawn: the style file's `renderLoop`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderLoopSettings {
+    /// Whether a frame is drawn at every refresh of the screen, with nothing moving too.
+    pub force_continuous_rendering: bool,
+    /// The frames a second while the camera moves. A screen that refreshes faster may draw faster.
+    pub interaction_frames_per_second: u32,
+    /// The frames a second of the labels' fades with the camera at rest: fewer than the screen's cost less power.
+    pub label_fade_frames_per_second: u32,
+}
+
+/// How the tiles are fetched and kept on disk: the style file's
+/// `tiles.network`, `tiles.parsing` and `tiles.cache`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileLoadingSettings {
+    /// What every request for a tile carries beside its address
+    /// (`tiles.network.tileRequestHeaders`): credentials that travel as
+    /// headers. Not part of what tells one source from another.
+    pub request_headers: Vec<(String, String)>,
+    /// The most tiles read and parsed at once
+    /// (`tiles.parsing.maximumConcurrentParses`): the device's cores
+    /// decide under it.
+    pub maximum_concurrent_loads: usize,
+    /// Whether the tiles fetched are kept on disk (`tiles.cache.preparedTileCacheEnabled`).
+    pub keeps_on_disk: bool,
+    /// Whether the disk is emptied once as the app starts (`tiles.cache.clearDiskCachesOnLaunch`).
+    pub clears_disk_on_launch: bool,
+    /// How long a tile is kept, seconds (`tiles.cache.preparedDiskTimeToLive`).
+    pub disk_time_to_live: f64,
+    /// The most the tiles take of the disk, bytes (`tiles.cache.preparedDiskCacheSizeInBytes`).
+    pub disk_bytes: u64,
+}
+
 /// Everything the renderer draws by, as one style file states it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapSettings {
@@ -62,6 +96,8 @@ pub struct MapSettings {
     /// What the camera state reads (`camera`).
     pub camera: CameraSettings,
     pub gestures: GestureSettings,
+    /// How often the map is drawn (`renderLoop`).
+    pub render_loop: RenderLoopSettings,
     /// What moves the camera between the gestures (`camera`, the rest of it).
     pub camera_motion: CameraMotionSettings,
     /// Where the globe unrolls into the plane (`presentation`).
@@ -91,6 +127,8 @@ pub struct MapSettings {
     /// How a far tile's picture is read (`tiles.rasterization`). Read when
     /// the engine is made: other values need a new one.
     pub rasterization: RasterizationSettings,
+    /// How the tiles are fetched and kept. Read when the engine is made: other values need a new one.
+    pub tile_loading: TileLoadingSettings,
     /// The pins the app puts on the map: their size, shape and how they make room for each other.
     pub pins: PinSettings,
 }
@@ -214,6 +252,7 @@ pub struct PinSettings {
 #[serde(rename_all = "camelCase")]
 struct SettingsRepr {
     post_processing: PostProcessingRepr,
+    render_loop: RenderLoopSettings,
     camera: CameraRepr,
     presentation: PresentationRepr,
     map_style: MapStyleRepr,
@@ -341,6 +380,8 @@ struct PresentationRepr {
 struct TilesRepr {
     coverage: CoverageRepr,
     network: NetworkRepr,
+    cache: CacheRepr,
+    parsing: ParsingRepr,
     overview: OverviewRepr,
     rasterization: RasterizationSettings,
 }
@@ -360,6 +401,23 @@ struct NetworkRepr {
     tile_url_maximum_zoom: u8,
     #[serde(rename = "tileArchiveURL")]
     tile_archive_url: Option<String>,
+    #[serde(rename = "tileRequestHeaders")]
+    tile_request_headers: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CacheRepr {
+    clear_disk_caches_on_launch: bool,
+    prepared_tile_cache_enabled: bool,
+    prepared_disk_time_to_live: f64,
+    prepared_disk_cache_size_in_bytes: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParsingRepr {
+    maximum_concurrent_parses: usize,
 }
 
 #[derive(Deserialize)]
@@ -401,6 +459,7 @@ struct LabelsRepr {
     language: Option<LanguageRepr>,
     fallback_policy: LabelFallbackPolicy,
     glyphs: LabelGlyphs,
+    is_prepared: bool,
     base: LabelBaseRepr,
     road: LabelRoadRepr,
 }
@@ -469,6 +528,7 @@ impl MapSettings {
                 rotation_gesture_sensitivity: camera.rotation_gesture_sensitivity,
                 is_double_tap_zoom_enabled: camera.is_double_tap_zoom_enabled,
             },
+            render_loop: repr.render_loop,
             camera_motion: CameraMotionSettings {
                 maximum_absolute_bearing: camera.maximum_absolute_bearing,
                 globe_bearing_limit: camera.globe_bearing_limit.map(|limit| GlobeBearingLimit { minimum_absolute_bearing: limit.minimum_absolute_bearing, unlock_zoom: limit.unlock_zoom }),
@@ -488,6 +548,7 @@ impl MapSettings {
             },
             labels: LabelSettings {
                 is_enabled: labels.is_enabled,
+                is_prepared: labels.is_prepared,
                 language: LabelLanguage::new(labels.language.as_ref().map_or(system_language, |language| &language.code)),
                 fallback_policy: labels.fallback_policy,
             },
@@ -509,6 +570,14 @@ impl MapSettings {
             multisample_count: repr.post_processing.multisample_count,
             raster_band_margin_share: repr.tiles.coverage.raster_band_margin_share,
             rasterization: repr.tiles.rasterization,
+            tile_loading: TileLoadingSettings {
+                request_headers: network.tile_request_headers.into_iter().collect(),
+                maximum_concurrent_loads: repr.tiles.parsing.maximum_concurrent_parses,
+                keeps_on_disk: repr.tiles.cache.prepared_tile_cache_enabled,
+                clears_disk_on_launch: repr.tiles.cache.clear_disk_caches_on_launch,
+                disk_time_to_live: repr.tiles.cache.prepared_disk_time_to_live,
+                disk_bytes: repr.tiles.cache.prepared_disk_cache_size_in_bytes,
+            },
             pins: repr.pins,
         })
     }
@@ -681,6 +750,16 @@ mod tests {
             ("camera.pitchFollowHalfLife", "0.1"),
             ("camera.bearingFollowEnabled", "false"),
             ("camera.bearingFollowHalfLife", "0.1"),
+            ("tiles.network.tileRequestHeaders", r#"{"Authorization":"Bearer of-a-test"}"#),
+            ("tiles.parsing.maximumConcurrentParses", "2"),
+            ("tiles.cache.clearDiskCachesOnLaunch", "true"),
+            ("tiles.cache.preparedTileCacheEnabled", "false"),
+            ("tiles.cache.preparedDiskTimeToLive", "3600"),
+            ("tiles.cache.preparedDiskCacheSizeInBytes", "1048576"),
+            ("renderLoop.forceContinuousRendering", "true"),
+            ("renderLoop.interactionFramesPerSecond", "90"),
+            ("renderLoop.labelFadeFramesPerSecond", "20"),
+            ("labels.isPrepared", "false"),
             ("presentation.automaticTransitionStartZoom", "5"),
             ("presentation.automaticTransitionSpan", "1.5"),
             ("presentation.globeRadiusScale", "1.2"),
@@ -733,6 +812,11 @@ mod tests {
         assert!(settings.scene.ground_fog.heights_from_sea_level);
         assert_eq!(settings.camera_motion.globe_upright_pull, Some(GlobeUprightPullSettings { zoom_range: (2.0, 5.0), half_life: 0.3 }));
         assert_eq!((settings.camera_motion.pitch_follow, settings.camera_motion.maximum_absolute_bearing), (None, Some(1.5)));
+        assert_eq!(settings.render_loop, RenderLoopSettings { force_continuous_rendering: true, interaction_frames_per_second: 90, label_fade_frames_per_second: 20 });
+        assert!(!settings.labels.is_prepared);
+        let loading = &settings.tile_loading;
+        assert_eq!(loading.request_headers, [("Authorization".to_owned(), "Bearer of-a-test".to_owned())]);
+        assert_eq!((loading.maximum_concurrent_loads, loading.keeps_on_disk, loading.clears_disk_on_launch, loading.disk_time_to_live, loading.disk_bytes), (2, false, true, 3600.0, 1_048_576));
         // A setting of a group the file leaves null changes nothing.
         let none = style_file_with(day, &[change("camera.globeUprightPull", "null"), change("camera.globeUprightPull?.halfLife", "0.3")]).expect("no pull");
         assert_eq!(MapSettings::from_style_file(&none, "en").expect("read back").camera_motion.globe_upright_pull, None);

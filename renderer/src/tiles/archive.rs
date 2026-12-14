@@ -97,21 +97,25 @@ pub(super) fn http_agent() -> ureq::Agent {
 /// An archive over HTTP range requests.
 pub struct HttpRanges {
     url: String,
+    /// What every request carries beside the range.
+    headers: Vec<(String, String)>,
     agent: ureq::Agent,
     /// The upload's ETag, read with the header: a range of another upload is refused.
     etag: Mutex<Option<String>>,
 }
 
 impl HttpRanges {
-    pub fn new(url: impl Into<String>) -> HttpRanges {
-        HttpRanges { url: url.into(), agent: http_agent(), etag: Mutex::new(None) }
+    /// The archive at `url`, every request for it carrying `headers`.
+    pub fn new(url: impl Into<String>, headers: Vec<(String, String)>) -> HttpRanges {
+        HttpRanges { url: url.into(), headers, agent: http_agent(), etag: Mutex::new(None) }
     }
 }
 
 impl ByteRanges for HttpRanges {
     fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, ArchiveError> {
         let range = format!("bytes={}-{}", offset, offset + length.max(1) - 1);
-        let mut response = self.agent.get(&self.url).header("Range", &range).call().map_err(|error| ArchiveError::of_request(&self.url, error))?;
+        let request = self.headers.iter().fold(self.agent.get(&self.url), |request, (name, value)| request.header(name, value));
+        let mut response = request.header("Range", &range).call().map_err(|error| ArchiveError::of_request(&self.url, error))?;
         let etag = response.headers().get("ETag").and_then(|value| value.to_str().ok()).map(|value| value.trim_start_matches("W/").to_owned());
         {
             let mut known = self.etag.lock().expect("not poisoned");

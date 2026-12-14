@@ -61,7 +61,7 @@ use crate::labels::surface::SurfaceLabelSubsystem;
 use crate::scene::{SceneSettings, frame_clear_color};
 use crate::shadow_pass::{GroundShadowMaskSubsystem, ShadowTargets};
 use crate::shadows::{ShadowInput, ShadowWindows};
-use crate::settings::{GestureSettings, LabelGlyphs, MapSettings};
+use crate::settings::{GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings};
 use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
 use crate::screen::ScreenProjection;
@@ -85,9 +85,6 @@ pub fn hosted_attribution() -> Attribution {
 /// The words of the overview's credit (`map_assets::OVERVIEW_CREDIT`),
 /// here so the renderer need not depend on the assets it is handed.
 pub const OVERVIEW_CREDIT: &str = "Biomes © RESOLVE, CC BY 4.0";
-
-/// The disk the cache of fetched tiles may take.
-const DISK_CACHE_BYTES: u64 = 256 << 20;
 
 /// Where the vector tiles come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,15 +221,17 @@ impl TileSettings {
     /// The tiles' loader, reading and parsing as `settings` say, the labels
     /// set with `labels` when there is a layout, and made for the GPU by `maker`.
     fn loader(&self, settings: &MapSettings, labels: Option<Arc<text_layout::TextLayout>>, maker: TileMaker) -> TileLoader {
+        let loading = &settings.tile_loading;
         let source = match &settings.tile_source {
-            TileArchiveLocation::Addresses { template, max_zoom } => TileSource::Addresses(TileAddresses::new(template.clone(), *max_zoom)),
-            TileArchiveLocation::Url(url) => TileSource::Archive(Box::new(Archive::new(Box::new(HttpRanges::new(url.clone()))))),
+            TileArchiveLocation::Addresses { template, max_zoom } => TileSource::Addresses(TileAddresses::new(template.clone(), *max_zoom, loading.request_headers.clone())),
+            TileArchiveLocation::Url(url) => TileSource::Archive(Box::new(Archive::new(Box::new(HttpRanges::new(url.clone(), loading.request_headers.clone()))))),
             TileArchiveLocation::File(path) => TileSource::Archive(Box::new(Archive::new(Box::new(FileRanges::new(path.clone()))))),
         };
         // Named by the source's identity alone: made without the network, read offline.
-        let cache = self.cache_dir.as_ref().and_then(|dir| DiskCache::open(dir, &source.identity(), DISK_CACHE_BYTES).map_err(|why| log::warn!("no tile cache in {}: {why}", dir.display())).ok());
+        let time_to_live = std::time::Duration::try_from_secs_f64(loading.disk_time_to_live).unwrap_or(std::time::Duration::MAX);
+        let cache = self.cache_dir.as_ref().filter(|_| loading.keeps_on_disk).and_then(|dir| DiskCache::open(dir, &source.identity(), loading.disk_bytes, time_to_live, loading.clears_disk_on_launch).map_err(|why| log::warn!("no tile cache in {}: {why}", dir.display())).ok());
         let overview = self.overview_archive.as_ref().filter(|_| settings.overview.is_enabled).map(|bytes| Archive::new(Box::new(MemoryRanges::new("overview", bytes.clone()))));
-        TileLoader::new(source, overview, cache, self.loader_threads.unwrap_or_else(TileLoader::default_threads), ParseSettings { style: settings.style.clone(), labels: settings.labels.clone(), trees_maximum_per_tile: 0 }, labels, maker)
+        TileLoader::new(source, overview, cache, self.loader_threads.unwrap_or_else(|| TileLoader::default_threads(loading.maximum_concurrent_loads)), ParseSettings { style: settings.style.clone(), labels: LabelSettings { is_enabled: true, ..settings.labels.clone() }, trees_maximum_per_tile: 0 }, labels, maker)
     }
 }
 
@@ -335,9 +334,12 @@ pub struct MapEngine {
     camera: CameraStateController,
     view: FrameView,
     settings: ViewSettings,
+    /// The labels' settings: whether they show is the engine's, the rest is what the tiles are parsed with.
+    label_settings: LabelSettings,
     /// The camera's settings, as the style file states them.
     camera_settings: CameraSettings,
     gestures: GestureSettings,
+    render_loop: RenderLoopSettings,
     /// Whether the text is drawn with the host's fonts, as the engine was made.
     draws_system_glyphs: bool,
     /// What the engine was made with (`MapSettings::smooths_edges`).
@@ -347,6 +349,8 @@ pub struct MapEngine {
     tile_source: (TileArchiveLocation, bool),
     /// How the far tiles' pictures are read, which the pipelines were made with.
     rasterization: crate::settings::RasterizationSettings,
+    /// How the tiles are fetched and kept, as the loader was made.
+    tile_loading: crate::settings::TileLoadingSettings,
     /// The drawable's size in device pixels.
     width: u32,
     height: u32,
@@ -523,12 +527,15 @@ impl MapEngine {
             camera,
             view: FrameView::new(),
             settings: view_settings(settings),
+            label_settings: settings.labels.clone(),
             camera_settings: settings.camera,
             gestures: settings.gestures,
+            render_loop: settings.render_loop,
             draws_system_glyphs,
             smooth_edges: settings.smooths_edges(),
             tile_source: (settings.tile_source.clone(), tiles.lays_overview(&settings.overview)),
             rasterization: settings.rasterization,
+            tile_loading: settings.tile_loading.clone(),
             width,
             height,
             pixels_per_point: pixels_per_point.max(0.1),
@@ -605,6 +612,7 @@ impl MapEngine {
             && settings.smooths_edges() == self.smooth_edges
             && settings.tile_source == self.tile_source.0
             && settings.rasterization == self.rasterization
+            && settings.tile_loading == self.tile_loading
             && tiles.lays_overview(&settings.overview) == self.tile_source.1
     }
 
@@ -636,6 +644,7 @@ impl MapEngine {
         self.pan_inertia.update_configuration(PanInertiaConfiguration::from_settings(&settings.camera));
         self.camera_settings = settings.camera;
         self.gestures = settings.gestures;
+        self.render_loop = settings.render_loop;
         self.motion = settings.camera_motion;
         self.pitch_follow.set_half_life(settings.camera_motion.pitch_follow);
         self.bearing_follow.set_half_life(settings.camera_motion.bearing_follow);
@@ -733,19 +742,27 @@ impl MapEngine {
         &self.style
     }
 
-    /// The labels from now on (the npm package's `labels`): whether the map
-    /// has them, their language and their fallback. They are baked into the
-    /// prepared tiles, so the tiles are parsed again; the ones on screen stay
-    /// until the new ones land, and the host draws frames while
-    /// `is_loading` says so. Labels off, the label subsystems stop at once.
-    /// Nothing happens when the settings are the ones the tiles have.
+    /// The labels from now on (the style file's `labels`): whether they
+    /// show, whether the tiles carry them, their language and their
+    /// fallback. Showing them or not applies at once and parses nothing:
+    /// off, the label subsystems are skipped. The rest is baked into the
+    /// prepared tiles, so the tiles are parsed again; the ones on screen
+    /// stay until the new ones land, and the host draws frames while
+    /// `is_loading` says so. Nothing happens when the settings are the
+    /// ones the tiles have.
     pub fn set_label_settings(&mut self, settings: LabelSettings) {
-        self.flat_tiles.set_label_settings(settings);
+        self.flat_tiles.set_label_settings(LabelSettings { is_enabled: true, ..settings.clone() });
+        self.label_settings = settings;
+    }
+
+    /// Whether the labels are drawn: shown, and in the tiles.
+    fn draws_labels(&self) -> bool {
+        self.label_settings.is_enabled && self.label_settings.is_prepared
     }
 
     /// The labels' settings.
     pub fn label_settings(&self) -> LabelSettings {
-        self.flat_tiles.label_settings()
+        self.label_settings.clone()
     }
 
     /// Draws the coverage over the map, each tile a square coloured by its zoom: the debug view of the tiles.
@@ -803,7 +820,7 @@ impl MapEngine {
     /// ground, or pins moving: an animation, which the host draws at every vsync until it
     /// ends (not a little later, as it waits on loading tiles).
     pub fn is_fading(&self) -> bool {
-        self.animated_zoom.is_settling() || self.pins.as_ref().is_some_and(PinsSubsystem::is_animating) || self.flat_tiles.is_rising() || (self.flat_tiles.label_settings().is_enabled && self.screen_labels.as_ref().is_some_and(ScreenLabelSubsystem::is_fading))
+        self.animated_zoom.is_settling() || self.pins.as_ref().is_some_and(PinsSubsystem::is_animating) || self.flat_tiles.is_rising() || (self.draws_labels() && self.screen_labels.as_ref().is_some_and(ScreenLabelSubsystem::is_fading))
     }
 
     /// The drawable changed its size, in device pixels.
@@ -1126,6 +1143,19 @@ impl MapEngine {
         self.set_pitch_target(base + tilt_drag_pitch_delta(translation_y, view_height, maximum_pitch, self.gestures.tilt_gesture_sensitivity), now);
     }
 
+    /// How often the host draws, as the style file states it.
+    pub fn render_loop_settings(&self) -> RenderLoopSettings {
+        self.render_loop
+    }
+
+    /// Whether the frames to come are the labels' fades alone, or the
+    /// buildings' rise, with the camera at rest: the host may draw them at
+    /// the fades' own rate (`RenderLoopSettings::label_fade_frames_per_second`).
+    /// The pins' moves and the zoom's settling want every frame.
+    pub fn is_fading_slowly(&self) -> bool {
+        self.is_fading() && !self.animated_zoom.is_settling() && !self.pins.as_ref().is_some_and(PinsSubsystem::is_animating) && !self.flat_tiles.is_rising()
+    }
+
     /// The gestures' settings, as the style file states them: what the host's gesture reading goes by.
     pub fn gesture_settings(&self) -> GestureSettings {
         self.gestures
@@ -1176,7 +1206,7 @@ impl MapEngine {
         let palette = self.palette.resolve_frame(self.camera.planning_zoom());
         let base_colors = FrameBaseColors::resolve(&self.base_colors, self.camera.planning_zoom());
         // Labels off, no label work at all: the tiles parsed again without them land in their time.
-        let labels_enabled = self.flat_tiles.label_settings().is_enabled;
+        let labels_enabled = self.label_settings.is_enabled && self.label_settings.is_prepared;
         // The road names hide behind the buildings from their zoom on, on the
         // flat map: the overlay tests them against the world's depth.
         let hides_road_names = labels_enabled

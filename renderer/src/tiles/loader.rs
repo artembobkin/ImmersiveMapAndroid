@@ -78,9 +78,15 @@ pub enum Outcome {
 /// baked into the prepared tiles, so a change parses them again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabelSettings {
-    /// Whether the map has labels at all: off, the parse lays no text out
-    /// and the label subsystems have nothing to place.
+    /// Whether the labels show (`labels.isEnabled`). Off, the label
+    /// subsystems are skipped, and the tiles keep their text: on again
+    /// shows it with nothing parsed. The loader's own copy is always on,
+    /// so the switch is no reason to parse a tile again.
     pub is_enabled: bool,
+    /// Whether the tiles carry their text at all (`labels.isPrepared`):
+    /// off, the parse lays no text out, which loads a tile for less, and
+    /// the map has no labels whatever `is_enabled` says.
+    pub is_prepared: bool,
     /// The language the names are shown in: the file's, or the system's
     /// where the file names none.
     pub language: LabelLanguage,
@@ -164,7 +170,7 @@ pub struct TileLoader {
 /// `buildingDeepestSourceZoom`). The trees stand from the buildings' zoom,
 /// as many a tile as the settings say.
 fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom: i32) -> TileMvtParser {
-    let text = text.filter(|_| settings.labels.is_enabled);
+    let text = text.filter(|_| settings.labels.is_prepared);
     let labels = text.is_some();
     let runtime = MapStyleRuntime::new(&AnyMapStyle::new(&settings.style));
     let coverage = text.map_or_else(|| GlyphCoverage::new([]), |text| text.source().glyph_coverage());
@@ -345,9 +351,9 @@ impl TileLoader {
         }
     }
 
-    /// The threads a device's loader runs on: one core is left to the render thread.
-    pub fn default_threads() -> usize {
-        std::thread::available_parallelism().map_or(2, |cores| cores.get().saturating_sub(1)).clamp(1, 4)
+    /// The threads a device's loader runs on, `most` at the most: one core is left to the render thread.
+    pub fn default_threads(most: usize) -> usize {
+        std::thread::available_parallelism().map_or(2, |cores| cores.get().saturating_sub(1)).clamp(1, most.max(1))
     }
 
     /// The tiles to load, most needed first. Replaces what was wanted
