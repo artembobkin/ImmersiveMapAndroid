@@ -73,6 +73,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             val map = rememberImmersiveMapState()
             var tiles by remember { mutableIntStateOf(0) }
+            var pending by remember { mutableIntStateOf(0) }
             var night by remember { mutableStateOf(false) }
             var labels by remember { mutableStateOf(true) }
             var smooth by remember { mutableStateOf(false) }
@@ -98,7 +99,7 @@ class MainActivity : ComponentActivity() {
                     ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).msaa(smooth).fxaa(fxaa).transparentSpace(clearSpace)
                 }
                 // A tap on a pin selects it, and one on the bare map lets it go and, with the pins on, drops a pin there.
-                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, onFrame = { tiles = it })
+                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)
@@ -111,7 +112,7 @@ class MainActivity : ComponentActivity() {
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text("$tiles tiles")
+                    Text(if (pending > 0) "$tiles tiles, $pending to come" else "$tiles tiles")
                     FilledTonalButton(onClick = { map.tiltBy(0.15) }) { Text("Tilt") }
                     FilledTonalButton(onClick = { map.tiltBy(-0.15) }) { Text("Level") }
                     FilledTonalButton(onClick = { map.setCameraPosition(40.7128, -74.0060, 14.0, 0.4, 1.0) }) { Text("New York") }

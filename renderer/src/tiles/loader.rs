@@ -428,6 +428,12 @@ impl TileLoader {
         self.shared.queue.lock().expect("not poisoned").taken.contains(&key(tile))
     }
 
+    /// How many tiles are wanted or on their way, and not in yet.
+    pub fn pending(&self) -> usize {
+        let queue = self.shared.queue.lock().expect("not poisoned");
+        queue.wanted.len() + queue.taken.len()
+    }
+
     /// Whether anything is wanted, on its way, or landed and not taken by
     /// `landed` yet: a host that draws again while this says so takes in
     /// every tile, the last one too.

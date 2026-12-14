@@ -907,6 +907,11 @@ impl FlatTilesSubsystem {
         self.retry.retry_network_failures_now()
     }
 
+    /// How many tiles the loader has yet to bring in.
+    pub fn pending(&self) -> usize {
+        self.loader.pending()
+    }
+
     /// Whether the loader has tiles to bring in: the host draws again when they land.
     pub fn is_loading(&self) -> bool {
         self.loader.is_busy()

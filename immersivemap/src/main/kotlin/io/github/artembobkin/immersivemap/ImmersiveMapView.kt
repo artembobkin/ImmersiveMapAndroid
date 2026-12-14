@@ -42,6 +42,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.nanoseconds
 
 /**
  * The map as a view. It owns a `Surface` the system composes on its own
@@ -62,6 +63,20 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /** Called on the main thread after a frame, with the number of tiles it drew. */
     var onFrame: ((tiles: Int) -> Unit)? = null
+
+    /**
+     * Called on the main thread once for every frame the map draws, after
+     * the frame's commands were handed to the GPU. Frames are drawn on
+     * demand, so a still map calls nothing.
+     */
+    @Volatile
+    var onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null
+
+    /** Frames drawn since the view was made. Render thread only. */
+    private var frameIndex = 0L
+
+    /** Called on the main thread with whether the settings hide the controls drawn over the map (`controls.isHidden`). */
+    internal var onControlsHidden: ((Boolean) -> Unit)? = null
 
     /**
      * Called on the main thread when the credits of the map's data change,
@@ -369,11 +384,19 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         frameRequested = false
+        val woke = System.nanoTime()
         engine?.let { engine ->
             // An animation moves the camera to the frame's time, and asks for the next frame while it goes on.
             val animating = engine.advanceAnimations(frameTimeNanos / NANOS_PER_SECOND)
             if (flightCompletion != null && !engine.isFlying() && !engine.isFollowingPath()) endFlight(landed = true)
             val tiles = engine.render()
+            onFrameRendered?.let { listener ->
+                // The frame shows at the refresh after the one that called for it.
+                val refresh = (NANOS_PER_SECOND / (display?.refreshRate?.takeIf { it > 0f } ?: DEFAULT_REFRESH_RATE)).toLong()
+                val frame = ImmersiveMapRenderedFrame(frameIndex, (System.nanoTime() - woke).nanoseconds, frameTimeNanos + refresh, tiles.coerceAtLeast(0), engine.pendingTileCount().toInt())
+                main.post { listener(frame) }
+            }
+            frameIndex += 1
             reportCamera(engine)
             onFrame?.let { listener -> main.post { listener(tiles) } }
             // A frame that changes no credit reads no words.
@@ -545,8 +568,11 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private fun readSettings(engine: ImmersiveMapEngine) {
         val gestures = engine.gestures()
         doubleTapZooms = gestures.isDoubleTapZoomEnabled
-        pitchZoneEnabled = gestures.isPitchZoneEnabled
-        zoomZoneEnabled = gestures.isZoomZoneEnabled
+        // Hidden controls keep their own settings: the zones come back as they were.
+        pitchZoneEnabled = gestures.isPitchZoneEnabled && !gestures.areControlsHidden
+        zoomZoneEnabled = gestures.isZoomZoneEnabled && !gestures.areControlsHidden
+        val hidden = gestures.areControlsHidden
+        main.post { onControlsHidden?.invoke(hidden) }
         val loop = engine.renderLoop()
         forcesFrames = loop.forceContinuousRendering
         fadeFrameDelayMillis = (MILLIS_PER_SECOND / loop.labelFadeFramesPerSecond.toInt().coerceAtLeast(1) - FADE_FRAME_MARGIN_MILLIS).coerceAtLeast(0L)
@@ -1049,6 +1075,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
         /** `VelocityTracker.computeCurrentVelocity`'s unit: per second. */
         private const val MILLIS_PER_SECOND = 1000
+        private const val DEFAULT_REFRESH_RATE = 60f
 
         /** How much sooner than the fades' interval their next frame is asked for: under a refresh of a 120 Hz screen. */
         const val FADE_FRAME_MARGIN_MILLIS = 4L

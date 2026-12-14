@@ -934,6 +934,11 @@ impl MapEngine {
         self.flat_tiles.is_loading()
     }
 
+    /// How many tiles the map asked for that are not in yet.
+    pub fn pending_tiles(&self) -> usize {
+        self.flat_tiles.pending()
+    }
+
     /// How long until a tile that could not be fetched may be asked for
     /// again, `None` with no tile waiting. The engine holds no timer: a
     /// host that draws on demand reads this after a frame that left

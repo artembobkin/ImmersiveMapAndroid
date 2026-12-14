@@ -42,6 +42,10 @@ pub struct GestureSettings {
     /// corner, the zoom in the trailing one.
     pub is_pitch_zone_enabled: bool,
     pub is_zoom_zone_enabled: bool,
+    /// Whether every control drawn over the map is hidden for a clean
+    /// frame (`controls.isHidden`): the camera's on-screen controls and
+    /// the drag zones, each keeping its own setting. The credits stay.
+    pub are_controls_hidden: bool,
     /// The levels of zoom a drag up the whole zoom zone gives (`camera.dragZoomFactor`).
     pub drag_zoom_factor: f64,
     /// How much a fast drag adds to them, by its speed in zone heights a
@@ -356,6 +360,13 @@ struct SettingsRepr {
     scene: SceneSettings,
     pins: PinSettings,
     attribution: AttributionRepr,
+    controls: ControlsRepr,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ControlsRepr {
+    is_hidden: bool,
 }
 
 #[derive(Deserialize)]
@@ -690,6 +701,7 @@ impl MapSettings {
                 is_double_tap_zoom_enabled: camera.is_double_tap_zoom_enabled,
                 is_pitch_zone_enabled: camera.control_zones.is_pitch_zone_enabled,
                 is_zoom_zone_enabled: camera.control_zones.is_zoom_zone_enabled,
+                are_controls_hidden: repr.controls.is_hidden,
                 drag_zoom_factor: camera.drag_zoom_factor,
                 drag_zoom_velocity_factor: camera.drag_zoom_velocity_factor,
                 drag_zoom_velocity_limit: camera.drag_zoom_velocity_limit,
@@ -947,6 +959,7 @@ mod tests {
         let rgba = r#"{"3":[0.1,0.2,0.3,1]}"#;
         let paths: &[(&str, &str)] = &[
             ("postProcessing.fxaaEnabled", "true"),
+            ("controls.isHidden", "true"),
             ("tiles.overview.source", r#"{"kind":"url","url":"https://example.org/overview.pmtiles"}"#),
             ("tiles.groundFlattening.isEnabled", "true"),
             ("tiles.groundFlattening.fromTileZoom", "14"),

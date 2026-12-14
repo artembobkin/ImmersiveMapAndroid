@@ -212,6 +212,8 @@ pub struct Gestures {
     pub is_double_tap_zoom_enabled: bool,
     pub is_pitch_zone_enabled: bool,
     pub is_zoom_zone_enabled: bool,
+    /// Whether the controls drawn over the map are hidden for a clean frame (`controls.isHidden`).
+    pub are_controls_hidden: bool,
 }
 
 /// The camera as a frame draws it (`ImmersiveMapCameraSnapshot`).
@@ -454,6 +456,11 @@ impl ImmersiveMapEngine {
                 -1
             }
         }
+    }
+
+    /// How many tiles the map asked for that are not in yet.
+    pub fn pending_tile_count(&self) -> u32 {
+        self.engine().pending_tiles() as u32
     }
 
     /// The credits of the map's data to show at the camera's zoom now, in
@@ -771,7 +778,7 @@ impl ImmersiveMapEngine {
     /// and whether the bottom corners are the pitch's and the zoom's drag zones.
     pub fn gestures(&self) -> Gestures {
         let settings = self.engine().gesture_settings();
-        Gestures { is_double_tap_zoom_enabled: settings.is_double_tap_zoom_enabled, is_pitch_zone_enabled: settings.is_pitch_zone_enabled, is_zoom_zone_enabled: settings.is_zoom_zone_enabled }
+        Gestures { is_double_tap_zoom_enabled: settings.is_double_tap_zoom_enabled, is_pitch_zone_enabled: settings.is_pitch_zone_enabled, is_zoom_zone_enabled: settings.is_zoom_zone_enabled, are_controls_hidden: settings.are_controls_hidden }
     }
 
     /// A drag in the zoom zone by a vertical distance in points at a velocity in points a second, in a zone `zone_height` points high: up zooms in.

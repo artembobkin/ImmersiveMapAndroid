@@ -14,6 +14,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import io.github.artembobkin.immersivemap.engine.AttributionBadge
+import kotlin.time.Duration
 
 /**
  * What an app holds to command a map it shows with [ImmersiveMap]. A command
@@ -96,6 +97,27 @@ class ImmersiveMapState internal constructor() {
 fun rememberImmersiveMapState(): ImmersiveMapState = remember { ImmersiveMapState() }
 
 /**
+ * One frame the map drew, handed to `onFrameRendered` after the frame's
+ * commands were given to the GPU: the GPU has not necessarily finished
+ * it, and [targetPresentationNanos] says when it is expected on the
+ * display, on the clock of `System.nanoTime()`. [cpuDuration] is the
+ * render thread's time from the frame's wakeup to that hand-over.
+ * [visibleTileCount] is the tiles the frame draws, zero before the first
+ * are asked for, and [pendingTileCount] those asked for and not in yet.
+ */
+data class ImmersiveMapRenderedFrame(
+    /** Counts the frames drawn since the map's view was made. */
+    val frameIndex: Long,
+    val cpuDuration: Duration,
+    val targetPresentationNanos: Long,
+    val visibleTileCount: Int,
+    val pendingTileCount: Int,
+) {
+    /** Whether anything the frame wants is still on its way. A frame with no tiles yet is not a drawn map either: check [visibleTileCount] too. */
+    val hasPendingWork: Boolean get() = pendingTileCount > 0
+}
+
+/**
  * The map, drawn by [settings], with its data's credits in a badge along
  * its edge, which opens the data's licence when tapped
  * ([ImmersiveMapSettings.attributionSettings]). Every setting of
@@ -121,6 +143,10 @@ fun rememberImmersiveMapState(): ImmersiveMapState = remember { ImmersiveMapStat
  * their own or beside a [camera] of the app's, which they then drive.
  * [cameraControlsMaximumPitch] is how far their pitch goes, in radians
  * from straight down, and null is the camera's own ceiling.
+ * [ImmersiveMapSettings.controlsHidden] hides them, and the drag zones,
+ * for a clean frame. [onFrameRendered] is called on the main thread once
+ * for every frame drawn, with what the frame still waits for: keep it to
+ * bookkeeping.
  */
 @Composable
 fun ImmersiveMap(
@@ -134,10 +160,12 @@ fun ImmersiveMap(
     cameraPosition: ImmersiveMapCameraPosition? = null,
     cameraControls: Boolean = false,
     cameraControlsMaximumPitch: Float? = null,
+    onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     var credits by remember { mutableStateOf(emptyList<String>()) }
     var badge by remember { mutableStateOf<AttributionBadge?>(null) }
+    var controlsHidden by remember { mutableStateOf(false) }
     // The controls need no controller of the app's: with none they drive one of the map's own.
     val ownCamera = remember { ImmersiveMapCameraController() }
     val camera = camera ?: ownCamera.takeIf { cameraControls }
@@ -149,6 +177,7 @@ fun ImmersiveMap(
                     view.settings = settings
                     cameraPosition?.let(view::jump)
                     view.onCredits = { credits = it }
+                    view.onControlsHidden = { controlsHidden = it }
                     view.onAttribution = {
                         badge = it
                         AttributionHiddenNotice.warnIfWarranted(it)
@@ -158,6 +187,7 @@ fun ImmersiveMap(
             },
             update = { view ->
                 view.onFrame = onFrame
+                view.onFrameRendered = onFrameRendered
                 view.onPinTap = onPinTap
                 view.pins = pins
                 view.cameraController = camera
@@ -171,7 +201,7 @@ fun ImmersiveMap(
             },
         )
         badge?.let { ImmersiveMapAttributionBadge(credits, it) }
-        if (cameraControls && camera != null) ImmersiveMapCameraControlsOverlay(camera, cameraControlsMaximumPitch)
+        if (cameraControls && camera != null && !controlsHidden) ImmersiveMapCameraControlsOverlay(camera, cameraControlsMaximumPitch)
     }
 }
 
@@ -188,8 +218,9 @@ fun ImmersiveMap(
     cameraPosition: ImmersiveMapCameraPosition? = null,
     cameraControls: Boolean = false,
     cameraControlsMaximumPitch: Float? = null,
+    onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) = ImmersiveMap(
     remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, camera, selection,
-    cameraPosition, cameraControls, cameraControlsMaximumPitch, onFrame,
+    cameraPosition, cameraControls, cameraControlsMaximumPitch, onFrameRendered, onFrame,
 )

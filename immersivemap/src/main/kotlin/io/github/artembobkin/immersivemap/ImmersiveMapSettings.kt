@@ -173,6 +173,22 @@ class ImmersiveMapSettings private constructor(
     fun noGlobeUprightPull() = changed("camera.globeUprightPull" to NULL).without("camera.globeUprightPull?.zoomRange", "camera.globeUprightPull?.halfLife")
 
     /**
+     * Hides every control drawn over the map at once, for a clean frame:
+     * the camera's on-screen controls and the drag zones. Each keeps its
+     * own setting, so `controlsHidden(false)` brings them back as they
+     * were. The credits stay, as the licence of the map's data requires.
+     */
+    fun controlsHidden(isHidden: Boolean = true) = changed("controls.isHidden" to isHidden.json())
+
+    /**
+     * How much of the disk the tiles kept there may take, in bytes, 2 GB
+     * in the engine's style files: [tileCache] with its other values left
+     * as they are. It decides how much of a place seen before comes back
+     * with no download.
+     */
+    fun preparedTileDiskCacheSize(bytes: Long) = changed("tiles.cache.preparedDiskCacheSizeInBytes" to bytes.coerceAtLeast(0).json())
+
+    /**
      * The drag zones in the bottom corners of the map that let one thumb
      * drive the camera: a vertical drag in the leading corner tilts it,
      * and one in the trailing corner zooms. Both are on in the engine's
