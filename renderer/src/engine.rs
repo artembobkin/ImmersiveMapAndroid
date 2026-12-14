@@ -558,6 +558,14 @@ impl MapEngine {
         MapEngine::offscreen_turned(width, height, Turn::None, tiles, settings)
     }
 
+    /// An engine that draws to a picture of `pixels_per_point` pixels a
+    /// point: a still of the map, its labels and pins at a screen's sizes.
+    pub fn offscreen_scaled(width: u32, height: u32, pixels_per_point: f64, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
+        let device = open_device(tiles)?;
+        let output = Output::picture(&device, width.max(1), height.max(1), Turn::None, settings.smooths_edges(), settings.fxaa_enabled)?;
+        MapEngine::new(device, output, pixels_per_point, tiles, settings)
+    }
+
     /// The same, with the map turned by `turn` in the picture, as a window's is for a phone held sideways.
     pub fn offscreen_turned(width: u32, height: u32, turn: Turn, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let device = open_device(tiles)?;

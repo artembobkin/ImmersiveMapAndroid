@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import android.util.Log
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,6 +32,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -57,6 +64,10 @@ import io.github.artembobkin.immersivemap.ImmersiveMapPin
 import io.github.artembobkin.immersivemap.ImmersiveMapPinsController
 import io.github.artembobkin.immersivemap.ImmersiveMapSelectionController
 import io.github.artembobkin.immersivemap.ImmersiveMapSettings
+import io.github.artembobkin.immersivemap.ImmersiveMapFrameFormat
+import io.github.artembobkin.immersivemap.ImmersiveMapStillCaptureException
+import io.github.artembobkin.immersivemap.ImmersiveMapStillConfiguration
+import io.github.artembobkin.immersivemap.ImmersiveMapStillRecorder
 import io.github.artembobkin.immersivemap.ImmersiveMapStyleFile
 import io.github.artembobkin.immersivemap.ImmersiveMapTileGridController
 import io.github.artembobkin.immersivemap.rememberImmersiveMapState
@@ -86,6 +97,10 @@ class MainActivity : ComponentActivity() {
             var notices by remember { mutableStateOf(false) }
             var controls by remember { mutableStateOf(false) }
             var sheet by remember { mutableStateOf(false) }
+            val scope = rememberCoroutineScope()
+            val context = LocalContext.current
+            val recorder = remember { ImmersiveMapStillRecorder(context) }
+            var still by remember { mutableStateOf<Bitmap?>(null) }
             val screen = LocalConfiguration.current
             val pins = remember { ImmersiveMapPinsController() }
             var pinned by remember { mutableStateOf(false) }
@@ -170,6 +185,18 @@ class MainActivity : ComponentActivity() {
                         camera.fly(position, ImmersiveMapCameraPadding(bottom = if (sheet) screen.screenHeightDp / 3.0 else 0.0))
                     }) { Text(if (sheet) "No sheet" else "Sheet") }
                     FilledTonalButton(onClick = { controls = !controls }) { Text(if (controls) "No controls" else "Controls") }
+                    // A picture of the place the camera is over, drawn with no view by an engine of its own.
+                    FilledTonalButton(onClick = {
+                        val position = camera.currentCameraPosition() ?: return@FilledTonalButton
+                        scope.launch {
+                            still = try {
+                                recorder.capture(settings, position, configuration = ImmersiveMapStillConfiguration(ImmersiveMapFrameFormat.instagramFeed))
+                            } catch (failure: ImmersiveMapStillCaptureException) {
+                                Log.e("ImmersiveMapDemo", "no still: ${failure.message}")
+                                null
+                            }
+                        }
+                    }) { Text(if (recorder.isCapturing) "..." else "Still") }
                     FilledTonalButton(onClick = { night = !night }) { Text(if (night) "Day" else "Night") }
                     FilledTonalButton(onClick = { smooth = !smooth }) { Text(if (smooth) "Sharp" else "Smooth") }
                     FilledTonalButton(onClick = {
@@ -186,6 +213,12 @@ class MainActivity : ComponentActivity() {
                     FilledTonalButton(onClick = { notices = true }) { Text("Notices") }
                 }
                 if (notices) Notices(onClose = { notices = false })
+                still?.let { picture ->
+                    Image(
+                        picture.asImageBitmap(), "A still of the map",
+                        Modifier.align(Alignment.Center).fillMaxWidth(0.8f).border(2.dp, Color.White).clickable { still = null },
+                    )
+                }
             }
         }
     }

@@ -373,7 +373,8 @@ struct Drawing {
     /// told from one that needs a new engine (`MapEngine::takes`).
     tiles: TileSettings,
     label_modifiers: LabelModifiers,
-    _window: NativeWindow,
+    /// The window the engine draws to, none for one that draws a picture.
+    _window: Option<NativeWindow>,
 }
 
 /// The settings of a style file's bytes, the names in `system_language` where the file names no language.
@@ -411,7 +412,28 @@ pub fn style_file_space_is_transparent(style_file: Vec<u8>) -> bool {
     MapSettings::from_style_file(&style_file, "en").is_ok_and(|settings| settings.scene.space.is_transparent)
 }
 
-/// The map's engine, drawing to one native window.
+/// What the app brings to an engine: where its tiles are kept, the
+/// overview, the labels' pictures and fonts, the tree's model.
+fn tile_settings(cache_dir: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, tree_model: Option<Vec<u8>>, settings: &MapSettings) -> TileSettings {
+    let mut tiles = TileSettings::new(Some(cache_dir.into()));
+    if let Some(archive) = overview_archive {
+        tiles = tiles.with_overview(Arc::from(archive));
+    }
+    if let Some(model) = tree_model {
+        tiles = tiles.with_tree_model(Arc::from(model));
+    }
+    tiles = tiles.with_system_fonts(Arc::new(Fonts(fonts)));
+    if let Some(poi_sprites) = labels.poi_sprites() {
+        // The baked atlases are read only for a file that draws its text from them.
+        let baked = matches!(tiles.glyph_choice(settings), GlyphChoice::Baked);
+        let atlas = |bytes: Option<Vec<u8>>| bytes.map(Arc::<[u8]>::from);
+        let (text_atlas, thin_text_atlas) = if baked { (atlas(labels.text_atlas()), atlas(labels.thin_text_atlas())) } else { (None, None) };
+        tiles = tiles.with_labels(LabelImages { text_atlas, thin_text_atlas, poi_sprites: Arc::from(poi_sprites) });
+    }
+    tiles
+}
+
+/// The map's engine, drawing to one native window, or to a picture of its own.
 #[derive(uniffi::Object)]
 pub struct ImmersiveMapEngine {
     drawing: Mutex<Drawing>,
@@ -450,27 +472,44 @@ impl ImmersiveMapEngine {
         // Before anything is made of the window: with no file there is nothing to draw by.
         let settings = settings_of(&style_file, &system_language)?;
         let (width, height) = (width.max(1) as u32, height.max(1) as u32);
-        let mut tiles = TileSettings::new(Some(cache_dir.into()));
-        if let Some(archive) = overview_archive {
-            tiles = tiles.with_overview(Arc::from(archive));
-        }
-        if let Some(model) = tree_model {
-            tiles = tiles.with_tree_model(Arc::from(model));
-        }
-        tiles = tiles.with_system_fonts(Arc::new(Fonts(fonts)));
-        if let Some(poi_sprites) = labels.poi_sprites() {
-            // The baked atlases are read only for a file that draws its text from them.
-            let baked = matches!(tiles.glyph_choice(&settings), GlyphChoice::Baked);
-            let atlas = |bytes: Option<Vec<u8>>| bytes.map(Arc::<[u8]>::from);
-            let (text_atlas, thin_text_atlas) = if baked { (atlas(labels.text_atlas()), atlas(labels.thin_text_atlas())) } else { (None, None) };
-            tiles = tiles.with_labels(LabelImages { text_atlas, thin_text_atlas, poi_sprites: Arc::from(poi_sprites) });
-        }
+        let tiles = tile_settings(cache_dir, overview_archive, labels.clone(), fonts, tree_model, &settings);
         // Safety: the window is kept beside the engine and dropped after it.
         let engine = unsafe { MapEngine::with_window(window.ptr().as_ptr().cast(), width, height, f64::from(density), &tiles, &settings) }.map_err(|error| failed(error.to_string()))?;
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: window }), labels }))
+        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: Some(window) }), labels }))
+    }
+
+    /// An engine with no window, drawing to a picture of its own of
+    /// `width` by `height` pixels at `density` pixels a point: a still of
+    /// the map (`read_pixels`). The rest is as an engine over a window
+    /// takes it, and the two share the tiles kept under `cache_dir`.
+    #[uniffi::constructor]
+    #[allow(clippy::too_many_arguments)]
+    pub fn offscreen(cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
+        init_logging();
+        let settings = settings_of(&style_file, &system_language)?;
+        let tiles = tile_settings(cache_dir, overview_archive, labels.clone(), fonts, tree_model, &settings);
+        let engine = MapEngine::offscreen_scaled(width.max(1) as u32, height.max(1) as u32, f64::from(density), &tiles, &settings).map_err(|error| {
+            log::error!("the engine could not be made: {error}");
+            MapEngineError::Creation { reason: error.to_string() }
+        })?;
+        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: None }), labels }))
+    }
+
+    /// Holds the frames' clock at `seconds`, or lets it run again with
+    /// none: a still's frames are drawn at times of its own choosing, the
+    /// last at one that does not depend on how long the tiles took.
+    pub fn set_frame_time(&self, seconds: Option<f64>) {
+        self.engine().set_frame_time(seconds);
+    }
+
+    /// The last frame of an engine with no window as RGBA rows, top
+    /// first. None for an engine over a window, and for a frame the GPU
+    /// did not give back.
+    pub fn read_pixels(&self) -> Option<Vec<u8>> {
+        self.engine().read_pixels()
     }
 
     pub fn resize(&self, width: i32, height: i32) {
