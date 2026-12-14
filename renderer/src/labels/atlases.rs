@@ -93,7 +93,8 @@ impl GlyphField {
     }
 }
 
-/// The label images on the GPU.
+/// The label images on the GPU: handles, whose clones are the same images.
+#[derive(Clone)]
 pub struct LabelAtlases {
     /// The bold text's atlas: the baked one, or the system's glyphs', which both weights share.
     pub text: Image,

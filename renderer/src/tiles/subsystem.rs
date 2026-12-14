@@ -509,7 +509,15 @@ impl FlatTilesSubsystem {
     /// (`map_assets::TREE_MODEL` as the host ships it; none without, or with
     /// a model that does not read).
     pub fn new(device: &Arc<Device>, pass: &FramePass, layouts: FlatTilesLayouts, loader: TileLoader, tree_model: Option<&[u8]>, settings: &crate::settings::MapSettings) -> Result<FlatTilesSubsystem, VulkanError> {
-        let pipelines = FlatTilePipelines::new(device, pass, layouts.tiles)?;
+        let tree_tile_layout = GroupLayout::new(device, "tree tile", &[Binding::MovingUniform])?;
+        // Beside the tiles' own, as the engine makes its parts.
+        let (pipelines, building_pipeline, tree_pipeline) = std::thread::scope(|scope| {
+            let building = scope.spawn(|| buildings::building_pipeline(device, pass, &layouts.buildings, &layouts.tiles.draws));
+            let tree = scope.spawn(|| trees::tree_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout));
+            let tiles = FlatTilePipelines::new(device, pass, layouts.tiles.clone());
+            (tiles, building.join().expect("the buildings' pipeline"), tree.join().expect("the trees' pipeline"))
+        });
+        let (pipelines, building_pipeline, tree_pipeline) = (pipelines?, building_pipeline?, tree_pipeline?);
         let camera_buffer = frame_uniform(device, "tile camera", pipelines::CAMERA_BYTES)?;
         let overview_fade_buffer = frame_uniform(device, "tile overview fade", pipelines::OVERVIEW_FADE_BYTES)?;
         let globe_buffer = frame_uniform(device, "globe", globe::GLOBE_FRAME_BYTES)?;
@@ -551,7 +559,6 @@ impl FlatTilesSubsystem {
         let (draws_buffer, draws_group) = draws_of(device, &pipelines.layouts.draws, 1024)?;
         // The buildings' frame: the tiles' camera and ground fog, a fog of
         // their own, the shadows as the ground has them, the trees' frame.
-        let building_pipeline = buildings::building_pipeline(device, pass, &layouts.buildings, &pipelines.layouts.draws)?;
         let building_fog_buffer = frame_uniform(device, "building fog", pipelines::GROUND_FOG_BYTES)?;
         let tree_frame_buffer = frame_uniform(device, "tree frame", buildings::TREE_FRAME_BYTES)?;
         let standing_group = Group::new(
@@ -571,8 +578,6 @@ impl FlatTilesSubsystem {
         let no_lifts = Buffer::with_contents(device, "no building lifts", vk::BufferUsageFlags::STORAGE_BUFFER, &[0; 4])?;
         let no_lift = zero_uniform(device, "no building lift", buildings::BUILDING_LIFT_UNIFORM_BYTES)?;
         let empty_lifts = Group::new(&layouts.buildings.lifts, "no building lifts", &[Resource::Buffer(&no_lifts), Resource::Buffer(&no_lift)])?;
-        let tree_tile_layout = GroupLayout::new(device, "tree tile", &[Binding::MovingUniform])?;
-        let tree_pipeline = trees::tree_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout)?;
         let tree_model = tree_model.and_then(|bytes| TreeModelMesh::new(device, bytes).map_err(|why| log::warn!("no trees: the tree model is malformed: {why}")).ok());
         let (tree_tiles, tree_tiles_group) = tree_tiles(device, &tree_tile_layout, 16)?;
         let mut subsystem = FlatTilesSubsystem {

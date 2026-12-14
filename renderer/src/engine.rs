@@ -357,6 +357,11 @@ fn open_device(tiles: &TileSettings) -> Result<Arc<Device>, EngineError> {
 
 /// What a frame draws before the subsystems add theirs: the plane, with
 /// nothing of the layers whose content is not ported yet.
+/// What a thread of its own made, or the panic it made it with.
+fn made<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 fn availability(surface: map_camera::SurfaceMode) -> RenderPassAvailability {
     let render_surface_mode = match surface {
         map_camera::SurfaceMode::Flat => RenderSurfaceMode::Flat,
@@ -400,7 +405,6 @@ impl MapEngine {
 
     fn new(device: Arc<Device>, output: Output, pixels_per_point: f64, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let pass = output.pass();
-        let tile_grid = TileGridSubsystem::new(&device, pass)?;
         // The atlas of the system's glyphs, when the file asks for them, the host brings its fonts and there are labels.
         let glyphs = tiles.glyph_choice(settings);
         let draws_system_glyphs = matches!(glyphs, GlyphChoice::System(_));
@@ -413,23 +417,32 @@ impl MapEngine {
         let text = label_atlases.as_ref().map(|_| system_glyphs.as_ref().map_or_else(text_layout::bundled, SystemGlyphAtlas::layout));
         let layouts = FlatTilesLayouts::new(&device)?;
         let loader = tiles.loader(settings, text, layouts.maker(&device));
-        let mut flat_tiles = FlatTilesSubsystem::new(&device, pass, layouts, loader, tiles.tree_model.as_deref(), settings)?;
-        let (mut surface_labels, mut screen_labels) = (None, None);
+        let scene = settings.scene.clone();
+        let sources = SharedLabelSources::default();
+        let building_rise = crate::tiles::buildings::SharedBuildingRise::default();
+        // Beside one another: with no file of pipelines yet, making them is the long part of the first launch.
+        let (tile_grid, starfield, horizon, screen_labels, flat_tiles) = std::thread::scope(|scope| {
+            let tile_grid = scope.spawn(|| TileGridSubsystem::new(&device, pass));
+            let starfield = scope.spawn(|| StarfieldSubsystem::new(&device, pass, &scene));
+            let horizon = scope.spawn(|| HorizonSubsystem::new(&device, pass, &scene, settings.presentation));
+            let labels = label_atlases.clone().map(|atlases| scope.spawn(|| ScreenLabelSubsystem::new(&device, pass, atlases, sources.clone(), building_rise.clone(), settings.label_base)));
+            let flat_tiles = FlatTilesSubsystem::new(&device, pass, layouts, loader, tiles.tree_model.as_deref(), settings);
+            (made(tile_grid), made(starfield), made(horizon), labels.map(made), flat_tiles)
+        });
+        let (tile_grid, starfield, horizon, mut screen_labels, mut flat_tiles) = (tile_grid?, starfield?, horizon?, screen_labels.transpose()?, flat_tiles?);
+        let mut surface_labels = None;
         if let Some(atlases) = label_atlases {
-            let sources = SharedLabelSources::default();
-            let building_rise = crate::tiles::buildings::SharedBuildingRise::default();
             flat_tiles.share_label_sources(sources.clone());
-            flat_tiles.share_building_rise(building_rise.clone());
+            flat_tiles.share_building_rise(building_rise);
             if let Some(atlas) = system_glyphs {
                 flat_tiles.use_system_glyphs(atlas);
             }
             let opacity = crate::tiles::loader::label_opacity(&settings.style);
-            surface_labels.insert(SurfaceLabelSubsystem::new(&device, pass, flat_tiles.frame_bindings(), &atlases, sources.clone())?).set_label_opacity(opacity.clone());
-            screen_labels.insert(ScreenLabelSubsystem::new(&device, pass, atlases, sources, building_rise, settings.label_base)?).set_label_opacity(opacity);
+            surface_labels.insert(SurfaceLabelSubsystem::new(&device, pass, flat_tiles.frame_bindings(), &atlases, sources)?).set_label_opacity(opacity.clone());
+            if let Some(labels) = &mut screen_labels {
+                labels.set_label_opacity(opacity);
+            }
         }
-        let scene = settings.scene.clone();
-        let starfield = StarfieldSubsystem::new(&device, pass, &scene)?;
-        let horizon = HorizonSubsystem::new(&device, pass, &scene, settings.presentation)?;
         // Every pipeline is made by now: the next launch takes them from the file.
         device.save_pipelines();
         let mut camera = CameraStateController::new(settings.camera);
