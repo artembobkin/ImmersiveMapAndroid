@@ -20,6 +20,8 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.VelocityTracker
+import io.github.artembobkin.immersivemap.engine.FlightAltitudeStyle
+import io.github.artembobkin.immersivemap.engine.FlightRouteStyle
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
 import java.io.IOException
@@ -105,6 +107,17 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             requestFrame()
         }
 
+    /** What moves the camera from the app's code, and hears where it stands. Main thread. */
+    var cameraController: ImmersiveMapCameraController? = null
+        set(value) {
+            if (field === value) return
+            field?.detach(this)
+            field = value
+            value?.attach(this)
+            render.post { reportedCamera = null }
+            requestFrame()
+        }
+
     /** Called on the main thread for a tap on a pin. */
     var onPinTap: ((ImmersiveMapPinTapEvent) -> Unit)? = null
 
@@ -145,6 +158,70 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         textSize = ERROR_TEXT_SIZE_POINTS * resources.displayMetrics.density
     }
 
+    /** What the flight the app asked for is to tell when it ends, null with no such flight. Render thread only. */
+    private var flightCompletion: ((Boolean) -> Unit)? = null
+
+    /** The camera's position as the controller last heard it. Render thread only. */
+    private var reportedCamera: List<Double>? = null
+
+    /** Ends the app's flight as landed or not, and tells it. Render thread. */
+    private fun endFlight(landed: Boolean) {
+        val completion = flightCompletion ?: return
+        flightCompletion = null
+        post { completion(landed) }
+    }
+
+    /** Tells the controller where the camera stands when a frame moved it. Render thread. */
+    private fun reportCamera(engine: ImmersiveMapEngine) {
+        val controller = cameraController ?: return
+        val now = engine.cameraPosition()
+        if (now == reportedCamera) return
+        reportedCamera = now
+        val position = ImmersiveMapCameraPosition(now[0], now[1], now[2], now[3].toFloat(), now[4].toFloat())
+        post { controller.moved(position) }
+    }
+
+    /** Puts the camera at a position at once: a flight ends unlanded. */
+    internal fun jump(position: ImmersiveMapCameraPosition) =
+        setCameraPosition(position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble())
+
+    /** Flies the camera to a position. With no engine yet the map starts there. */
+    internal fun fly(position: ImmersiveMapCameraPosition, options: ImmersiveMapCameraFlightOptions, completion: ((Boolean) -> Unit)?) {
+        val now = System.nanoTime() / NANOS_PER_SECOND
+        render.post {
+            endFlight(landed = false)
+            val engine = engine
+            val flies = engine?.flyTo(
+                position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble(),
+                options.duration.inWholeMilliseconds / 1000.0,
+                when (options.routeStyle) {
+                    ImmersiveMapCameraFlightRouteStyle.AUTOMATIC -> FlightRouteStyle.AUTOMATIC
+                    ImmersiveMapCameraFlightRouteStyle.MERCATOR_SHORTEST_PATH -> FlightRouteStyle.MERCATOR_SHORTEST_PATH
+                    ImmersiveMapCameraFlightRouteStyle.GREAT_CIRCLE -> FlightRouteStyle.GREAT_CIRCLE
+                },
+                when (options.altitudeStyle) {
+                    ImmersiveMapCameraFlightAltitudeStyle.DIRECT -> FlightAltitudeStyle.DIRECT
+                    ImmersiveMapCameraFlightAltitudeStyle.OVERVIEW_FIRST -> FlightAltitudeStyle.OVERVIEW_FIRST
+                },
+                now,
+            )
+            flightCompletion = completion
+            if (engine == null) pendingCamera = doubleArrayOf(position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble())
+            // The camera is there already, or will start there.
+            if (flies != true) endFlight(landed = true)
+        }
+        requestFrame()
+    }
+
+    /** Ends the app's flight where the camera is. */
+    internal fun cancelFlight() {
+        render.post {
+            if (flightCompletion == null) return@post
+            engine?.cancelAnimations()
+            endFlight(landed = false)
+        }
+    }
+
     /** The controller whose pins the engine has. Render thread only. */
     private var shownPins: ImmersiveMapPinsController? = null
 
@@ -178,7 +255,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         engine?.let { engine ->
             // An animation moves the camera to the frame's time, and asks for the next frame while it goes on.
             val animating = engine.advanceAnimations(frameTimeNanos / NANOS_PER_SECOND)
+            if (flightCompletion != null && !engine.isFlying()) endFlight(landed = true)
             val tiles = engine.render()
+            reportCamera(engine)
             onFrame?.let { listener -> post { listener(tiles) } }
             val now = engine.visibleCredits()
             if (now != credits) {
@@ -323,6 +402,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private fun destroyEngine() {
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         frameRequested = false
+        endFlight(landed = false)
         engine?.close()
         engine = null
     }
@@ -366,6 +446,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     fun setCameraPosition(latitude: Double, longitude: Double, zoom: Double, bearing: Double = 0.0, pitch: Double = 0.0) {
         val camera = doubleArrayOf(latitude, longitude, zoom, bearing, pitch)
         render.post {
+            endFlight(landed = false)
             val engine = engine
             if (engine == null) {
                 pendingCamera = camera
@@ -525,7 +606,11 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     override fun onTouchEvent(event: MotionEvent): Boolean {
         // A touch takes the camera from its animation, where it is.
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-            command { it.cancelAnimations() }
+            command {
+                it.cancelAnimations()
+                endFlight(landed = false)
+            }
+            cameraController?.onUserInteractionBegan?.invoke()
             velocity?.recycle()
             velocity = VelocityTracker.obtain()
             secondFingerSinceDown = false

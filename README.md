@@ -24,6 +24,7 @@ This is the start of the port. What works:
 - Smooth edges when the app asks (the `msaa()` modifier), as the other engines' `msaa`: the world is drawn with four samples a pixel, which never leave the GPU's tile memory. Off by default: the GPU works about a half more for it.
 - The settings set in code over a style file, by modifiers as the Swift engine's: `ImmersiveMapSettings(ImmersiveMapStyleFile.day).msaa().zoomRange(maximum = 18.0)`. There are modifiers for the camera's ranges, bounds and gestures, the globe, the tiles' source and depth, the overview, the labels, the sky, the fog, the sun, the buildings, the trees, the shadows, the far rings' pictures and the pins.
 - The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
+- The camera from the app's code, as the Swift engine's `ImmersiveMapCameraController`: `jump`, `fly` along the great circle or the plane's line, straight or up over the Earth first, with a completion that says whether it landed, `cancelFlight`, where the camera stands now and a callback when it moves or the user takes it.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 
 What is not there yet: the relief and its shadows, everything else the other ports draw.
@@ -93,6 +94,15 @@ val settings = ImmersiveMapSettings(ImmersiveMapStyleFile.night)
     .labelSettings(language = "ru")
     .trees(isEnabled = false)
 ImmersiveMap(settings, Modifier.fillMaxSize(), map)
+```
+
+The camera is moved through a controller the app holds:
+
+```kotlin
+val camera = remember { ImmersiveMapCameraController() }
+ImmersiveMap(settings, Modifier.fillMaxSize(), camera = camera)
+camera.fly(ImmersiveMapCameraPosition(48.8584, 2.2945, zoom = 15.5, pitch = 1.0f),
+    ImmersiveMapCameraFlightOptions(4.seconds, altitudeStyle = ImmersiveMapCameraFlightAltitudeStyle.OVERVIEW_FIRST)) { landed -> }
 ```
 
 Pins are kept by a controller the app holds, and changed through it from any thread:

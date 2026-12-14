@@ -129,6 +129,32 @@ fn a_two_finger_drag_down_tilts_and_up_levels() {
 }
 
 #[test]
+fn the_camera_flies_to_a_position_the_app_names() {
+    use map_renderer::{FlightAltitude, FlightRoute};
+    let Some(mut engine) = engine() else { return };
+    engine.set_camera_position(48.8584, 2.2945, 13.0, 0.3, 0.6).expect("Paris");
+    let target = engine.camera_state();
+    engine.set_camera_position(55.751244, 37.618423, 12.0, 0.0, 0.0).expect("the start");
+    let start = engine.camera_state();
+
+    assert!(engine.fly_to(48.8584, 2.2945, 13.0, 0.3, 0.6, 2.0, None, FlightAltitude::OverviewFirst, 0.0).expect("a flight"));
+    assert!(engine.is_flying());
+    assert_eq!(engine.camera_state(), start, "the flight starts where the camera is");
+    assert!(engine.advance_animations(1.0), "half way it goes on");
+    let half = engine.camera_state();
+    assert!(half.zoom < start.zoom.min(target.zoom), "half way the camera is above both ends: {}", half.zoom);
+    validated_frame(&mut engine);
+    assert!(!engine.advance_animations(2.0), "it lands at its duration");
+    assert!(!engine.is_flying());
+    assert_eq!(engine.camera_state(), target);
+
+    // To where the camera is nothing flies, and a position it cannot take is refused with the camera left alone.
+    assert!(!engine.fly_to(48.8584, 2.2945, 13.0, 0.3, 0.6, 2.0, Some(FlightRoute::GreatCircle), FlightAltitude::Direct, 3.0).expect("no flight"));
+    assert!(engine.fly_to(f64::NAN, 0.0, 3.0, 0.0, 0.0, 2.0, None, FlightAltitude::Direct, 3.0).is_err());
+    assert_eq!(engine.camera_state(), target);
+}
+
+#[test]
 fn a_double_tap_flies_one_level_in_toward_the_point() {
     use map_renderer::engine::{DOUBLE_TAP_FLIGHT_DURATION, DOUBLE_TAP_ZOOM_DELTA};
     let Some(mut engine) = engine() else { return };

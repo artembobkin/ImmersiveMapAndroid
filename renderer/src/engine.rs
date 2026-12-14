@@ -351,6 +351,8 @@ pub struct MapEngine {
     pixels_per_point: f64,
     /// The camera's animation, the double tap's flight.
     flight: CameraFlightAnimator,
+    /// Where a flight the app asked for lands, to the last bit: the flight's own last step is near it.
+    flight_landing: Option<CameraState>,
     /// The globe's turn on after a fling (`end_pan_with_velocity`).
     pan_inertia: PanInertia,
     /// The credits of the map's data (`TileSettings::resolved_attribution`).
@@ -516,6 +518,7 @@ impl MapEngine {
             height,
             pixels_per_point: pixels_per_point.max(0.1),
             flight: CameraFlightAnimator::default(),
+            flight_landing: None,
             pan_inertia: PanInertia::new(PanInertiaConfiguration::from_settings(&settings.camera)),
             attribution: tiles.resolved_attribution(&settings.overview),
         })
@@ -871,7 +874,35 @@ impl MapEngine {
         self.zoom_about(DOUBLE_TAP_ZOOM_DELTA.exp2(), x, y);
         let target = self.camera.camera_state();
         self.camera.set_camera_state(start);
+        self.flight_landing = None;
         self.flight.start(start, target, DOUBLE_TAP_FLIGHT_DURATION, FlightRoute::MercatorShortestPath, FlightAltitude::Direct, now)
+    }
+
+    /// A flight of the camera to a latitude and longitude in degrees, the
+    /// bearing and the pitch in radians, over `duration` seconds from
+    /// `now`, in seconds on the clock `advance_animations` is given. With
+    /// no `route` the flight takes the great circle on the globe, and
+    /// where it starts or lands below the zoom the globe unrolls at, and
+    /// the straight line of the plane otherwise. False when the camera is
+    /// there already: nothing flies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fly_to(&mut self, latitude: f64, longitude: f64, zoom: f64, bearing: f64, pitch: f64, duration: f64, route: Option<FlightRoute>, altitude: FlightAltitude, now: f64) -> Result<bool, EngineError> {
+        self.cancel_animations();
+        let start = self.camera.camera_state();
+        let was_spherical = self.is_spherical();
+        // Where the camera would stand, within its ranges and bounds.
+        self.camera.set_camera_position(latitude, longitude, zoom, bearing, pitch).map_err(EngineError::Camera)?;
+        let target = self.camera.camera_state();
+        self.camera.set_camera_state(start);
+        let route = route.unwrap_or(if was_spherical || start.zoom.min(target.zoom) < self.settings.presentation.automatic_transition_start_zoom { FlightRoute::GreatCircle } else { FlightRoute::MercatorShortestPath });
+        let flies = self.flight.start(start, target, duration, route, altitude, now);
+        self.flight_landing = flies.then_some(target);
+        Ok(flies)
+    }
+
+    /// Whether the camera is in a flight: one that is no longer has landed, or was stopped.
+    pub fn is_flying(&self) -> bool {
+        self.flight.is_active()
     }
 
     /// Moves the camera's animations, the pan inertia and the double tap's
@@ -892,7 +923,8 @@ impl MapEngine {
             }
         }
         if let Some(step) = self.flight.advance(now) {
-            self.camera.set_camera_state(step.camera_state);
+            let landing = if step.did_finish { self.flight_landing.take() } else { None };
+            self.camera.set_camera_state(landing.unwrap_or(step.camera_state));
             goes_on |= !step.did_finish;
         }
         goes_on
@@ -901,6 +933,7 @@ impl MapEngine {
     /// Stops the camera's animations where they are: a gesture takes the camera.
     pub fn cancel_animations(&mut self) {
         self.flight.cancel();
+        self.flight_landing = None;
         self.pan_inertia.cancel();
     }
 

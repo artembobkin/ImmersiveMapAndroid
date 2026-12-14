@@ -21,7 +21,7 @@ use jni::sys::jlong;
 use map_renderer::labels::atlases::LabelImages;
 use map_renderer::pins::{Pin, PinImages};
 use map_renderer::settings::PinShape;
-use map_renderer::{GlyphChoice, GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
+use map_renderer::{FlightAltitude, FlightRoute, GlyphChoice, GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
 use ndk::native_window::NativeWindow;
 
 fn init_logging() {
@@ -169,6 +169,23 @@ impl PinImages for PinPictures {
     fn shape_coverage(&self, shape: &PinShape, side: u32, margin: f64) -> Option<Vec<u8>> {
         self.0.shape_coverage(shape.paths.clone(), shape.mask_url.clone(), side, margin)
     }
+}
+
+/// The line a flight of the camera takes over the Earth.
+#[derive(uniffi::Enum)]
+pub enum FlightRouteStyle {
+    /// The great circle on the globe and where the flight starts or lands on it, the plane's straight line otherwise.
+    Automatic,
+    MercatorShortestPath,
+    GreatCircle,
+}
+
+/// How a flight's zoom goes from the start's to the target's.
+#[derive(uniffi::Enum)]
+pub enum FlightAltitudeStyle {
+    Direct,
+    /// Up first, the farther the higher, most of the way from above, then down to the target.
+    OverviewFirst,
 }
 
 /// A pin of the app's (the Kotlin `ImmersiveMapPin`, the core's `Pin`).
@@ -389,7 +406,34 @@ impl ImmersiveMapEngine {
         self.engine().double_tap_zoom(x, y, now);
     }
 
-    /// Moves the camera's animations, the fling's inertia and the double tap's flight, to `now`, seconds. True while one goes on.
+    /// A flight of the camera to a latitude and longitude in degrees, the
+    /// bearing and the pitch in radians, over `duration` seconds from
+    /// `now`, seconds on the clock of `advance_animations`. True when the
+    /// camera flies: false when it is there already, and for a position
+    /// it cannot take.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fly_to(&self, latitude: f64, longitude: f64, zoom: f64, bearing: f64, pitch: f64, duration: f64, route: FlightRouteStyle, altitude: FlightAltitudeStyle, now: f64) -> bool {
+        let route = match route {
+            FlightRouteStyle::Automatic => None,
+            FlightRouteStyle::MercatorShortestPath => Some(FlightRoute::MercatorShortestPath),
+            FlightRouteStyle::GreatCircle => Some(FlightRoute::GreatCircle),
+        };
+        let altitude = match altitude {
+            FlightAltitudeStyle::Direct => FlightAltitude::Direct,
+            FlightAltitudeStyle::OverviewFirst => FlightAltitude::OverviewFirst,
+        };
+        self.engine().fly_to(latitude, longitude, zoom, bearing, pitch, duration, route, altitude, now).unwrap_or_else(|why| {
+            log::warn!("the camera did not fly: {why}");
+            false
+        })
+    }
+
+    /// Whether the camera is in a flight.
+    pub fn is_flying(&self) -> bool {
+        self.engine().is_flying()
+    }
+
+    /// Moves the camera's animations, the fling's inertia and the flights, to `now`, seconds. True while one goes on.
     pub fn advance_animations(&self, now: f64) -> bool {
         self.engine().advance_animations(now)
     }

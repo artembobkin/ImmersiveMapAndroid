@@ -39,6 +39,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
 import io.github.artembobkin.immersivemap.GeoCoordinate
 import io.github.artembobkin.immersivemap.ImmersiveMap
+import io.github.artembobkin.immersivemap.ImmersiveMapCameraController
+import io.github.artembobkin.immersivemap.ImmersiveMapCameraFlightAltitudeStyle
+import io.github.artembobkin.immersivemap.ImmersiveMapCameraFlightOptions
+import io.github.artembobkin.immersivemap.ImmersiveMapCameraPosition
 import io.github.artembobkin.immersivemap.ImmersiveMapNotices
 import io.github.artembobkin.immersivemap.ImmersiveMapPin
 import io.github.artembobkin.immersivemap.ImmersiveMapPinsController
@@ -46,11 +50,12 @@ import io.github.artembobkin.immersivemap.ImmersiveMapSettings
 import io.github.artembobkin.immersivemap.ImmersiveMapStyleFile
 import io.github.artembobkin.immersivemap.rememberImmersiveMapState
 import kotlin.random.Random
+import kotlin.time.Duration.Companion.seconds
 import android.graphics.Color as AndroidColor
 
 /**
  * The app the work in progress is run in: the map full screen, with the
- * frame's tile count, the tilt, New York, the globe, night or day, the
+ * frame's tile count, the tilt, New York, the globe, a flight to Paris, night or day, the
  * labels on or off, the edges smooth or not, pins or none, and the open
  * source notices over it.
  */
@@ -66,13 +71,14 @@ class MainActivity : ComponentActivity() {
             var smooth by remember { mutableStateOf(false) }
             var notices by remember { mutableStateOf(false) }
             val pins = remember { ImmersiveMapPinsController() }
+            val camera = remember { ImmersiveMapCameraController() }
             var pinned by remember { mutableStateOf(false) }
             Box(Modifier.fillMaxSize()) {
                 // The map is drawn by a style file, the day's or the night's the library ships,
                 // with what the buttons set over it.
                 val settings = remember(night, smooth) { ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).msaa(smooth) }
                 // A tap on a pin selects it, or lets it go.
-                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, onPinTap = { tap -> pins.update(tap.pin.id, isSelected = !tap.pin.isSelected) }, onFrame = { tiles = it })
+                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, onPinTap = { tap -> pins.update(tap.pin.id, isSelected = !tap.pin.isSelected) }, camera = camera, onFrame = { tiles = it })
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)
@@ -90,6 +96,10 @@ class MainActivity : ComponentActivity() {
                     FilledTonalButton(onClick = { map.tiltBy(-0.15) }) { Text("Level") }
                     FilledTonalButton(onClick = { map.setCameraPosition(40.7128, -74.0060, 14.0, 0.4, 1.0) }) { Text("New York") }
                     FilledTonalButton(onClick = { map.setCameraPosition(48.0, 10.0, 2.0) }) { Text("Globe") }
+                    // Up over the Earth and down to the Eiffel Tower.
+                    FilledTonalButton(onClick = {
+                        camera.fly(ImmersiveMapCameraPosition(48.8584, 2.2945, zoom = 15.5, bearing = -0.5f, pitch = 1.0f), ImmersiveMapCameraFlightOptions(4.seconds, altitudeStyle = ImmersiveMapCameraFlightAltitudeStyle.OVERVIEW_FIRST))
+                    }) { Text("Fly to Paris") }
                     FilledTonalButton(onClick = { night = !night }) { Text(if (night) "Day" else "Night") }
                     FilledTonalButton(onClick = { smooth = !smooth }) { Text(if (smooth) "Sharp" else "Smooth") }
                     FilledTonalButton(onClick = {

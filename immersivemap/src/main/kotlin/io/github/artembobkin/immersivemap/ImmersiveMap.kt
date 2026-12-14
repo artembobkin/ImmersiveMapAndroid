@@ -131,7 +131,8 @@ private const val CREDIT_SEPARATOR = " · "
  * frames are drawn on demand, so it is quiet while nothing moves.
  *
  * [pins] are the pins the map shows, changed through their controller, and
- * [onPinTap] is called for a tap on one.
+ * [onPinTap] is called for a tap on one. [camera] moves the camera from
+ * the app's code, flights among its moves, and hears where it stands.
  */
 @Composable
 fun ImmersiveMap(
@@ -140,6 +141,7 @@ fun ImmersiveMap(
     state: ImmersiveMapState = rememberImmersiveMapState(),
     pins: ImmersiveMapPinsController? = null,
     onPinTap: ((ImmersiveMapPinTapEvent) -> Unit)? = null,
+    camera: ImmersiveMapCameraController? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
@@ -158,9 +160,13 @@ fun ImmersiveMap(
                 view.onFrame = onFrame
                 view.onPinTap = onPinTap
                 view.pins = pins
+                view.cameraController = camera
                 view.settings = settings
             },
-            onRelease = { state.detach() },
+            onRelease = { view ->
+                state.detach()
+                view.cameraController = null
+            },
         )
         if (credits.isNotEmpty()) BasicText(
             credits.joinToString(CREDIT_SEPARATOR),
@@ -183,5 +189,6 @@ fun ImmersiveMap(
     state: ImmersiveMapState = rememberImmersiveMapState(),
     pins: ImmersiveMapPinsController? = null,
     onPinTap: ((ImmersiveMapPinTapEvent) -> Unit)? = null,
+    camera: ImmersiveMapCameraController? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
-) = ImmersiveMap(remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, onFrame)
+) = ImmersiveMap(remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, camera, onFrame)
