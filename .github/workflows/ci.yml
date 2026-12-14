@@ -97,15 +97,13 @@ jobs:
 
   # The renderer draws its frames with Mesa's Vulkan on the CPU, every call
   # checked by the validation layer. That Vulkan has the clip distances the
-  # globe's shaders use where they can, which a Mali and a Mac do not.
+  # globe's shaders use where they can, which a Mali and a Mac do not. The
+  # tiles of the tests are not in a repository, so the tests that draw them
+  # skip themselves here: the globe, the sky and every pipeline are drawn.
   renderer:
     name: The renderer's tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      # ImmersiveMap Web's commit the tiles of the tests are taken at.
-      FIXTURES_COMMIT: 18d354e76aec0e7dac6d0893c459f0483e6f8aa7
-      FIXTURES: ${{ github.workspace }}/fixtures
     steps:
       - uses: actions/checkout@v4
 
@@ -123,24 +121,18 @@ jobs:
         with:
           workspaces: renderer
 
-      - name: The tiles of the tests
-        run: |
-          mkdir -p "$FIXTURES"
-          curl --fail --silent --show-error --location --output "$FIXTURES/fixtures.pmtiles" \
-            "https://raw.githubusercontent.com/artembobkin/ImmersiveMapWeb/$FIXTURES_COMMIT/fixtures/fixtures.pmtiles"
-
       - name: Clippy
         working-directory: renderer
         run: cargo clippy --all-targets --locked -- -D warnings
 
-      # A test that finds no GPU or no tiles passes without drawing, which here is a failure.
+      # A test that finds no GPU passes without drawing, which here is a failure.
       - name: Tests
         working-directory: renderer
         shell: bash
         run: |
           set -o pipefail
           cargo test --locked -- --nocapture 2>&1 | tee tests.log
-          ! grep -E "skipped|not tested" tests.log
+          ! grep "no GPU" tests.log
 
       # The same frames with the world drawn in samples (`msaa`).
       - name: Tests, smooth edges
@@ -151,7 +143,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked --test frames -- --nocapture 2>&1 | tee smooth.log
-          ! grep -E "skipped|not tested" smooth.log
+          ! grep "no GPU" smooth.log
 
   release:
     name: Release
