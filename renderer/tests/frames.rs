@@ -1571,3 +1571,33 @@ fn the_deepest_tiles_ground_is_one_layer() {
     let differing = flat.as_chunks::<4>().0.iter().zip(stacked.as_chunks::<4>().0).filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 24)).count();
     assert!(differing < 1080 * 1920 / 50, "the ground is the same either way: {differing} pixels differ");
 }
+
+#[test]
+fn the_camera_travels_along_a_path() {
+    use map_renderer::camera_follow::{FollowBearing, FollowOptions, PathCurve};
+    let Some(mut engine) = engine() else { return };
+    engine.set_camera_position(55.75, 37.60, 14.0, 0.0, 0.0).expect("the start");
+    // East along a street of the city, the course up the screen, the zoom eased in.
+    let path = [[55.75, 37.60], [55.75, 37.64]];
+    let options = FollowOptions { zoom: Some(15.0), pitch: None, bearing: FollowBearing::Course, smoothing_half_life: 0.0 };
+    assert!(!engine.follow_path(&[[55.75, 37.60]], 2.0, PathCurve::Linear, options, 10.0), "a path of one place goes nowhere");
+    assert!(engine.follow_path(&path, 2.0, PathCurve::Linear, options, 10.0));
+    assert!(engine.is_following_path());
+    assert!(engine.advance_animations(11.0), "the travel goes on");
+    let middle = engine.camera_position();
+    assert!((middle[1] - 37.62).abs() < 1e-6 && (middle[0] - 55.75).abs() < 1e-3, "{middle:?}");
+    assert!((middle[3] + std::f64::consts::FRAC_PI_2).abs() < 1e-2, "east is up the screen: {}", middle[3]);
+    validated_frame(&mut engine);
+    engine.advance_animations(12.5);
+    assert!(!engine.is_following_path(), "the travel ran out");
+    let end = engine.camera_position();
+    assert!((end[1] - 37.64).abs() < 1e-6 && (end[2] - 15.0).abs() < 1e-9, "{end:?}");
+    // A gesture takes the camera from the travel.
+    assert!(engine.follow_path(&path, 2.0, PathCurve::EaseOut, options, 20.0));
+    engine.cancel_animations();
+    assert!(!engine.is_following_path());
+    // A travel of no duration is at the path's end at once.
+    engine.set_camera_position(55.75, 37.60, 14.0, 0.0, 0.0).expect("the start");
+    assert!(engine.follow_path(&path, 0.0, PathCurve::Linear, options, 30.0));
+    assert!(!engine.is_following_path() && (engine.camera_position()[1] - 37.64).abs() < 1e-6);
+}

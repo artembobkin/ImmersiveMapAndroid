@@ -37,14 +37,19 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import io.github.artembobkin.immersivemap.GeoCoordinate
 import io.github.artembobkin.immersivemap.ImmersiveMap
 import io.github.artembobkin.immersivemap.ImmersiveMapCameraController
 import io.github.artembobkin.immersivemap.ImmersiveMapCameraFlightAltitudeStyle
 import io.github.artembobkin.immersivemap.ImmersiveMapCameraFlightOptions
+import io.github.artembobkin.immersivemap.ImmersiveMapCameraFollowOptions
+import io.github.artembobkin.immersivemap.ImmersiveMapCameraPadding
 import io.github.artembobkin.immersivemap.ImmersiveMapCameraPosition
+import io.github.artembobkin.immersivemap.ImmersiveMapGeoPath
 import io.github.artembobkin.immersivemap.ImmersiveMapNotices
+import io.github.artembobkin.immersivemap.ImmersiveMapPathAnimationCurve
 import io.github.artembobkin.immersivemap.ImmersiveMapPin
 import io.github.artembobkin.immersivemap.ImmersiveMapPinsController
 import io.github.artembobkin.immersivemap.ImmersiveMapSelectionController
@@ -74,6 +79,8 @@ class MainActivity : ComponentActivity() {
             var clearSpace by remember { mutableStateOf(false) }
             var fxaa by remember { mutableStateOf(false) }
             var notices by remember { mutableStateOf(false) }
+            var controls by remember { mutableStateOf(false) }
+            val screen = LocalConfiguration.current
             val pins = remember { ImmersiveMapPinsController() }
             var pinned by remember { mutableStateOf(false) }
             val camera = remember { ImmersiveMapCameraController() }
@@ -91,7 +98,7 @@ class MainActivity : ComponentActivity() {
                     ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).msaa(smooth).fxaa(fxaa).transparentSpace(clearSpace)
                 }
                 // A tap on a pin selects it, and one on the bare map lets it go and, with the pins on, drops a pin there.
-                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, onFrame = { tiles = it })
+                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, onFrame = { tiles = it })
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)
@@ -113,6 +120,25 @@ class MainActivity : ComponentActivity() {
                     FilledTonalButton(onClick = {
                         camera.fly(ImmersiveMapCameraPosition(48.8584, 2.2945, zoom = 15.5, bearing = -0.5f, pitch = 1.0f), ImmersiveMapCameraFlightOptions(4.seconds, altitudeStyle = ImmersiveMapCameraFlightAltitudeStyle.OVERVIEW_FIRST))
                     }) { Text("Fly to Paris") }
+                    // Along the Seine from the tower to the cathedral, the river's course up the screen.
+                    FilledTonalButton(onClick = {
+                        val seine = listOf(
+                            GeoCoordinate(48.8600, 2.2920), GeoCoordinate(48.8632, 2.3020), GeoCoordinate(48.8635, 2.3190),
+                            GeoCoordinate(48.8600, 2.3330), GeoCoordinate(48.8570, 2.3420), GeoCoordinate(48.8530, 2.3500),
+                        )
+                        camera.jump(ImmersiveMapCameraPosition(48.8600, 2.2920, zoom = 15.0))
+                        camera.follow(ImmersiveMapGeoPath(seine), 14.seconds, ImmersiveMapPathAnimationCurve.LINEAR, ImmersiveMapCameraFollowOptions(zoom = 16.0, pitch = 1.0f))
+                    }) { Text("Route") }
+                    // Manhattan in the view, between the bars at its top and its bottom.
+                    FilledTonalButton(onClick = {
+                        val scale = camera.currentCameraSnapshot()?.globeRadiusScale ?: return@FilledTonalButton
+                        ImmersiveMapCameraPosition.fitting(
+                            GeoCoordinate(40.700, -74.020), GeoCoordinate(40.880, -73.907),
+                            screen.screenWidthDp.toDouble(), screen.screenHeightDp.toDouble(),
+                            ImmersiveMapCameraPadding(top = 40.0, bottom = 96.0), globeRadiusScale = scale,
+                        )?.let(camera::fly)
+                    }) { Text("Fit") }
+                    FilledTonalButton(onClick = { controls = !controls }) { Text(if (controls) "No controls" else "Controls") }
                     FilledTonalButton(onClick = { night = !night }) { Text(if (night) "Day" else "Night") }
                     FilledTonalButton(onClick = { smooth = !smooth }) { Text(if (smooth) "Sharp" else "Smooth") }
                     FilledTonalButton(onClick = {

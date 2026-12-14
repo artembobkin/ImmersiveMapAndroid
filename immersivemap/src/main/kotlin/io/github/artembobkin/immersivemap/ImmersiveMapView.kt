@@ -29,7 +29,10 @@ import io.github.artembobkin.immersivemap.engine.AttributionBadge
 import io.github.artembobkin.immersivemap.engine.FlightAltitudeStyle
 import io.github.artembobkin.immersivemap.engine.FlightRouteStyle
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
+import io.github.artembobkin.immersivemap.engine.CameraSnapshot
 import io.github.artembobkin.immersivemap.engine.MapEngineException
+import io.github.artembobkin.immersivemap.engine.PathFollowBearing
+import io.github.artembobkin.immersivemap.engine.PathFollowOptions
 import io.github.artembobkin.immersivemap.engine.styleFileSpaceIsTransparent
 import java.io.IOException
 import java.util.Locale
@@ -38,6 +41,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.time.Duration
 
 /**
  * The map as a view. It owns a `Surface` the system composes on its own
@@ -231,11 +235,11 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         textSize = ERROR_TEXT_SIZE_POINTS * resources.displayMetrics.density
     }
 
-    /** What the flight the app asked for is to tell when it ends, null with no such flight. Render thread only. */
+    /** What the flight, or the travel along a path, the app asked for is to tell when it ends, null with neither. Render thread only. */
     private var flightCompletion: ((Boolean) -> Unit)? = null
 
-    /** The camera's position as the controller last heard it. Render thread only. */
-    private var reportedCamera: List<Double>? = null
+    /** The camera as the controller last heard it. Render thread only. */
+    private var reportedCamera: CameraSnapshot? = null
 
     /** Ends the app's flight as landed or not, and tells it. Render thread. */
     private fun endFlight(landed: Boolean) {
@@ -247,11 +251,17 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Tells the controller where the camera stands when a frame moved it. Render thread. */
     private fun reportCamera(engine: ImmersiveMapEngine) {
         val controller = cameraController ?: return
-        val now = engine.cameraPosition()
+        val now = engine.cameraSnapshot()
         if (now == reportedCamera) return
         reportedCamera = now
-        val position = ImmersiveMapCameraPosition(now[0], now[1], now[2], now[3].toFloat(), now[4].toFloat())
-        main.post { controller.moved(position) }
+        val at = now.position
+        // The engine's points are the view's dp.
+        val snapshot = ImmersiveMapCameraSnapshot(
+            ImmersiveMapCameraPosition(at[0], at[1], at[2], at[3].toFloat(), at[4].toFloat()),
+            now.maximumAbsoluteBearing.toFloat(), now.minimumPitch.toFloat(), now.maximumPitch.toFloat(),
+            now.isSpherical, now.metersPerPoint, now.globeRadiusScale,
+        )
+        main.post { controller.moved(snapshot) }
     }
 
     /** Puts the camera at a position at once: a flight ends unlanded. */
@@ -282,6 +292,38 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             if (engine == null) pendingCamera = doubleArrayOf(position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble())
             // The camera is there already, or will start there.
             if (flies != true) endFlight(landed = true)
+        }
+        requestFrame()
+    }
+
+    /** Travels the camera along a path. With no map on screen yet there is no camera to travel, and the travel ends at once, not run. */
+    internal fun follow(path: ImmersiveMapGeoPath, duration: Duration, curve: ImmersiveMapPathAnimationCurve, options: ImmersiveMapCameraFollowOptions, completion: ((Boolean) -> Unit)?) {
+        val now = System.nanoTime() / NANOS_PER_SECOND
+        val waypoints = path.waypoints.flatMap { listOf(it.latitude, it.longitude) }
+        val bearing = when (val bearing = options.bearing) {
+            ImmersiveMapCameraFollowOptions.Bearing.Course -> PathFollowBearing.Course
+            ImmersiveMapCameraFollowOptions.Bearing.Unchanged -> PathFollowBearing.Unchanged
+            is ImmersiveMapCameraFollowOptions.Bearing.Fixed -> PathFollowBearing.Fixed(bearing.radians.toDouble())
+        }
+        val how = PathFollowOptions(options.zoom, options.pitch?.toDouble(), bearing, options.smoothingHalfLife, curve == ImmersiveMapPathAnimationCurve.EASE_OUT)
+        val seconds = duration.inWholeMilliseconds / MILLIS_PER_SECOND.toDouble()
+        render.post {
+            // The travel before it, or the flight, ends unlanded as this one takes the camera.
+            endFlight(landed = false)
+            val follows = engine?.followPath(waypoints, seconds, how, now)
+            flightCompletion = completion
+            // A path that goes nowhere, and no camera, end it at once unrun. One of no duration has run already.
+            if (follows != true) endFlight(landed = false)
+        }
+        requestFrame()
+    }
+
+    /** Steers the camera's bearing and pitch towards a target: a flight ends unlanded. */
+    internal fun setCameraAngleTarget(bearing: Float, pitch: Float) {
+        val now = System.nanoTime() / NANOS_PER_SECOND
+        render.post {
+            endFlight(landed = false)
+            engine?.setAngleTarget(bearing.toDouble(), pitch.toDouble(), now)
         }
         requestFrame()
     }
@@ -330,7 +372,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         engine?.let { engine ->
             // An animation moves the camera to the frame's time, and asks for the next frame while it goes on.
             val animating = engine.advanceAnimations(frameTimeNanos / NANOS_PER_SECOND)
-            if (flightCompletion != null && !engine.isFlying()) endFlight(landed = true)
+            if (flightCompletion != null && !engine.isFlying() && !engine.isFollowingPath()) endFlight(landed = true)
             val tiles = engine.render()
             reportCamera(engine)
             onFrame?.let { listener -> main.post { listener(tiles) } }

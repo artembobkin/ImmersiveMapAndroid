@@ -42,6 +42,7 @@ use map_camera::flight::{CameraFlightAnimator, FlightAltitude, FlightRoute};
 use map_camera::follow::{ZoomAnchorInput, zoom_anchor_center};
 use map_camera::pan_inertia::{PanInertia, PanInertiaConfiguration};
 
+use crate::camera_follow::{FollowOptions, PathCurve, PathFollow, PathMetrics};
 use crate::camera_motion::{Angle, AngleFollow, AnimatedZoom, CameraMotionSettings};
 use map_camera::{CameraSettings, CameraState, RenderCamera};
 use map_frame::view::{FrameView, ViewInput, ViewSettings};
@@ -400,6 +401,8 @@ pub struct MapEngine {
     pixels_per_point: f64,
     /// The camera's animation, the double tap's flight.
     flight: CameraFlightAnimator,
+    /// The camera's travel along a path the app gave it.
+    path_follow: PathFollow,
     /// Where a flight the app asked for lands, to the last bit: the flight's own last step is near it.
     flight_landing: Option<CameraState>,
     /// How the last frame laid the Earth on the screen: what a tap is answered by.
@@ -441,6 +444,24 @@ pub fn drag_zoom_delta(translation_y: f64, velocity_y: f64, zone_height: f64, fa
     let velocity = -velocity_y / zone_height;
     let aligned = if velocity.is_finite() && base * velocity > 0.0 { velocity.abs().min(velocity_limit.max(0.0)) } else { 0.0 };
     base * (1.0 + aligned * velocity_factor.max(0.0))
+}
+
+/// The camera as a frame draws it (`Engine::camera_snapshot`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraSnapshot {
+    /// The latitude and longitude the camera looks at, degrees, its zoom, and its bearing and pitch, radians.
+    pub position: [f64; 5],
+    /// How far from north the camera may turn where it stands, radians: pi when it turns freely.
+    pub maximum_absolute_bearing: f64,
+    /// The pitches the camera may take at its zoom, radians.
+    pub minimum_pitch: f64,
+    pub maximum_pitch: f64,
+    /// Whether the map under the camera is the globe.
+    pub is_spherical: bool,
+    /// Metres of ground a point of the view spans at the point the camera looks at. None while the view has no size.
+    pub meters_per_point: Option<f64>,
+    /// The globe's size on the screen, which the scale of the ground goes by (the style file's `presentation.globeRadiusScale`).
+    pub globe_radius_scale: f64,
 }
 
 /// The pitch change of a vertical tilt drag of `translation_y` points in a
@@ -605,6 +626,7 @@ impl MapEngine {
             height,
             pixels_per_point: pixels_per_point.max(0.1),
             flight: CameraFlightAnimator::default(),
+            path_follow: PathFollow::default(),
             flight_landing: None,
             projection: None,
             pan_inertia: PanInertia::new(PanInertiaConfiguration::from_settings(&settings.camera)),
@@ -710,6 +732,28 @@ impl MapEngine {
         let state = self.camera.camera_state();
         let (latitude, longitude) = self.camera.lat_lon_degrees();
         [latitude, longitude, state.zoom, state.bearing, state.pitch]
+    }
+
+    /// The camera as a frame draws it: its place, how far the settings let
+    /// it turn and tilt where it stands, the surface under it and the scale
+    /// of the ground at the point it looks at (the Swift
+    /// `ImmersiveMapCameraSnapshot`).
+    pub fn camera_snapshot(&self) -> CameraSnapshot {
+        let state = self.camera.camera_state();
+        let is_spherical = self.is_spherical();
+        let maximum_pitch = self.camera_settings.maximum_reachable_pitch(state.zoom).max(0.0);
+        let view_height = self.height as f64 / self.pixels_per_point;
+        let latitude = self.camera.lat_lon_degrees().0.to_radians();
+        let metres = crate::ground_scale::metres_per_point(state.zoom, latitude, view_height, self.settings.presentation.globe_radius_scale, self.transition());
+        CameraSnapshot {
+            position: self.camera_position(),
+            maximum_absolute_bearing: self.motion.maximum_absolute_bearing_at(&state, is_spherical).map_or(std::f64::consts::PI, |limit| limit.clamp(0.0, std::f64::consts::PI)),
+            minimum_pitch: self.camera_settings.minimum_pitch.max(0.0).min(maximum_pitch),
+            maximum_pitch,
+            is_spherical,
+            meters_per_point: (metres > 0.0 && metres.is_finite()).then_some(metres),
+            globe_radius_scale: self.settings.presentation.globe_radius_scale,
+        }
     }
 
     /// Draws the map by another style file from now on: the night in place
@@ -1075,6 +1119,32 @@ impl MapEngine {
         Ok(flies)
     }
 
+    /// Travels the camera along `path`, latitudes and longitudes in
+    /// degrees joined by great circles, over `duration` seconds from
+    /// `now`, in seconds on the clock `advance_animations` is given
+    /// (`ImmersiveMapCameraController.follow`). It takes the camera from a
+    /// flight and from the inertia, and a gesture takes it from the
+    /// travel. False for a path that goes nowhere. A travel of no
+    /// duration puts the camera at the path's end at once.
+    pub fn follow_path(&mut self, path: &[[f64; 2]], duration: f64, curve: PathCurve, options: FollowOptions, now: f64) -> bool {
+        let Some(metrics) = PathMetrics::new(path) else { return false };
+        self.cancel_animations();
+        if duration.is_nan() || duration <= 0.0 {
+            let state = crate::camera_follow::stepped(self.camera.camera_state(), &metrics, 1.0, 1.0, &options);
+            self.camera.set_camera_state(state);
+            self.constrain();
+            self.animated_zoom.snap();
+        } else {
+            self.path_follow.start(metrics, duration, curve, options, now);
+        }
+        true
+    }
+
+    /// Whether the camera travels along a path: one that no longer does has run out, or was stopped.
+    pub fn is_following_path(&self) -> bool {
+        self.path_follow.is_active()
+    }
+
     /// Whether the camera is in a flight: one that is no longer has landed, or was stopped.
     pub fn is_flying(&self) -> bool {
         self.flight.is_active()
@@ -1123,6 +1193,12 @@ impl MapEngine {
                 self.pan_inertia.cancel();
             }
         }
+        // The camera is read back every frame, so an angle the limits held is taken as it is and not fought.
+        if let Some(step) = self.path_follow.advance(self.camera.camera_state(), now) {
+            self.camera.set_camera_state(step.state);
+            self.constrain();
+            goes_on |= !step.did_finish;
+        }
         if let Some(step) = self.flight.advance(now) {
             let landing = if step.did_finish { self.flight_landing.take() } else { None };
             self.camera.set_camera_state(landing.unwrap_or(step.camera_state));
@@ -1170,6 +1246,7 @@ impl MapEngine {
 
     /// Stops the camera's animations where they are: a gesture takes the camera.
     pub fn cancel_animations(&mut self) {
+        self.path_follow.cancel();
         self.flight.cancel();
         self.flight_landing = None;
         self.pan_inertia.cancel();
@@ -1191,6 +1268,7 @@ impl MapEngine {
     /// the clock `advance_animations` is given, and takes them at once
     /// with a follow off. It takes the camera from a flight.
     pub fn set_angle_target(&mut self, bearing: f64, pitch: f64, now: f64) {
+        self.path_follow.cancel();
         self.flight.cancel();
         self.flight_landing = None;
         let state = self.camera.camera_state();

@@ -114,6 +114,13 @@ fun rememberImmersiveMapState(): ImmersiveMapState = remember { ImmersiveMapStat
  * [onPinTap] is called for a tap on one. [camera] moves the camera from
  * the app's code, flights among its moves, and hears where it stands.
  * [selection] is what the map has selected: a tap on a pin selects it.
+ *
+ * [cameraPosition] is where the camera stands when the map appears, and
+ * null starts it where the style file's map starts. [cameraControls]
+ * shows the on-screen camera controls, the bearing and the pitch, on
+ * their own or beside a [camera] of the app's, which they then drive.
+ * [cameraControlsMaximumPitch] is how far their pitch goes, in radians
+ * from straight down, and null is the camera's own ceiling.
  */
 @Composable
 fun ImmersiveMap(
@@ -124,16 +131,23 @@ fun ImmersiveMap(
     onPinTap: ((ImmersiveMapPinTapEvent) -> Unit)? = null,
     camera: ImmersiveMapCameraController? = null,
     selection: ImmersiveMapSelectionController? = null,
+    cameraPosition: ImmersiveMapCameraPosition? = null,
+    cameraControls: Boolean = false,
+    cameraControlsMaximumPitch: Float? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     var credits by remember { mutableStateOf(emptyList<String>()) }
     var badge by remember { mutableStateOf<AttributionBadge?>(null) }
+    // The controls need no controller of the app's: with none they drive one of the map's own.
+    val ownCamera = remember { ImmersiveMapCameraController() }
+    val camera = camera ?: ownCamera.takeIf { cameraControls }
     Box(modifier) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
                 ImmersiveMapView(context).also { view ->
                     view.settings = settings
+                    cameraPosition?.let(view::jump)
                     view.onCredits = { credits = it }
                     view.onAttribution = {
                         badge = it
@@ -157,6 +171,7 @@ fun ImmersiveMap(
             },
         )
         badge?.let { ImmersiveMapAttributionBadge(credits, it) }
+        if (cameraControls && camera != null) ImmersiveMapCameraControlsOverlay(camera, cameraControlsMaximumPitch)
     }
 }
 
@@ -170,5 +185,11 @@ fun ImmersiveMap(
     onPinTap: ((ImmersiveMapPinTapEvent) -> Unit)? = null,
     camera: ImmersiveMapCameraController? = null,
     selection: ImmersiveMapSelectionController? = null,
+    cameraPosition: ImmersiveMapCameraPosition? = null,
+    cameraControls: Boolean = false,
+    cameraControlsMaximumPitch: Float? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
-) = ImmersiveMap(remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, camera, selection, onFrame)
+) = ImmersiveMap(
+    remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, camera, selection,
+    cameraPosition, cameraControls, cameraControlsMaximumPitch, onFrame,
+)

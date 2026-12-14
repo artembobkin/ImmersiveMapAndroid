@@ -214,6 +214,71 @@ pub struct Gestures {
     pub is_zoom_zone_enabled: bool,
 }
 
+/// The camera as a frame draws it (`ImmersiveMapCameraSnapshot`).
+#[derive(uniffi::Record)]
+pub struct CameraSnapshot {
+    /// The latitude and longitude the camera looks at, degrees, its zoom, and its bearing and pitch, radians.
+    pub position: Vec<f64>,
+    /// How far from north the camera may turn where it stands, radians.
+    pub maximum_absolute_bearing: f64,
+    pub minimum_pitch: f64,
+    pub maximum_pitch: f64,
+    pub is_spherical: bool,
+    /// Metres of ground a point of the view spans at the point the camera looks at.
+    pub meters_per_point: Option<f64>,
+    /// The globe's size on the screen, which the scale of the ground goes by.
+    pub globe_radius_scale: f64,
+}
+
+/// Metres of ground a point of a view `view_height` points high spans at
+/// its centre, on the flat map, at a zoom and a latitude in degrees. Zero
+/// for a view or a globe of no size.
+#[uniffi::export]
+pub fn ground_meters_per_point(zoom: f64, latitude: f64, view_height: f64, globe_radius_scale: f64) -> f64 {
+    map_renderer::ground_scale::metres_per_point(zoom, latitude.to_radians(), view_height, globe_radius_scale, 1.0)
+}
+
+/// The zoom at which a point of the view spans `meters` of ground, the other way round.
+#[uniffi::export]
+pub fn ground_zoom(meters: f64, latitude: f64, view_height: f64, globe_radius_scale: f64) -> Option<f64> {
+    map_renderer::ground_scale::zoom_for(meters, latitude.to_radians(), view_height, globe_radius_scale)
+}
+
+/// The latitude and longitude of the middle of a region, degrees, and the
+/// zoom that fits it into `width` by `height` points of a view
+/// `view_height` points high, seen from straight above at `bearing`,
+/// radians. The corners are latitudes and longitudes in degrees.
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub fn camera_fitting_region(south: f64, west: f64, north: f64, east: f64, width: f64, height: f64, view_height: f64, bearing: f64, globe_radius_scale: f64) -> Option<Vec<f64>> {
+    let (center, zoom) = map_renderer::ground_scale::fitting_region([south, west], [north, east], (width, height), view_height, bearing, globe_radius_scale)?;
+    Some(vec![center[0], center[1], zoom])
+}
+
+/// Where the camera looks while it travels along a path.
+#[derive(uniffi::Enum)]
+pub enum PathFollowBearing {
+    /// Turned to the path, the way it goes up the screen.
+    Course,
+    /// The bearing the camera has.
+    Unchanged,
+    /// A bearing of its own.
+    Fixed { radians: f64 },
+}
+
+/// How the camera travels along a path (`ImmersiveMapCameraFollowOptions`).
+#[derive(uniffi::Record)]
+pub struct PathFollowOptions {
+    /// The zoom and the pitch the camera eases to, and its own without one.
+    pub zoom: Option<f64>,
+    pub pitch: Option<f64>,
+    pub bearing: PathFollowBearing,
+    /// The half life the camera closes the gap to its point by, seconds.
+    pub smoothing_half_life: f64,
+    /// Whether the way runs fast at first and slows into the end, or evenly.
+    pub eases_out: bool,
+}
+
 /// How often the map is drawn (the style file's `renderLoop`).
 #[derive(uniffi::Record)]
 pub struct RenderLoop {
@@ -527,6 +592,28 @@ impl ImmersiveMapEngine {
         self.engine().is_flying()
     }
 
+    /// Travels the camera along a path over `duration` seconds from
+    /// `now`, seconds on the clock of `advance_animations`. `path` is the
+    /// waypoints' latitudes and longitudes in degrees, one after the
+    /// other. False for a path that goes nowhere.
+    pub fn follow_path(&self, path: Vec<f64>, duration: f64, options: PathFollowOptions, now: f64) -> bool {
+        use map_renderer::camera_follow::{FollowBearing, FollowOptions, PathCurve};
+        let waypoints: Vec<[f64; 2]> = path.as_chunks::<2>().0.to_vec();
+        let bearing = match options.bearing {
+            PathFollowBearing::Course => FollowBearing::Course,
+            PathFollowBearing::Unchanged => FollowBearing::Unchanged,
+            PathFollowBearing::Fixed { radians } => FollowBearing::Fixed(radians),
+        };
+        let curve = if options.eases_out { PathCurve::EaseOut } else { PathCurve::Linear };
+        let options = FollowOptions { zoom: options.zoom, pitch: options.pitch, bearing, smoothing_half_life: options.smoothing_half_life };
+        self.engine().follow_path(&waypoints, duration, curve, options, now)
+    }
+
+    /// Whether the camera travels along a path.
+    pub fn is_following_path(&self) -> bool {
+        self.engine().is_following_path()
+    }
+
     /// Moves the camera's animations, the fling's inertia and the flights, to `now`, seconds. True while one goes on.
     pub fn advance_animations(&self, now: f64) -> bool {
         self.engine().advance_animations(now)
@@ -564,6 +651,21 @@ impl ImmersiveMapEngine {
     /// `set_camera_position` takes them.
     pub fn camera_position(&self) -> Vec<f64> {
         self.engine().camera_position().to_vec()
+    }
+
+    /// The camera as a frame draws it: its place, its limits where it
+    /// stands, the surface under it and the scale of its ground.
+    pub fn camera_snapshot(&self) -> CameraSnapshot {
+        let snapshot = self.engine().camera_snapshot();
+        CameraSnapshot {
+            position: snapshot.position.to_vec(),
+            maximum_absolute_bearing: snapshot.maximum_absolute_bearing,
+            minimum_pitch: snapshot.minimum_pitch,
+            maximum_pitch: snapshot.maximum_pitch,
+            is_spherical: snapshot.is_spherical,
+            meters_per_point: snapshot.meters_per_point,
+            globe_radius_scale: snapshot.globe_radius_scale,
+        }
     }
 
     /// The labels the app's code sets over the style file's: whether the
