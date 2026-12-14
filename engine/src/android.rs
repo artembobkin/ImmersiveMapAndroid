@@ -745,6 +745,22 @@ impl ImmersiveMapEngine {
         self.engine().point_for(latitude, longitude).map(Vec::from)
     }
 
+    /// The places the app keeps views of its own over: latitudes and
+    /// longitudes in degrees, one after the other.
+    pub fn set_annotations(&self, coordinates: Vec<f64>) {
+        self.engine().set_annotations(coordinates.as_chunks::<2>().0);
+    }
+
+    /// Where each of those places stands in the frame last drawn: three
+    /// floats a place in the machine's byte order, its point of the view,
+    /// in points from the top left, and what the globe's horizon leaves
+    /// of it. Bytes, so a frame hands them over with no number boxed.
+    pub fn annotation_points(&self) -> Vec<u8> {
+        let mut points = Vec::new();
+        self.engine().annotation_points(&mut points);
+        points.iter().flat_map(|value| value.to_ne_bytes()).collect()
+    }
+
     /// A tilt of the camera by an angle, radians.
     pub fn tilt(&self, delta: f64) {
         self.engine().tilt(delta);

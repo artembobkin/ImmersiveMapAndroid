@@ -65,7 +65,7 @@ use crate::shadows::{ShadowInput, ShadowWindows};
 use crate::settings::{AttributionSettings, GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings};
 use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
-use crate::screen::ScreenProjection;
+use crate::screen::{ProjectionBasis, ScreenProjection};
 use crate::tile_grid::TileGridSubsystem;
 use map_style::style::{Attribution, AttributionCredit, BaseColors};
 
@@ -407,6 +407,8 @@ pub struct MapEngine {
     flight_landing: Option<CameraState>,
     /// How the last frame laid the Earth on the screen: what a tap is answered by.
     projection: Option<ScreenProjection>,
+    /// The places the host keeps views of its own over, worked out once for the projection.
+    annotations: Vec<ProjectionBasis>,
     /// The globe's turn on after a fling (`end_pan_with_velocity`).
     pan_inertia: PanInertia,
     /// What moves the camera between the gestures, as the style file states it.
@@ -629,6 +631,7 @@ impl MapEngine {
             path_follow: PathFollow::default(),
             flight_landing: None,
             projection: None,
+            annotations: Vec::new(),
             pan_inertia: PanInertia::new(PanInertiaConfiguration::from_settings(&settings.camera)),
             motion: settings.camera_motion,
             pitch_follow: AngleFollow::new(Angle::Pitch, settings.camera_motion.pitch_follow),
@@ -845,6 +848,29 @@ impl MapEngine {
     pub fn point_for(&self, latitude: f64, longitude: f64) -> Option<[f64; 2]> {
         let [x, y] = self.projection.as_ref()?.point_for(latitude, longitude)?;
         Some([x / self.pixels_per_point, y / self.pixels_per_point])
+    }
+
+    /// The places the host keeps views of its own over, annotations:
+    /// latitudes and longitudes in degrees, one after the other. The
+    /// engine draws nothing for them: `annotation_points` says where each
+    /// stands in the frame last drawn.
+    pub fn set_annotations(&mut self, coordinates: &[[f64; 2]]) {
+        self.annotations = coordinates.iter().map(|&coordinate| ProjectionBasis::new(coordinate)).collect();
+    }
+
+    /// Where each annotation stands in the frame last drawn, written into
+    /// `points` three numbers a place: its point of the view, in points
+    /// from the top left, and how much of it the globe's horizon leaves,
+    /// zero on the far side of the planet and behind the camera. The
+    /// projection is the frame's own, the one its pins were drawn by.
+    pub fn annotation_points(&self, points: &mut Vec<f32>) {
+        points.clear();
+        let Some(projection) = &self.projection else { return };
+        let (height, scale) = (self.height as f32, self.pixels_per_point as f32);
+        points.extend(self.annotations.iter().flat_map(|basis| match projection.project(basis) {
+            Some(([x, y], alpha)) => [x / scale, (height - y) / scale, alpha],
+            None => [0.0; 3],
+        }));
     }
 
     /// The frames' clock now, seconds.

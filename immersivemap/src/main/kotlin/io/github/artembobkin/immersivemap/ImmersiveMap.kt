@@ -143,7 +143,10 @@ data class ImmersiveMapRenderedFrame(
  * their own or beside a [camera] of the app's, which they then drive.
  * [cameraControlsMaximumPitch] is how far their pitch goes, in radians
  * from straight down, and null is the camera's own ceiling.
- * [ImmersiveMapSettings.controlsHidden] hides them, and the drag zones,
+ * [annotations] are composables of the app's own kept over places of the
+ * map, moved with every frame ([ImmersiveMapAnnotations]): remember them,
+ * so the same list is not handed to the engine again.
+ * [ImmersiveMapSettings.controlsHidden] hides the controls, and the drag zones,
  * for a clean frame. [onFrameRendered] is called on the main thread once
  * for every frame drawn, with what the frame still waits for: keep it to
  * bookkeeping.
@@ -160,9 +163,11 @@ fun ImmersiveMap(
     cameraPosition: ImmersiveMapCameraPosition? = null,
     cameraControls: Boolean = false,
     cameraControlsMaximumPitch: Float? = null,
+    annotations: ImmersiveMapAnnotations<*>? = null,
     onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
+    var annotationPoints by remember { mutableStateOf<AnnotationPoints?>(null) }
     var credits by remember { mutableStateOf(emptyList<String>()) }
     var badge by remember { mutableStateOf<AttributionBadge?>(null) }
     var controlsHidden by remember { mutableStateOf(false) }
@@ -178,6 +183,7 @@ fun ImmersiveMap(
                     cameraPosition?.let(view::jump)
                     view.onCredits = { credits = it }
                     view.onControlsHidden = { controlsHidden = it }
+                    view.onAnnotationPoints = { annotationPoints = it }
                     view.onAttribution = {
                         badge = it
                         AttributionHiddenNotice.warnIfWarranted(it)
@@ -188,6 +194,7 @@ fun ImmersiveMap(
             update = { view ->
                 view.onFrame = onFrame
                 view.onFrameRendered = onFrameRendered
+                view.annotations = annotations?.coordinates
                 view.onPinTap = onPinTap
                 view.pins = pins
                 view.cameraController = camera
@@ -200,6 +207,8 @@ fun ImmersiveMap(
                 view.selection = null
             },
         )
+        // Under the credits and the controls, over the map.
+        annotations?.let { ImmersiveMapAnnotationsOverlay(it) { annotationPoints } }
         badge?.let { ImmersiveMapAttributionBadge(credits, it) }
         if (cameraControls && camera != null && !controlsHidden) ImmersiveMapCameraControlsOverlay(camera, cameraControlsMaximumPitch)
     }
@@ -218,9 +227,10 @@ fun ImmersiveMap(
     cameraPosition: ImmersiveMapCameraPosition? = null,
     cameraControls: Boolean = false,
     cameraControlsMaximumPitch: Float? = null,
+    annotations: ImmersiveMapAnnotations<*>? = null,
     onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) = ImmersiveMap(
     remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, camera, selection,
-    cameraPosition, cameraControls, cameraControlsMaximumPitch, onFrameRendered, onFrame,
+    cameraPosition, cameraControls, cameraControlsMaximumPitch, annotations, onFrameRendered, onFrame,
 )

@@ -12,6 +12,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,6 +42,8 @@ import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import io.github.artembobkin.immersivemap.GeoCoordinate
 import io.github.artembobkin.immersivemap.ImmersiveMap
+import io.github.artembobkin.immersivemap.ImmersiveMapAnnotationAnchor
+import io.github.artembobkin.immersivemap.ImmersiveMapAnnotations
 import io.github.artembobkin.immersivemap.ImmersiveMapCameraController
 import io.github.artembobkin.immersivemap.ImmersiveMapCameraFlightAltitudeStyle
 import io.github.artembobkin.immersivemap.ImmersiveMapCameraFlightOptions
@@ -98,8 +101,20 @@ class MainActivity : ComponentActivity() {
                 val settings = remember(night, smooth, clearSpace, fxaa) {
                     ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).msaa(smooth).fxaa(fxaa).transparentSpace(clearSpace)
                 }
+                // Composables of the app's own over places of the map: each counts its taps.
+                val annotations = remember {
+                    val places = listOf("Eiffel" to GeoCoordinate(48.8584, 2.2945), "Kremlin" to GeoCoordinate(55.7520, 37.6175), "Liberty" to GeoCoordinate(40.6892, -74.0445))
+                    ImmersiveMapAnnotations(places, key = { it.first }, coordinate = { it.second }, anchor = ImmersiveMapAnnotationAnchor.Bottom) { (name, _) ->
+                        var taps by remember { mutableIntStateOf(0) }
+                        Text(
+                            if (taps > 0) "$name $taps" else name,
+                            Modifier.clickable { taps++ }.background(Color(0xFF1B5E20), RoundedCornerShape(12.dp)).padding(horizontal = 10.dp, vertical = 4.dp),
+                            color = Color.White,
+                        )
+                    }
+                }
                 // A tap on a pin selects it, and one on the bare map lets it go and, with the pins on, drops a pin there.
-                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
+                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)

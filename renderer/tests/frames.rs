@@ -1608,3 +1608,30 @@ fn the_camera_travels_along_a_path() {
     assert!(engine.follow_path(&path, 0.0, PathCurve::Linear, options, 30.0));
     assert!(!engine.is_following_path() && (engine.camera_position()[1] - 37.64).abs() < 1e-6);
 }
+
+#[test]
+fn annotations_stand_where_the_frame_draws_their_places() {
+    let Some(mut engine) = engine() else { return };
+    engine.set_camera_position(55.75, 37.62, 12.0, 0.0, 0.0).expect("the city");
+    // The place the camera looks at, one beside it, and one on the far side of the planet.
+    engine.set_annotations(&[[55.75, 37.62], [55.75, 37.70], [-55.75, -142.38]]);
+    let mut points = vec![1.0];
+    engine.annotation_points(&mut points);
+    assert!(points.is_empty(), "no frame, no places");
+    validated_frame(&mut engine);
+    engine.annotation_points(&mut points);
+    assert_eq!(points.len(), 9);
+    // The view's middle, whole: the offscreen view has a pixel to a point.
+    assert!((points[0] - 540.0).abs() < 0.5 && (points[1] - 960.0).abs() < 0.5 && points[2] == 1.0, "{points:?}");
+    // East of it, on the same line.
+    assert!(points[3] > points[0] + 10.0 && (points[4] - points[1]).abs() < 2.0, "{points:?}");
+    assert_eq!(engine.point_for(55.75, 37.70).map(|[x, y]| [x as f32, y as f32]), Some([points[3], points[4]]));
+    // On the globe the far side is not shown.
+    engine.set_camera_position(55.75, 37.62, 2.0, 0.0, 0.0).expect("the globe");
+    validated_frame(&mut engine);
+    engine.annotation_points(&mut points);
+    assert!(points[2] == 1.0 && points[8] == 0.0, "{points:?}");
+    engine.set_annotations(&[]);
+    engine.annotation_points(&mut points);
+    assert!(points.is_empty());
+}

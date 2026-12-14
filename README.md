@@ -43,6 +43,7 @@ This is the start of the port. What works:
 - The camera's snapshot (`currentCameraSnapshot`, `onCameraSnapshotChanged`): its position, how far it may turn and tilt where it stands, the surface under it and the metres of ground a dp spans. `ImmersiveMapCameraPosition.metersPerDp`, `zoom` and the two `fitting` give the scale at a zoom and the camera that fits a circle or a region into a view less a padding.
 - The on-screen camera controls (`ImmersiveMap(cameraControls = true)`, `ImmersiveMapCameraControlPanel`): the bearing and the pitch by buttons and sliders, held to the camera's limits and eased by `setCameraAngleTarget`. They need no controller of the app's. `cameraPosition` is where the camera stands when the map appears.
 - `controlsHidden` hides the controls drawn over the map, the camera's panel and the drag zones, for a clean frame. `onFrameRendered` reports every frame drawn: its index, the render thread's time, when it is expected on the display, the tiles it draws and those still to come.
+- Annotations (`ImmersiveMap(annotations = ImmersiveMapAnnotations(…))`): composables of the app's own kept over places of the map, placed by the projection of the frame its pins are drawn by and faded over the globe's horizon. The engine holds each place's projection basis and hands a frame's points over as bytes, and a moving map places the composables anew without composing or measuring them. A touch on one is its content's, a touch beside them the map's.
 
 What is not there yet: the relief and its shadows, everything else the other ports draw.
 

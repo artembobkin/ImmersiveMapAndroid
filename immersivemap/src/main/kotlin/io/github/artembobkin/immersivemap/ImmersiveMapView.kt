@@ -38,6 +38,8 @@ import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -71,6 +73,41 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      */
     @Volatile
     var onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null
+
+    /**
+     * The places the app keeps composables over, latitudes and longitudes
+     * one after the other, and null for none. Main thread.
+     */
+    internal var annotations: List<Double>? = null
+        set(value) {
+            if (field === value) return
+            field = value
+            render.post {
+                shownAnnotations = value
+                reportedAnnotations = null
+                engine?.setAnnotations(value.orEmpty())
+            }
+            requestFrame()
+        }
+
+    /** Called on the main thread with the annotations' places in a frame that moved them. */
+    internal var onAnnotationPoints: ((AnnotationPoints) -> Unit)? = null
+
+    /** The annotations the engine has, and their places as last reported. Render thread only. */
+    private var shownAnnotations: List<Double>? = null
+    private var reportedAnnotations: ByteArray? = null
+
+    /** Tells the annotations where a frame put them, when it moved one. Render thread. */
+    private fun reportAnnotations(engine: ImmersiveMapEngine) {
+        val places = shownAnnotations?.takeIf { it.isNotEmpty() } ?: return
+        val bytes = engine.annotationPoints()
+        if (bytes.contentEquals(reportedAnnotations)) return
+        reportedAnnotations = bytes
+        val points = FloatArray(bytes.size / Float.SIZE_BYTES)
+        ByteBuffer.wrap(bytes).order(ByteOrder.nativeOrder()).asFloatBuffer().get(points)
+        val frame = AnnotationPoints(places, points)
+        main.post { onAnnotationPoints?.invoke(frame) }
+    }
 
     /** Frames drawn since the view was made. Render thread only. */
     private var frameIndex = 0L
@@ -398,6 +435,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             }
             frameIndex += 1
             reportCamera(engine)
+            reportAnnotations(engine)
             onFrame?.let { listener -> main.post { listener(tiles) } }
             // A frame that changes no credit reads no words.
             val shown = engine.visibleCreditsMask()
@@ -613,6 +651,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         // A new engine has the file's labels: it takes what the app's code set over them.
         if (labelsEnabled != null || labelLanguage != null) made.setLabels(labelsEnabled, labelLanguage)
         givePins(newController = true)
+        // The engine made anew has none of the annotations' places.
+        shownAnnotations?.let(made::setAnnotations)
+        reportedAnnotations = null
     }
 
     /** Destroys the engine, and stops its frames. Render thread. */
