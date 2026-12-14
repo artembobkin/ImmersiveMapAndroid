@@ -17,6 +17,7 @@ use ash::vk;
 
 use super::device::{Device, Garbage, VulkanError};
 use super::image::Image;
+use super::turn::Turn;
 
 /// The two halves of a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,8 +126,10 @@ impl FramePass {
 /// caller's, and the depths they share.
 pub struct Targets {
     device: Arc<Device>,
+    /// The pictures' own size, and how far the map lies turned in them.
     pub width: u32,
     pub height: u32,
+    pub turn: Turn,
     /// The world's depth, for the overlay to read in the pass.
     pub world_depth: Image,
     pub overlay_depth: Image,
@@ -134,10 +137,10 @@ pub struct Targets {
 }
 
 impl Targets {
-    pub fn new(device: &Arc<Device>, pass: &FramePass, width: u32, height: u32, pictures: &[vk::ImageView]) -> Result<Targets, VulkanError> {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, (width, height): (u32, u32), turn: Turn, pictures: &[vk::ImageView]) -> Result<Targets, VulkanError> {
         let world_depth = Image::transient_depth(device, "the world's depth", device.capabilities.depth_stencil_format, width, height, true)?;
         let overlay_depth = Image::transient_depth(device, "the overlay's depth", OVERLAY_DEPTH_FORMAT, width, height, false)?;
-        let mut targets = Targets { device: device.clone(), width, height, world_depth, overlay_depth, framebuffers: Vec::with_capacity(pictures.len()) };
+        let mut targets = Targets { device: device.clone(), width, height, turn, world_depth, overlay_depth, framebuffers: Vec::with_capacity(pictures.len()) };
         for &picture in pictures {
             let views = [picture, targets.world_depth.view(), targets.overlay_depth.view()];
             // Safety: the views are live, and what is made goes before them.

@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use map_renderer::vulkan::Turn;
 use map_renderer::{EngineError, MapEngine, MapSettings, SceneSettings, StarfieldSettings, TileArchiveLocation, TileSettings};
 
 /// The fixture archive, `fixtures.pmtiles` of the fixtures `FIXTURES`
@@ -1142,4 +1143,51 @@ fn a_tile_that_failed_is_asked_for_again_when_its_pause_ends_or_the_network_retu
     engine.render().expect("a frame");
     assert!(engine.is_loading(), "the frame after the network's return asks for the tiles again");
     assert!(!engine.network_returned(), "nothing waits on the network twice");
+}
+
+/// A phone held sideways: the map drawn turned in its picture is the map
+/// drawn upright, in every part that knows where on the screen it is: the
+/// ribbons of a tilted street, the names behind the buildings, the globe
+/// with its air and stars.
+#[test]
+fn a_turned_picture_holds_the_same_map() {
+    if fixture_archive().is_none() {
+        eprintln!("no fixtures, the turn is not tested");
+        return;
+    }
+    let (width, height) = (1200usize, 700usize);
+    let tiles = tile_settings().with_labels(label_images());
+    let draw = |turn: Turn| -> Option<Vec<Vec<u8>>> {
+        let mut engine = match MapEngine::offscreen_turned(width as u32, height as u32, turn, &tiles, &day()) {
+            Ok(engine) => engine,
+            Err(EngineError::NoDevice(_)) => return None,
+            Err(error) => panic!("{error}"),
+        };
+        let cameras = [(55.7539, 37.6208, 16.5, 0.4, 0.9), (55.7539, 37.6208, 14.2, 0.0, 0.0), (30.0, 30.0, 2.0, 0.0, 0.0)];
+        let pictures = cameras.map(|(latitude, longitude, zoom, bearing, pitch)| {
+            engine.set_camera_position(latitude, longitude, zoom, bearing, pitch).expect("a camera");
+            frame_with_tiles(&mut engine);
+            engine.read_pixels().expect("offscreen")
+        });
+        Some(pictures.into())
+    };
+    let Some(upright) = draw(Turn::None) else { return };
+    for (turn, name) in [(Turn::Quarter, "quarter"), (Turn::Half, "half"), (Turn::ThreeQuarters, "three-quarters")] {
+        let (turned_width, turned_height) = turn.size((width as u32, height as u32));
+        for (scene, (upright, turned)) in upright.iter().zip(draw(turn).expect("the device drew upright")).enumerate() {
+            keep_frame(&turned, turned_width as usize, turned_height as usize, &format!("turn-{name}-{scene}"));
+            let differing = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).filter(|&(x, y)| {
+                let (turned_x, turned_y) = match turn {
+                    Turn::None => (x, y),
+                    Turn::Quarter => (height - 1 - y, x),
+                    Turn::Half => (width - 1 - x, height - 1 - y),
+                    Turn::ThreeQuarters => (y, width - 1 - x),
+                };
+                !near(pixel_at(&turned, turned_y * turned_width as usize + turned_x, 0), pixel_at(upright, y * width + x, 0), 8)
+            });
+            let share = differing.count() as f64 / (width * height) as f64;
+            eprintln!("turned {name}, scene {scene}: {:.3}% of the pixels differ", share * 100.0);
+            assert!(share < 0.01, "turned {name}, scene {scene}: {share}");
+        }
+    }
 }

@@ -9,8 +9,9 @@ use naga::back::spv;
 use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 
 use super::device::VulkanError;
+use super::turn::turn_the_entries;
 
-/// A module read and checked once, from which each pipeline takes its two
+/// A module read, turned with the picture (`turn`) and checked once, from which each pipeline takes its two
 /// entry points under its own constants.
 pub struct Shader {
     name: String,
@@ -20,7 +21,8 @@ pub struct Shader {
 
 impl Shader {
     pub fn new(name: &str, wgsl: &str) -> Result<Shader, VulkanError> {
-        let module = naga::front::wgsl::parse_str(wgsl).map_err(|error| VulkanError::new(error.emit_to_string_with_path(wgsl, name)))?;
+        let mut module = naga::front::wgsl::parse_str(wgsl).map_err(|error| VulkanError::new(error.emit_to_string_with_path(wgsl, name)))?;
+        turn_the_entries(&mut module);
         let info = Validator::new(ValidationFlags::all(), Capabilities::all()).validate(&module).map_err(|error| VulkanError::new(error.emit_to_string_with_path(wgsl, name)))?;
         Ok(Shader { name: name.to_owned(), module, info })
     }

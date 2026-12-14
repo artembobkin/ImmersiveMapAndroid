@@ -12,7 +12,7 @@ use super::buffer::Buffer;
 use super::device::Device;
 use super::group::Group;
 use super::passes::{FramePass, Targets};
-use super::pipeline::Pipeline;
+use super::pipeline::{Pipeline, TURN_RANGE};
 use super::ring::Frame;
 
 /// The groups a pipeline may read, the fewest Vulkan lets a device have.
@@ -23,6 +23,8 @@ pub struct Pass<'a> {
     device: &'a Device,
     commands: vk::CommandBuffer,
     slot: usize,
+    /// What the shaders are told of the picture's turn.
+    turn: [f32; 8],
     layout: vk::PipelineLayout,
     /// How many groups the pipeline reads: one set past them is of a pipeline before it.
     group_count: usize,
@@ -48,7 +50,7 @@ impl<'a> Pass<'a> {
             raw.cmd_set_viewport(commands, 0, &[vk::Viewport { x: 0.0, y: height as f32, width: width as f32, height: -(height as f32), min_depth: 0.0, max_depth: 1.0 }]);
             raw.cmd_set_scissor(commands, 0, &[area]);
         }
-        Pass { device, commands, slot: frame.slot(), layout: vk::PipelineLayout::null(), group_count: 0, groups: [None; GROUPS], unbound: [false; GROUPS] }
+        Pass { device, commands, slot: frame.slot(), turn: targets.turn.constants((width, height)), layout: vk::PipelineLayout::null(), group_count: 0, groups: [None; GROUPS], unbound: [false; GROUPS] }
     }
 
     /// Goes on to the overlay. What was bound stays the world's: the overlay binds its own.
@@ -58,6 +60,12 @@ impl<'a> Pass<'a> {
     }
 
     pub fn set_pipeline(&mut self, pipeline: &Pipeline) {
+        if self.layout == vk::PipelineLayout::null() {
+            let turn: Vec<u8> = self.turn.iter().flat_map(|value| value.to_ne_bytes()).collect();
+            // Every layout has this one range, so what is pushed once stays for the whole pass.
+            // Safety: the pass is being recorded.
+            unsafe { self.device.raw().cmd_push_constants(self.commands, pipeline.layout(), TURN_RANGE.stage_flags, TURN_RANGE.offset, &turn) };
+        }
         if pipeline.layout() != self.layout {
             self.layout = pipeline.layout();
             self.group_count = pipeline.group_count();

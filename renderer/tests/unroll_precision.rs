@@ -24,7 +24,7 @@ use map_renderer::vulkan::passes::{FramePass, Subpass, Targets};
 use map_renderer::vulkan::pipeline::{Color, Cull, DepthTest, VertexBuffer};
 use map_renderer::vulkan::ring::Ring;
 use map_renderer::vulkan::shader::Shader;
-use map_renderer::vulkan::{Binding, Buffer, Device, Group, GroupLayout, Image, Pass, Pipeline, PipelineDescription, Resource};
+use map_renderer::vulkan::{Binding, Buffer, Device, Group, GroupLayout, Image, Pass, Pipeline, PipelineDescription, Resource, Turn};
 
 /// The camera's pan, 48° N and 10° E as `rotation_matrix` takes them,
 /// over the region where the wedges showed.
@@ -148,7 +148,7 @@ fn chartFragment(in: Charted) -> @location(0) vec4f {{
     let bytes = |values: &[f32]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>();
     let picture = Image::picture(&device, vk::Format::R8G8B8A8_UNORM, WIDTH, height).expect("a picture");
     let frame_pass = FramePass::new(&device, vk::Format::R8G8B8A8_UNORM, vk::ImageLayout::TRANSFER_SRC_OPTIMAL).expect("a pass");
-    let targets = Targets::new(&device, &frame_pass, WIDTH, height, &[picture.view()]).expect("the targets");
+    let targets = Targets::new(&device, &frame_pass, (WIDTH, height), Turn::None, &[picture.view()]).expect("the targets");
     let shader = Shader::new("unroll chart", &code).expect("the shader");
     let layout = GroupLayout::new(&device, "unroll chart", &[Binding::Uniform]).expect("a layout");
     let pipeline = Pipeline::new(

@@ -16,7 +16,7 @@ use crate::vulkan::passes::{FramePass, Targets};
 use crate::vulkan::ring::Ring;
 #[cfg(target_os = "android")]
 use crate::vulkan::swapchain::Swapchain;
-use crate::vulkan::{Device, Image, VulkanError};
+use crate::vulkan::{Device, Image, Turn, VulkanError};
 
 /// The format of a picture of the map's own. Not sRGB, as the window's: the
 /// shaders write colours already in sRGB.
@@ -24,8 +24,8 @@ const PICTURE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
 enum Target {
     #[cfg(target_os = "android")]
-    Window(Swapchain),
-    Picture(Image),
+    Window(Box<Swapchain>),
+    Picture(Image, Turn),
 }
 
 impl Target {
@@ -33,15 +33,25 @@ impl Target {
         match self {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => swapchain.views().to_vec(),
-            Target::Picture(image) => vec![image.view()],
+            Target::Picture(image, _) => vec![image.view()],
         }
     }
 
+    /// The pictures' own size.
     fn size(&self) -> (u32, u32) {
         match self {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => (swapchain.extent().width, swapchain.extent().height),
-            Target::Picture(image) => (image.width(), image.height()),
+            Target::Picture(image, _) => (image.width(), image.height()),
+        }
+    }
+
+    /// How far the map lies turned in the pictures.
+    fn turn(&self) -> Turn {
+        match self {
+            #[cfg(target_os = "android")]
+            Target::Window(swapchain) => swapchain.turn(),
+            Target::Picture(_, turn) => *turn,
         }
     }
 }
@@ -64,19 +74,19 @@ impl Output {
     pub unsafe fn window(device: &Arc<Device>, window: *mut vk::ANativeWindow, width: u32, height: u32) -> Result<Output, VulkanError> {
         // Safety: the caller's word.
         let swapchain = unsafe { Swapchain::new(device, window, width, height)? };
-        Output::new(device, swapchain.format(), vk::ImageLayout::PRESENT_SRC_KHR, Target::Window(swapchain))
+        Output::new(device, swapchain.format(), vk::ImageLayout::PRESENT_SRC_KHR, Target::Window(Box::new(swapchain)))
     }
 
-    /// Draws into a picture `width` by `height`, read back with `read_pixels`.
-    pub fn picture(device: &Arc<Device>, width: u32, height: u32) -> Result<Output, VulkanError> {
+    /// Draws the map `width` by `height` into a picture, turned in it by `turn`, read back with `read_pixels`.
+    pub fn picture(device: &Arc<Device>, width: u32, height: u32, turn: Turn) -> Result<Output, VulkanError> {
+        let (width, height) = turn.size((width, height));
         let image = Image::picture(device, PICTURE_FORMAT, width, height)?;
-        Output::new(device, PICTURE_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, Target::Picture(image))
+        Output::new(device, PICTURE_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, Target::Picture(image, turn))
     }
 
     fn new(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, target: Target) -> Result<Output, VulkanError> {
         let pass = FramePass::new(device, format, left_in)?;
-        let (width, height) = target.size();
-        let targets = Targets::new(device, &pass, width, height, &target.views())?;
+        let targets = Targets::new(device, &pass, target.size(), target.turn(), &target.views())?;
         Ok(Output { device: device.clone(), ring: Ring::new(device)?, pass, targets, target })
     }
 
@@ -84,9 +94,9 @@ impl Output {
         &self.pass
     }
 
-    /// The pictures' size, in device pixels.
+    /// The map's size upright, in device pixels.
     pub fn size(&self) -> (u32, u32) {
-        (self.targets.width, self.targets.height)
+        self.targets.turn.size((self.targets.width, self.targets.height))
     }
 
     /// The world's depth, for what the overlay reads of it.
@@ -104,10 +114,12 @@ impl Output {
         match &mut self.target {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => swapchain.resize(width, height)?,
-            Target::Picture(image) => *image = Image::picture(&self.device, PICTURE_FORMAT, width, height)?,
+            Target::Picture(image, turn) => {
+                let (width, height) = turn.size((width, height));
+                *image = Image::picture(&self.device, PICTURE_FORMAT, width, height)?;
+            }
         }
-        let (width, height) = self.target.size();
-        self.targets = Targets::new(&self.device, &self.pass, width, height, &self.target.views())?;
+        self.targets = Targets::new(&self.device, &self.pass, self.target.size(), self.target.turn(), &self.target.views())?;
         Ok(())
     }
 
@@ -124,7 +136,7 @@ impl Output {
         let index = match &self.target {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => swapchain.acquire(&frame)?,
-            Target::Picture(_) => Some(0),
+            Target::Picture(..) => Some(0),
         };
         let Some(index) = index else {
             // What came for the images is recorded already, and goes without a picture.
@@ -139,16 +151,16 @@ impl Output {
                 self.ring.submit(frame, Some(swapchain.drawn(index)))?;
                 swapchain.present(index)
             }
-            Target::Picture(_) => self.ring.submit(frame, None).map(|()| true),
+            Target::Picture(..) => self.ring.submit(frame, None).map(|()| true),
         }
     }
 
-    /// The last frame as RGBA rows, top first, `None` for a window's.
+    /// The last frame as the picture's RGBA rows, top first, `None` for a window's.
     pub fn read_pixels(&self) -> Option<Result<Vec<u8>, VulkanError>> {
         match &self.target {
             #[cfg(target_os = "android")]
             Target::Window(_) => None,
-            Target::Picture(image) => Some(image.read()),
+            Target::Picture(image, _) => Some(image.read()),
         }
     }
 }

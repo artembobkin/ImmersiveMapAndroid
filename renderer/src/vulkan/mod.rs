@@ -22,6 +22,7 @@ pub mod ring;
 pub mod shader;
 #[cfg(target_os = "android")]
 pub mod swapchain;
+pub mod turn;
 
 pub use buffer::Buffer;
 pub use device::{Device, VulkanError};
@@ -30,3 +31,4 @@ pub use image::{Image, Sampler};
 pub use pass::Pass;
 pub use pipeline::{Pipeline, PipelineDescription};
 pub use ring::Frame;
+pub use turn::Turn;

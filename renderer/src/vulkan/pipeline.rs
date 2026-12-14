@@ -15,6 +15,7 @@ use super::device::{Device, Garbage, VulkanError};
 use super::group::GroupLayout;
 use super::passes::{FramePass, Subpass};
 use super::shader::Shader;
+use super::turn::TURN_BYTES;
 
 /// A buffer the vertices, or the instances, are read from.
 #[derive(Debug, Clone, Copy)]
@@ -107,6 +108,9 @@ impl Drop for Inner {
         self.device.discard(Garbage::PipelineLayout(self.layout));
     }
 }
+
+/// The push constant of every pipeline: the picture's turn (`turn`).
+pub(super) const TURN_RANGE: vk::PushConstantRange = vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw()), offset: 0, size: TURN_BYTES };
 
 /// A handle: its clones are the same pipeline.
 #[derive(Clone)]
@@ -217,7 +221,7 @@ impl Pipeline {
                     return Err(error);
                 }
             };
-            let layout = raw.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts), None);
+            let layout = raw.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&[TURN_RANGE]), None);
             let built = layout.map_err(failed).and_then(|layout| {
                 let stages = [
                     vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex).name(&vertex_entry),

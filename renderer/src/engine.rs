@@ -48,7 +48,7 @@ use map_visibility::rule_sets::RingRuleSets;
 
 use crate::frame::{FrameBaseColors, FrameContext, RenderSubsystem};
 use crate::output::Output;
-use crate::vulkan::{Device, VulkanError};
+use crate::vulkan::{Device, Turn, VulkanError};
 use crate::render_layer::{RenderPassAvailability, RenderSurfaceMode};
 use crate::ground_fog::{self, GroundFogInput};
 use crate::horizon::HorizonSubsystem;
@@ -388,8 +388,13 @@ impl MapEngine {
 
     /// An engine that draws to a picture of its own: for a host with no window, the tests among them.
     pub fn offscreen(width: u32, height: u32, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
+        MapEngine::offscreen_turned(width, height, Turn::None, tiles, settings)
+    }
+
+    /// The same, with the map turned by `turn` in the picture, as a window's is for a phone held sideways.
+    pub fn offscreen_turned(width: u32, height: u32, turn: Turn, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let device = open_device(tiles)?;
-        let output = Output::picture(&device, width.max(1), height.max(1))?;
+        let output = Output::picture(&device, width.max(1), height.max(1), turn)?;
         MapEngine::new(device, output, 1.0, tiles, settings)
     }
 
