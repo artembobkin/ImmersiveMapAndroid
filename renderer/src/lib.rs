@@ -1,0 +1,35 @@
+// Copyright (c) 2025-2026 Artem Bobkin.
+// SPDX-License-Identifier: MIT
+
+//! The Android renderer. The camera, the presentation, the tile coverage,
+//! the tile parse and the style are the core's crates, and this one loads
+//! the tiles and draws what they resolve with Vulkan (`vulkan`), on the
+//! shaders of `map-shaders`, the ones ImmersiveMap Web draws with.
+//!
+//! It draws into an Android window, or into a picture of its own with none,
+//! so it runs and is tested on the machine it is written on too. A host
+//! hands the engine its window and its gestures.
+
+pub mod engine;
+pub mod frame;
+pub mod globe;
+pub mod ground_fog;
+pub mod horizon;
+pub mod labels;
+pub mod output;
+pub mod render_layer;
+pub mod scene;
+pub mod settings;
+pub mod starfield;
+mod tile_grid;
+pub mod tiles;
+pub mod vulkan;
+
+pub use tiles::loader::LabelSettings;
+pub use labels::system_glyphs::{GlyphChoice, GlyphHost, SystemFonts};
+pub use engine::{EngineError, FrameStats, MapEngine, OVERVIEW_CREDIT, OverviewSettings, TileArchiveLocation, TileSettings};
+pub use map_style::support::{LabelFallbackPolicy, LabelLanguage};
+pub use globe::GlobeLightSettings;
+pub use labels::prepare::LabelBaseSettings;
+pub use settings::{GestureSettings, LabelGlyphs, MapSettings, SettingsError};
+pub use scene::{AtmosphereSettings, ExtrusionSettings, FogSettings, GroundFogSettings, SceneLightSettings, SceneSettings, SpaceSettings, StarfieldSettings, TreeSettings};

@@ -18,10 +18,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
-use map_render::labels::atlases::LabelImages;
-use map_render::{GlyphChoice, GlyphHost, LabelGlyphs, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
+use map_renderer::labels::atlases::LabelImages;
+use map_renderer::{GlyphChoice, GlyphHost, LabelGlyphs, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
 use ndk::native_window::NativeWindow;
-use raw_window_handle::{AndroidDisplayHandle, AndroidNdkWindowHandle, RawDisplayHandle, RawWindowHandle};
 
 fn init_logging() {
     android_logger::init_once(android_logger::Config::default().with_max_level(log::LevelFilter::Info).with_tag("ImmersiveMap"));
@@ -87,7 +86,7 @@ pub trait EngineLabelImages: Send + Sync {
 /// map's text, so the names are written in every script the device has a
 /// font for, shaped and fallen back as the system does. Measured from the
 /// and drawn from the threads that load the tiles, several at once. The core's
-/// `map_render::SystemFonts`; sizes are in pixels at the atlas's em, 48.
+/// `map_renderer::SystemFonts`; sizes are in pixels at the atlas's em, 48.
 #[uniffi::export(with_foreign)]
 pub trait EngineFonts: Send + Sync {
     /// A piece's advance and the box of its picture from its place on the
@@ -221,9 +220,11 @@ impl ImmersiveMapEngine {
     /// `labels`. The trees of the woods and the parks stand when
     /// `tree_model` brings the model (the library's
     /// `tree_broadleaf.immtree` asset, from the core's `map-assets`).
+    /// With `msaa` the edges of the ground and of what stands on it are
+    /// smooth, where the device can (`TileSettings::with_smooth_edges`).
     #[uniffi::constructor]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, glyphs: Option<EngineGlyphs>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
+    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, glyphs: Option<EngineGlyphs>, tree_model: Option<Vec<u8>>, msaa: bool) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let failed = |reason: String| {
             log::error!("the engine could not be made: {reason}");
@@ -234,15 +235,8 @@ impl ImmersiveMapEngine {
         let window = unsafe { NativeWindow::from_ptr(pointer) };
         // Before anything is made of the window: with no file there is nothing to draw by.
         let settings = with_glyphs(settings_of(&style_file, &system_language)?, glyphs);
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::VULKAN;
-        let instance = wgpu::Instance::new(descriptor);
-        let window_handle = AndroidNdkWindowHandle::new(window.ptr().cast());
-        let target = wgpu::SurfaceTargetUnsafe::RawHandle { raw_display_handle: Some(RawDisplayHandle::Android(AndroidDisplayHandle::new())), raw_window_handle: RawWindowHandle::AndroidNdk(window_handle) };
-        // Safety: the window is kept beside the engine and dropped after it, so it outlives the surface.
-        let surface = unsafe { instance.create_surface_unsafe(target) }.map_err(|error| failed(error.to_string()))?;
         let (width, height) = (width.max(1) as u32, height.max(1) as u32);
-        let mut tiles = TileSettings::new(Some(cache_dir.into()));
+        let mut tiles = TileSettings::new(Some(cache_dir.into())).with_smooth_edges(msaa);
         if let Some(archive) = overview_archive {
             tiles = tiles.with_overview(Arc::from(archive));
         }
@@ -257,7 +251,8 @@ impl ImmersiveMapEngine {
             let (text_atlas, thin_text_atlas) = if baked { (atlas(labels.text_atlas()), atlas(labels.thin_text_atlas())) } else { (None, None) };
             tiles = tiles.with_labels(LabelImages { text_atlas, thin_text_atlas, poi_sprites: Arc::from(poi_sprites) });
         }
-        let engine = pollster::block_on(MapEngine::with_surface(&instance, surface, width, height, f64::from(density), &tiles, &settings)).map_err(|error| failed(error.to_string()))?;
+        // Safety: the window is kept beside the engine and dropped after it.
+        let engine = unsafe { MapEngine::with_window(window.ptr().as_ptr().cast(), width, height, f64::from(density), &tiles, &settings) }.map_err(|error| failed(error.to_string()))?;
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }

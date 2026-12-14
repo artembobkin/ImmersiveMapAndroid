@@ -102,6 +102,30 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** [glyphs], as the render thread reads it. */
     private var labelGlyphs: ImmersiveMapGlyphs? = null
 
+    /**
+     * Whether the edges of the ground, the roads and the buildings are
+     * smooth: the world drawn with four samples a pixel, as the other
+     * engines' `msaa`. The GPU works about a half more for it. A device
+     * that cannot draws as without. An engine takes it when it is made,
+     * so a change makes a new one where the camera is. Main thread.
+     */
+    var msaa: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            render.post {
+                smoothEdges = value
+                val current = engine ?: return@post
+                pendingCamera = current.cameraPosition().toDoubleArray()
+                destroyEngine()
+                makeEngine()
+            }
+            requestFrame()
+        }
+
+    /** [msaa], as the render thread reads it. */
+    private var smoothEdges = false
+
     private val renderThread = HandlerThread("ImmersiveMapRender").apply { start() }
     private val render = Handler(renderThread.looper)
 
@@ -273,6 +297,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                         null -> null
                     },
                     TreeModel.read(context),
+                    smoothEdges,
                 )
             }
         } catch (failure: MapEngineException) {

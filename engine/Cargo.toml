@@ -3,7 +3,7 @@ name = "immersive-map-engine"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "The ImmersiveMap engine for Android: the core's native renderer (map-render) behind a binding UniFFI generates for the Kotlin library."
+description = "The ImmersiveMap engine for Android: the renderer (renderer/) behind a binding UniFFI generates for the Kotlin library."
 
 [lib]
 # cdylib is the library the Android app loads; the binding generator reads its interface from it.
@@ -33,17 +33,13 @@ map-assets = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "2
 map-style-file = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "29483df9a023aeae2a4a623ac280c6c79b89cdd2", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-# The shared engine code (github.com/artembobkin/ImmersiveMapCore), pinned to a commit.
-map-render = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "29483df9a023aeae2a4a623ac280c6c79b89cdd2" }
-wgpu = "30"
+map-renderer = { path = "../renderer" }
 log = "0.4"
 # Only for the one call UniFFI cannot make: the native window of a Surface.
 jni = "0.21"
 ndk = "0.9"
 ndk-sys = "0.6"
-raw-window-handle = "0.6"
 android_logger = "0.15"
-pollster = "0.4"
 
 [profile.release]
 opt-level = 3

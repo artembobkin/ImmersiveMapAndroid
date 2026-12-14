@@ -2,7 +2,7 @@
 
 [![License](https://img.shields.io/github/license/artembobkin/ImmersiveMapAndroid?style=flat-square)](LICENSE)
 
-ImmersiveMap Android is the Android port of [ImmersiveMap](https://github.com/artembobkin/ImmersiveMap), the Swift and Metal map engine for Apple platforms. The engine is Rust, drawing with [wgpu](https://wgpu.rs) over Vulkan, and the library an app adds is Kotlin with a Jetpack Compose entry.
+ImmersiveMap Android is the Android port of [ImmersiveMap](https://github.com/artembobkin/ImmersiveMap), the Swift and Metal map engine for Apple platforms. The engine is Rust, drawing with Vulkan, and the library an app adds is Kotlin with a Jetpack Compose entry.
 
 It shares its engine code with [ImmersiveMap Web](https://github.com/artembobkin/ImmersiveMapWeb) through [ImmersiveMapCore](https://github.com/artembobkin/ImmersiveMapCore): the camera, the presentation, the tile coverage, the tile parse and the style are the same Rust on both.
 
@@ -18,6 +18,7 @@ This is the start of the port. What works:
 - The labels on or off (`ImmersiveMapState.setLabelsEnabled`), and their language (`setLabelLanguage`, a code such as `"ru"`): the device's language by default, as the npm package's `labels.isEnabled` and `labels.language`. The names are written with the device's own fonts, in every script it has a font for (Arabic, Hindi, Japanese, Chinese and the rest), shaped as the system shapes them; a style file whose `labels.glyphs` is `baked` draws them from the library's atlases instead, Latin and Cyrillic only, the same on every device, and `glyphs = ImmersiveMapGlyphs.BAKED` says so over the file. The map stays on screen while its tiles are made again.
 - The buildings on the plane, from zoom 14: they rise out of the ground as their tiles arrive, in the day's or the night's colours. From zoom 16 they hide the street names behind them, and the name of a building stands on its roof.
 - The trees of the woods and the parks among them, from zoom 14, drawn with a lighter model below zoom 16.5, rising with their tiles in the day's or the night's colours. The tree model is ImmersiveMapCore's (`map-assets`).
+- Smooth edges when the app asks (`msaa = true` on `ImmersiveMap` and `ImmersiveMapView`), as the other engines' `msaa`: the world is drawn with four samples a pixel, which never leave the GPU's tile memory. Off by default: the GPU works about a half more for it.
 - The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 
@@ -27,7 +28,7 @@ It runs on a Lenovo TB373FU (Mali-G615, Android 16).
 
 ## Layout
 
-- The renderer is ImmersiveMapCore's `map-render`, a git dependency pinned to a commit in `engine/Cargo.toml`: the tiles, the frame and the drawing, free of the platform and tested there, on the host and on a device.
+- `renderer/`: the renderer, a Rust crate on Vulkan (`src/vulkan`): the tiles, the frame and the drawing, with the camera, the tile parse, the style and the shaders from ImmersiveMapCore, pinned to a commit. It draws off the screen too, so its tests run on the host and on a device.
 - `engine/`: the binding, a Rust crate built as the library the app loads. `src/android.rs` exports `ImmersiveMapEngine` through [UniFFI](https://mozilla.github.io/uniffi-rs/), and one hand-written JNI call that UniFFI cannot make: the native window of a `Surface`.
 - `immersivemap/`: the Android library. Its build compiles the engine with cargo-ndk, generates the Kotlin binding with UniFFI (`engine/uniffi.toml`), writes the core's assets into the library's (`engine/engine-assets.rs`: the overview archive, the label images and the tree model, from the pinned core), and writes the open source notices from Cargo's list of the crates the engine links and their licence files (`notices-header.txt` opens them). `ImmersiveMapView` owns the `Surface`, the render thread and the gestures, and `ImmersiveMap` is its Compose entry.
 - `app/`: the app the work in progress is run in.
@@ -55,10 +56,13 @@ Android Studio opens the project as it is.
 
 ## Testing
 
-The renderer's tests are ImmersiveMapCore's: they draw frames to a texture on the host's GPU, build every shader into pipelines, drive the gestures, and run on a device too (`scripts/test-android.sh` there). Here:
+The renderer's tests draw frames to a picture on the host's GPU, drive the gestures and compare what is drawn. The tiles they draw are ImmersiveMap Web's fixtures, read from its checkout beside this one or from the folder `FIXTURES` names, and the tests that need them are skipped without. A Mac needs `brew install vulkan-loader molten-vk vulkan-validationlayers`, and every Vulkan call is then checked by the validation layer.
 
 ```sh
-cd engine
+cd renderer
+cargo clippy --all-targets -- -D warnings
+cargo test
+cd ../engine
 cargo clippy --all-targets --features bindgen,assets -- -D warnings
 cargo ndk -t arm64-v8a clippy -- -D warnings      # the binding, with ANDROID_NDK_HOME set
 cd ..
