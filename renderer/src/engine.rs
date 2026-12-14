@@ -61,7 +61,7 @@ use crate::labels::surface::SurfaceLabelSubsystem;
 use crate::scene::{SceneSettings, frame_clear_color};
 use crate::shadow_pass::{GroundShadowMaskSubsystem, ShadowTargets};
 use crate::shadows::{ShadowInput, ShadowWindows};
-use crate::settings::{GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings};
+use crate::settings::{AttributionSettings, GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings};
 use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
 use crate::screen::ScreenProjection;
@@ -207,15 +207,14 @@ impl TileSettings {
         overview.is_enabled && self.overview_archive.is_some()
     }
 
-    /// The credits the badge shows: the tile source's, and the overview's
-    /// up to its zoom while it is laid in. The web's
-    /// `ImmersiveMapSettings.resolvedAttribution`, without the relief, which
-    /// this port does not draw yet.
-    pub fn resolved_attribution(&self, overview: &OverviewSettings) -> Attribution {
-        if self.attribution.is_empty() || !self.lays_overview(overview) {
-            return self.attribution.clone();
-        }
-        self.attribution.appending(AttributionCredit::in_zooms(OVERVIEW_CREDIT, 0.0..overview.credit_maximum_zoom))
+    /// The credits the badge shows by the settings: the app's own or the
+    /// tile source's, the overview's up to its zoom while it is laid in,
+    /// and the engine's before them (`AttributionSettings::resolved`).
+    /// Without the relief's, which this port does not draw yet.
+    pub fn resolved_attribution(&self, settings: &MapSettings) -> Attribution {
+        let overview = &settings.overview;
+        let credit = self.lays_overview(overview).then(|| AttributionCredit::in_zooms(OVERVIEW_CREDIT, 0.0..overview.credit_maximum_zoom));
+        settings.attribution.resolved(&self.attribution, credit)
     }
 
     /// The tiles' loader, reading and parsing as `settings` say, the labels
@@ -376,6 +375,10 @@ pub struct MapEngine {
     animated_zoom: AnimatedZoom,
     /// The credits of the map's data (`TileSettings::resolved_attribution`).
     attribution: Attribution,
+    /// The badge the host draws them in.
+    attribution_settings: AttributionSettings,
+    /// What the host gave the engine to resolve the credits with, kept for the settings to come.
+    credit_sources: TileSettings,
 }
 
 /// The zoom change of a vertical drag in the zoom zone, `translation_y`
@@ -568,7 +571,10 @@ impl MapEngine {
             bounds_pull_tick: None,
             upright_pull_tick: None,
             animated_zoom: AnimatedZoom::default(),
-            attribution: tiles.resolved_attribution(&settings.overview),
+            attribution: tiles.resolved_attribution(settings),
+            attribution_settings: settings.attribution.clone(),
+            // Only what the credits read: the caches and the fonts are the engine's own by now.
+            credit_sources: TileSettings { overview_archive: tiles.overview_archive.clone(), attribution: tiles.attribution.clone(), ..TileSettings::new(None) },
         })
     }
 
@@ -585,10 +591,24 @@ impl MapEngine {
 
     /// The badge's credits at the camera's zoom now, in order: what a host
     /// shows along the map's edge (the web's `attribution-badge-line`).
-    /// Ask again after a frame: a credit comes and goes with the zoom.
+    /// Ask again when `visible_credits_mask` changes: a credit comes and goes with the zoom.
     pub fn visible_credits(&self) -> Vec<String> {
         let zoom = self.camera.camera_state().zoom;
         self.attribution.credits_at_zoom(Some(zoom)).into_iter().map(|credit| credit.text.clone()).collect()
+    }
+
+    /// Which of the credits show at the camera's zoom now, a bit for each
+    /// in order. A host asks after every frame and reads the words only
+    /// when the bits change, so a frame that changes no credit makes no list.
+    pub fn visible_credits_mask(&self) -> u64 {
+        let zoom = Some(self.camera.camera_state().zoom);
+        let shown = |credit: &&AttributionCredit| !credit.text.is_empty() && credit.is_shown(zoom);
+        self.attribution.credits.iter().take(64).enumerate().filter(|(_, credit)| shown(credit)).fold(0, |mask, (index, _)| mask | 1 << index)
+    }
+
+    /// The badge the host draws the credits in, as the style file states it.
+    pub fn attribution_settings(&self) -> &AttributionSettings {
+        &self.attribution_settings
     }
 
     /// What surrounds the map: space and its stars, the air, the ground fog, the buildings.
@@ -664,6 +684,8 @@ impl MapEngine {
         self.camera_settings = settings.camera;
         self.gestures = settings.gestures;
         self.render_loop = settings.render_loop;
+        self.attribution = self.credit_sources.resolved_attribution(settings);
+        self.attribution_settings = settings.attribution.clone();
         self.motion = settings.camera_motion;
         self.pitch_follow.set_half_life(settings.camera_motion.pitch_follow);
         self.bearing_follow.set_half_life(settings.camera_motion.bearing_follow);

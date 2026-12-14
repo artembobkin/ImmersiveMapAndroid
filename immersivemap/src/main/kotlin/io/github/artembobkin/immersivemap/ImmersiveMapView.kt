@@ -13,6 +13,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.AttributeSet
 import android.view.Choreographer
 import android.view.GestureDetector
@@ -24,6 +25,7 @@ import android.view.SurfaceView
 import android.view.TextureView
 import android.view.VelocityTracker
 import android.widget.FrameLayout
+import io.github.artembobkin.immersivemap.engine.AttributionBadge
 import io.github.artembobkin.immersivemap.engine.FlightAltitudeStyle
 import io.github.artembobkin.immersivemap.engine.FlightRouteStyle
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
@@ -63,6 +65,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      * A credit comes and goes with the zoom.
      */
     var onCredits: ((credits: List<String>) -> Unit)? = null
+
+    /** Called on the main thread with the badge the credits are drawn in, as the style file states it, when the settings are taken. */
+    internal var onAttribution: ((badge: AttributionBadge) -> Unit)? = null
 
     /**
      * Called on the main thread when the map cannot be drawn, with why (no
@@ -184,6 +189,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private val renderThread = HandlerThread("ImmersiveMapRender").apply { start() }
     private val render = Handler(renderThread.looper)
 
+    /**
+     * The main thread, for what the render thread has to say there. The
+     * view's own `post` is not for another thread while the view is not
+     * attached to a window, and the first settings are read before it is.
+     */
+    private val main = Handler(Looper.getMainLooper())
+
     /** The engine, null with no surface. Written on the render thread, which alone commands it: other threads only ask ([ask]). */
     @Volatile
     private var engine: ImmersiveMapEngine? = null
@@ -229,7 +241,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private fun endFlight(landed: Boolean) {
         val completion = flightCompletion ?: return
         flightCompletion = null
-        post { completion(landed) }
+        main.post { completion(landed) }
     }
 
     /** Tells the controller where the camera stands when a frame moved it. Render thread. */
@@ -239,7 +251,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         if (now == reportedCamera) return
         reportedCamera = now
         val position = ImmersiveMapCameraPosition(now[0], now[1], now[2], now[3].toFloat(), now[4].toFloat())
-        post { controller.moved(position) }
+        main.post { controller.moved(position) }
     }
 
     /** Puts the camera at a position at once: a flight ends unlanded. */
@@ -292,7 +304,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** The controller's pins changed, on any thread. */
     private val pinsChanged: () -> Unit = {
         // The selected pin may be gone.
-        post { selectionHandler.featureChanged() }
+        main.post { selectionHandler.featureChanged() }
         if (pinsAwaited.compareAndSet(false, true)) {
             render.post {
                 pinsAwaited.set(false)
@@ -310,8 +322,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         engine.setPins(controller?.snapshot().orEmpty())
     }
 
-    /** The credits last handed to [onCredits]. Render thread only. */
-    private var credits: List<String>? = null
+    /** Which credits were last handed to [onCredits], a bit for each (`visibleCreditsMask`), and null before the first. Render thread only. */
+    private var credits: ULong? = null
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         frameRequested = false
@@ -321,11 +333,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             if (flightCompletion != null && !engine.isFlying()) endFlight(landed = true)
             val tiles = engine.render()
             reportCamera(engine)
-            onFrame?.let { listener -> post { listener(tiles) } }
-            val now = engine.visibleCredits()
-            if (now != credits) {
-                credits = now
-                post { onCredits?.invoke(now) }
+            onFrame?.let { listener -> main.post { listener(tiles) } }
+            // A frame that changes no credit reads no words.
+            val shown = engine.visibleCreditsMask()
+            if (shown != credits) {
+                credits = shown
+                val words = engine.visibleCredits()
+                main.post { onCredits?.invoke(words) }
             }
             if (forcesFrames || animating) {
                 // A moving camera is drawn at every refresh of the screen.
@@ -368,9 +382,15 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /**
      * Whether the map is drawn where what is behind the view shows through
-     * it, null before the first settings. Render thread only.
+     * it: in the view's own layer, and on a surface of its own otherwise,
+     * which the view starts with. Render thread only.
      */
-    private var drawsTransparent: Boolean? = null
+    private var drawsTransparent = false
+
+    init {
+        // The surface is asked for as the view is made: it arrives with the window, as early as it can.
+        showMapOn(transparent = false)
+    }
 
     /**
      * Puts the map on a surface of its own, or in the view's own layer.
@@ -392,11 +412,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             SurfaceView(context).also { it.holder.addCallback(this) }
         }
         addView(surface, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        // The child's surface is made on the window's next pass, which adding the child alone does not always bring.
+        invalidate()
     }
 
     /** Shows why the map is not drawn, or the map again with null. Render thread. */
     private fun report(reason: String?) {
-        post {
+        main.post {
             if (error == reason) return@post
             error = reason
             invalidate()
@@ -434,7 +456,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val transparent = bytes != null && styleFileSpaceIsTransparent(bytes)
         if (drawsTransparent != transparent) {
             drawsTransparent = transparent
-            post { showMapOn(transparent) }
+            main.post { showMapOn(transparent) }
             return
         }
         val current = engine
@@ -486,6 +508,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val loop = engine.renderLoop()
         forcesFrames = loop.forceContinuousRendering
         fadeFrameDelayMillis = (MILLIS_PER_SECOND / loop.labelFadeFramesPerSecond.toInt().coerceAtLeast(1) - FADE_FRAME_MARGIN_MILLIS).coerceAtLeast(0L)
+        // Other settings may show other credits: the line is read again with the next frame.
+        credits = null
+        val badge = engine.attributionBadge()
+        main.post { onAttribution?.invoke(badge) }
     }
 
     /** Makes the engine over the surface, when there is one and a style file to draw by. Render thread. */
@@ -534,8 +560,6 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        // A view given no settings says so in the map's place.
-        render.post { if (drawsTransparent == null) takeSettings(style) }
         try {
             context.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(networkCallback)
             listensToNetwork = true
@@ -628,7 +652,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         val (width, height) = holder.surfaceFrame.let { it.width() to it.height() }
-        surfaceArrived(holder.surface, width, height)
+        surfaceArrived(holder.surface, width, height, transparent = false)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
@@ -643,7 +667,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
         val surface = Surface(texture)
         layerSurface = surface
-        surfaceArrived(surface, width, height)
+        surfaceArrived(surface, width, height, transparent = true)
     }
 
     override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
@@ -660,8 +684,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
 
     /** A surface to draw the map to. Main thread. */
-    private fun surfaceArrived(arrived: Surface, width: Int, height: Int) {
+    private fun surfaceArrived(arrived: Surface, width: Int, height: Int, transparent: Boolean) {
         render.post {
+            // A surface the settings have already turned away from is on its way out: no engine is made for it.
+            if (transparent != drawsTransparent) return@post
             surface = arrived
             surfaceWidth = width
             surfaceHeight = height
@@ -719,7 +745,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             // The frame on screen says what was tapped: the answer follows the frames in the render thread's queue.
             render.post {
                 val pin = engine?.pinAt(x / density.toDouble(), y / density.toDouble())
-                post { selectionHandler.tap(pin?.let { ImmersiveMapSelection(ImmersiveMapSelection.Kind.pin, it.toLong()) }, x, y) }
+                main.post { selectionHandler.tap(pin?.let { ImmersiveMapSelection(ImmersiveMapSelection.Kind.pin, it.toLong()) }, x, y) }
             }
         }
 

@@ -37,5 +37,5 @@ pub use map_style::support::{LabelFallbackPolicy, LabelLanguage};
 pub use globe::GlobeLightSettings;
 pub use map_camera::flight::{FlightAltitude, FlightRoute};
 pub use labels::prepare::LabelBaseSettings;
-pub use settings::{GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings, SettingsError, TileLoadingSettings};
+pub use settings::{AttributionPosition, AttributionSettings, AttributionSize, GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings, SettingsError, TileLoadingSettings};
 pub use scene::{AtmosphereSettings, ExtrusionSettings, FogSettings, GroundFogSettings, SceneLightSettings, SceneSettings, SpaceSettings, StarfieldSettings, TreeSettings};

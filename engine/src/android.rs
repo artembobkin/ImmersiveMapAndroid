@@ -225,6 +225,32 @@ pub struct RenderLoop {
     pub label_fade_frames_per_second: u32,
 }
 
+/// The badge of the data's credits, as the style file states it
+/// (`attribution`): the view draws it over the map.
+#[derive(uniffi::Record)]
+pub struct AttributionBadge {
+    pub is_visible: bool,
+    /// 0 small, 1 regular, 2 large.
+    pub size: u8,
+    /// 0 bottom trailing, 1 bottom leading, 2 top trailing, 3 top leading, 4 bottom centre, 5 top centre.
+    pub position: u8,
+    /// The distance between the badge and the view's edges, points.
+    pub margin: f64,
+    pub respects_bottom_safe_area: bool,
+    /// The text's colour, red, green, blue and alpha from 0 to 1, and the badge's own white without one.
+    pub text_color: Option<Vec<f32>>,
+    pub emphasizes_leading_credit: bool,
+    pub scrolls_when_overflowing: bool,
+    /// The scroll's speed, points a second.
+    pub scroll_speed: f64,
+    /// The rest at each end of the scroll, seconds.
+    pub scroll_pause_seconds: f64,
+    /// Where a tap on the badge leads.
+    pub link_url: Option<String>,
+    /// Whether the app is to be told that it shows no credit the data's licences ask for.
+    pub warrants_hidden_notice: bool,
+}
+
 /// What the app's code sets over the style file's labels: `None` leaves
 /// what the file says.
 #[derive(Default)]
@@ -369,6 +395,46 @@ impl ImmersiveMapEngine {
     /// order: the badge's line. A credit comes and goes with the zoom.
     pub fn visible_credits(&self) -> Vec<String> {
         self.engine().visible_credits()
+    }
+
+    /// Which of the credits show at the camera's zoom now, a bit for
+    /// each: the view asks after every frame, and reads the words only
+    /// when the bits change.
+    pub fn visible_credits_mask(&self) -> u64 {
+        self.engine().visible_credits_mask()
+    }
+
+    /// The badge the view draws the credits in, as the style file states it.
+    pub fn attribution_badge(&self) -> AttributionBadge {
+        use map_renderer::{AttributionPosition as Position, AttributionSize as Size};
+        let engine = self.engine();
+        let settings = engine.attribution_settings();
+        let attribution = engine.attribution();
+        AttributionBadge {
+            is_visible: settings.is_visible,
+            size: match settings.size {
+                Size::Small => 0,
+                Size::Regular => 1,
+                Size::Large => 2,
+            },
+            position: match settings.position {
+                Position::BottomTrailing => 0,
+                Position::BottomLeading => 1,
+                Position::TopTrailing => 2,
+                Position::TopLeading => 3,
+                Position::BottomCenter => 4,
+                Position::TopCenter => 5,
+            },
+            margin: settings.margin,
+            respects_bottom_safe_area: settings.respects_bottom_safe_area,
+            text_color: settings.text_color.map(Vec::from),
+            emphasizes_leading_credit: settings.emphasizes_leading_credit,
+            scrolls_when_overflowing: settings.scrolls_when_overflowing,
+            scroll_speed: settings.scroll_speed,
+            scroll_pause_seconds: settings.scroll_pause_seconds,
+            link_url: attribution.link_url.clone(),
+            warrants_hidden_notice: settings.warrants_hidden_notice(attribution),
+        }
     }
 
     /// Whether tiles are on their way: the view draws again until they land.

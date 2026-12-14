@@ -3,29 +3,17 @@
 
 package io.github.artembobkin.immersivemap
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import io.github.artembobkin.immersivemap.engine.AttributionBadge
 
 /**
  * What an app holds to command a map it shows with [ImmersiveMap]. A command
@@ -108,17 +96,9 @@ class ImmersiveMapState internal constructor() {
 fun rememberImmersiveMapState(): ImmersiveMapState = remember { ImmersiveMapState() }
 
 /**
- * Where a tap on the credits leads: the licence of the map's tiles,
- * OpenStreetMap data under the ODbL (the web's `ImmersiveMapTilesService.attribution`).
- */
-private const val ATTRIBUTION_URL = "https://www.openstreetmap.org/copyright"
-
-/** The credits' separator on the line, as the web's badge. */
-private const val CREDIT_SEPARATOR = " · "
-
-/**
- * The map, drawn by [settings], with its data's credits in the bottom
- * right corner, which open the tiles' licence when tapped. Every setting of
+ * The map, drawn by [settings], with its data's credits in a badge along
+ * its edge, which opens the data's licence when tapped
+ * ([ImmersiveMapSettings.attributionSettings]). Every setting of
  * the map is a style file's, with what the app's code sets over it by the
  * modifiers of [ImmersiveMapSettings]. [ImmersiveMapStyleFile.day] and
  * [ImmersiveMapStyleFile.night] are the two files the library ships.
@@ -146,8 +126,8 @@ fun ImmersiveMap(
     selection: ImmersiveMapSelectionController? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
-    val uriHandler = LocalUriHandler.current
     var credits by remember { mutableStateOf(emptyList<String>()) }
+    var badge by remember { mutableStateOf<AttributionBadge?>(null) }
     Box(modifier) {
         AndroidView(
             modifier = Modifier.fillMaxSize(),
@@ -155,6 +135,10 @@ fun ImmersiveMap(
                 ImmersiveMapView(context).also { view ->
                     view.settings = settings
                     view.onCredits = { credits = it }
+                    view.onAttribution = {
+                        badge = it
+                        AttributionHiddenNotice.warnIfWarranted(it)
+                    }
                     state.attach(view)
                 }
             },
@@ -172,16 +156,7 @@ fun ImmersiveMap(
                 view.selection = null
             },
         )
-        if (credits.isNotEmpty()) BasicText(
-            credits.joinToString(CREDIT_SEPARATOR),
-            Modifier
-                .align(Alignment.BottomEnd)
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .background(Color(0xB3FFFFFF))
-                .clickable { uriHandler.openUri(ATTRIBUTION_URL) }
-                .padding(horizontal = 6.dp, vertical = 2.dp),
-            style = TextStyle(color = Color(0xFF333333), fontSize = 11.sp),
-        )
+        badge?.let { ImmersiveMapAttributionBadge(credits, it) }
     }
 }
 

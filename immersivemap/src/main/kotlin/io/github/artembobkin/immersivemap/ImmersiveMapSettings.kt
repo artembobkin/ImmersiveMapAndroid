@@ -4,9 +4,11 @@
 package io.github.artembobkin.immersivemap
 
 import android.content.Context
+import android.graphics.Color
 import androidx.annotation.ColorInt
 import io.github.artembobkin.immersivemap.engine.SettingChange
 import io.github.artembobkin.immersivemap.engine.styleFileWith
+import org.json.JSONArray
 import org.json.JSONObject
 
 /** A place on the Earth, degrees. */
@@ -317,6 +319,74 @@ class ImmersiveMapSettings private constructor(
         "renderLoop.forceContinuousRendering" to forceContinuousRendering?.json(),
         "renderLoop.labelFadeFramesPerSecond" to labelFadeFramesPerSecond?.coerceAtLeast(1)?.json(),
     )
+
+    // The credits.
+
+    /**
+     * The badge of the data's credits. [margin] is the distance between
+     * the badge and the map's edges in density-independent pixels, after
+     * the system's bars: zero, as in the engine's style files, keeps the
+     * badge tight in its corner. With [respectsBottomSafeArea] a badge at
+     * the bottom stays above the gesture bar, and without it the badge
+     * sits on the bottom edge, moved in from the sides clear of the
+     * screen's rounded corners. [textColor] is the line's colour, white
+     * in the engine's style files, and a colour with an alpha under 255
+     * makes the badge translucent. With [emphasizesLeadingCredit] the
+     * first credit is bold and the rest a shade dimmer.
+     *
+     * [showsEngineCredit] keeps the engine's own credit, "Powered by
+     * ImmersiveMap", at the start of the line: a courtesy and no term of
+     * a licence. A line too wide for the map scrolls from its start to
+     * its end and back while [scrollsWhenOverflowing], [scrollSpeed]
+     * density-independent pixels a second with [scrollPauseSeconds] of
+     * rest at each end. With the system's animations off it is cut with an ellipsis.
+     *
+     * A hidden badge leaves the data's credit to the app: the licences of
+     * the map's data ask for it near the map. [isProvidedExternally] says
+     * that the app shows it, which is all it does.
+     */
+    fun attributionSettings(
+        isVisible: Boolean? = null,
+        size: ImmersiveMapAttributionSize? = null,
+        position: ImmersiveMapAttributionPosition? = null,
+        margin: Float? = null,
+        respectsBottomSafeArea: Boolean? = null,
+        @ColorInt textColor: Int? = null,
+        emphasizesLeadingCredit: Boolean? = null,
+        isProvidedExternally: Boolean? = null,
+        showsEngineCredit: Boolean? = null,
+        scrollsWhenOverflowing: Boolean? = null,
+        scrollSpeed: Float? = null,
+        scrollPauseSeconds: Float? = null,
+    ) = changed(
+        "attribution.isVisible" to isVisible?.json(),
+        "attribution.size" to size?.key?.json(),
+        "attribution.position" to position?.key?.json(),
+        "attribution.margin" to margin?.coerceAtLeast(0f)?.json(),
+        "attribution.respectsBottomSafeArea" to respectsBottomSafeArea?.json(),
+        "attribution.textColor" to textColor?.let { JSONArray(listOf(Color.red(it), Color.green(it), Color.blue(it), Color.alpha(it)).map { channel -> channel / 255.0 }).toString() },
+        "attribution.emphasizesLeadingCredit" to emphasizesLeadingCredit?.json(),
+        "attribution.isProvidedExternally" to isProvidedExternally?.json(),
+        "attribution.showsEngineCredit" to showsEngineCredit?.json(),
+        "attribution.scrollsWhenOverflowing" to scrollsWhenOverflowing?.json(),
+        "attribution.scrollSpeed" to scrollSpeed?.json(),
+        "attribution.scrollPauseSeconds" to scrollPauseSeconds?.coerceAtLeast(0f)?.json(),
+    )
+
+    /**
+     * The credit the badge shows in place of the hosted tiles': an app
+     * that draws its own data states the credit of that data. Null is the
+     * hosted tiles' credit again. [ImmersiveMapAttribution.none] takes
+     * the whole credit off the badge, the overview's with it, and leaves
+     * it to the app to show.
+     */
+    fun attribution(attribution: ImmersiveMapAttribution?) = changed("attribution.attributionOverride" to (attribution?.json() ?: NULL))
+
+    /** The line's own colour again: the badge's white. */
+    fun noAttributionTextColor() = changed("attribution.textColor" to NULL)
+
+    /** Says that the app shows the data's credit itself, in an overlay or a screen of its own: a hidden badge is then no news. Nothing else changes. */
+    fun attributionProvidedExternally(isProvidedExternally: Boolean = true) = changed("attribution.isProvidedExternally" to isProvidedExternally.json())
 
     // The tiles.
 

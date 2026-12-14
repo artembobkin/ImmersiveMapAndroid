@@ -667,11 +667,14 @@ fn the_overview_paints_the_biomes_on_the_globe_and_credits_them() {
     let differing = plain_pixels.as_chunks::<4>().0.iter().zip(overview_pixels.as_chunks::<4>().0).filter(|(a, b)| a[..3].iter().zip(&b[..3]).any(|(a, b)| a.abs_diff(*b) > 8)).count();
     assert!(differing as f64 > 0.2 * (1080.0 * 1920.0), "the overview changes much of the planet: {differing} pixels");
 
-    // The credit: below zoom 8 with the overview, never without.
-    assert_eq!(overview.visible_credits(), ["© OpenStreetMap", map_renderer::OVERVIEW_CREDIT]);
-    assert_eq!(plain.visible_credits(), ["© OpenStreetMap"]);
+    // The credit: below zoom 8 with the overview, never without, after the engine's own and the tiles'.
+    const ENGINE: &str = "Powered by ImmersiveMap";
+    assert_eq!(overview.visible_credits(), [ENGINE, "© OpenStreetMap", map_renderer::OVERVIEW_CREDIT]);
+    assert_eq!(overview.visible_credits_mask(), 0b111);
+    assert_eq!(plain.visible_credits(), [ENGINE, "© OpenStreetMap"]);
     overview.set_camera_position(8.0, 20.0, 8.5, 0.0, 0.0).expect("nearer");
-    assert_eq!(overview.visible_credits(), ["© OpenStreetMap"]);
+    assert_eq!(overview.visible_credits(), [ENGINE, "© OpenStreetMap"]);
+    assert_eq!(overview.visible_credits_mask(), 0b011);
 }
 
 #[test]

@@ -11,6 +11,7 @@
 use map_camera::settings::{BoundsEdgeBehavior, CameraBounds, PullCurve};
 use map_camera::{CameraSettings, PresentationSettings};
 use map_style::style::default::{ProtomapsBasemapMapStyle, ProtomapsBasemapTheme};
+use map_style::style::{Attribution, AttributionCredit};
 use map_style::support::{LabelFallbackPolicy, LabelLanguage};
 use serde::Deserialize;
 
@@ -76,6 +77,82 @@ pub struct RenderLoopSettings {
     pub label_fade_frames_per_second: u32,
 }
 
+/// The badge's size: its text and the insets round it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttributionSize {
+    Small,
+    Regular,
+    Large,
+}
+
+/// Where the badge sits in the map's view. Leading and trailing follow the writing direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AttributionPosition {
+    BottomTrailing,
+    BottomLeading,
+    TopTrailing,
+    TopLeading,
+    BottomCenter,
+    TopCenter,
+}
+
+/// The badge of the data's credits: the style file's `attribution`
+/// (`ImmersiveMapSettings.AttributionSettings`). The host draws the badge,
+/// and the engine says which credits are on its line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttributionSettings {
+    pub is_visible: bool,
+    pub size: AttributionSize,
+    pub position: AttributionPosition,
+    /// The distance between the badge and the view's edges, points, after the safe area.
+    pub margin: f64,
+    /// Whether a badge at the bottom stays above the bottom safe area.
+    pub respects_bottom_safe_area: bool,
+    /// The text's colour, and the badge's own white without one.
+    pub text_color: Option<[f32; 4]>,
+    /// Whether the first credit leads: bold, the rest a shade dimmer.
+    pub emphasizes_leading_credit: bool,
+    /// The app shows the credit itself: no warning about a hidden badge.
+    pub is_provided_externally: bool,
+    /// Whether the engine's own credit opens the line.
+    pub shows_engine_credit: bool,
+    /// The credit in place of the tile source's. An empty one takes the whole credit off the badge.
+    pub attribution_override: Option<Attribution>,
+    /// Whether a line too wide for the view scrolls from its start to its end and back.
+    pub scrolls_when_overflowing: bool,
+    /// The scroll's speed, points a second.
+    pub scroll_speed: f64,
+    /// The rest at each end of the scroll, seconds.
+    pub scroll_pause_seconds: f64,
+}
+
+impl AttributionSettings {
+    /// What the badge shows (`ImmersiveMapSettings.resolvedAttribution`):
+    /// the app's override or else the tile `source`'s credit, after it
+    /// the `overview`'s credit while it is laid into the tiles, and the
+    /// engine's own before them all while the settings keep it. An empty
+    /// credit stays empty: the app took the whole of it off the badge.
+    pub fn resolved(&self, source: &Attribution, overview: Option<AttributionCredit>) -> Attribution {
+        let mut resolved = self.attribution_override.clone().unwrap_or_else(|| source.clone());
+        if resolved.is_empty() {
+            return resolved;
+        }
+        resolved.credits.extend(overview);
+        if self.shows_engine_credit {
+            resolved.credits.insert(0, Attribution::engine_credit());
+        }
+        resolved
+    }
+
+    /// Whether the app is to be told that the data's licences ask for a
+    /// credit it does not show (`AttributionHiddenNotice`).
+    pub fn warrants_hidden_notice(&self, resolved: &Attribution) -> bool {
+        !self.is_provided_externally && (!self.is_visible || resolved.is_empty())
+    }
+}
+
 /// How the tiles are fetched and kept on disk: the style file's
 /// `tiles.network`, `tiles.parsing` and `tiles.cache`.
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +187,8 @@ pub struct MapSettings {
     pub gestures: GestureSettings,
     /// How often the map is drawn (`renderLoop`).
     pub render_loop: RenderLoopSettings,
+    /// The badge of the data's credits (`attribution`).
+    pub attribution: AttributionSettings,
     /// What moves the camera between the gestures (`camera`, the rest of it).
     pub camera_motion: CameraMotionSettings,
     /// Where the globe unrolls into the plane (`presentation`).
@@ -272,6 +351,39 @@ struct SettingsRepr {
     labels: LabelsRepr,
     scene: SceneSettings,
     pins: PinSettings,
+    attribution: AttributionRepr,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttributionRepr {
+    is_visible: bool,
+    size: AttributionSize,
+    position: AttributionPosition,
+    margin: f64,
+    respects_bottom_safe_area: bool,
+    text_color: Option<[f32; 4]>,
+    emphasizes_leading_credit: bool,
+    is_provided_externally: bool,
+    shows_engine_credit: bool,
+    attribution_override: Option<AttributionOverrideRepr>,
+    scrolls_when_overflowing: bool,
+    scroll_speed: f64,
+    scroll_pause_seconds: f64,
+}
+
+#[derive(Deserialize)]
+struct AttributionOverrideRepr {
+    credits: Vec<AttributionCreditRepr>,
+    #[serde(rename = "linkURL")]
+    link_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AttributionCreditRepr {
+    text: String,
+    zoom_range: Option<RangeRepr>,
 }
 
 #[derive(Deserialize)]
@@ -557,6 +669,27 @@ impl MapSettings {
                 drag_zoom_velocity_limit: camera.drag_zoom_velocity_limit,
             },
             render_loop: repr.render_loop,
+            attribution: {
+                let badge = repr.attribution;
+                AttributionSettings {
+                    is_visible: badge.is_visible,
+                    size: badge.size,
+                    position: badge.position,
+                    margin: badge.margin,
+                    respects_bottom_safe_area: badge.respects_bottom_safe_area,
+                    text_color: badge.text_color,
+                    emphasizes_leading_credit: badge.emphasizes_leading_credit,
+                    is_provided_externally: badge.is_provided_externally,
+                    shows_engine_credit: badge.shows_engine_credit,
+                    attribution_override: badge.attribution_override.map(|attribution| {
+                        let credits = attribution.credits.into_iter().map(|credit| AttributionCredit { text: credit.text, zoom_range: credit.zoom_range.map(|range| range.lower_bound..range.upper_bound) });
+                        Attribution::new(credits.collect(), attribution.link_url)
+                    }),
+                    scrolls_when_overflowing: badge.scrolls_when_overflowing,
+                    scroll_speed: badge.scroll_speed,
+                    scroll_pause_seconds: badge.scroll_pause_seconds,
+                }
+            },
             camera_motion: CameraMotionSettings {
                 maximum_absolute_bearing: camera.maximum_absolute_bearing,
                 globe_bearing_limit: camera.globe_bearing_limit.map(|limit| GlobeBearingLimit { minimum_absolute_bearing: limit.minimum_absolute_bearing, unlock_zoom: limit.unlock_zoom }),
@@ -750,6 +883,19 @@ mod tests {
         let rgb = r#"{"3":[0.1,0.2,0.3]}"#;
         let rgba = r#"{"3":[0.1,0.2,0.3,1]}"#;
         let paths: &[(&str, &str)] = &[
+            ("attribution.isVisible", "false"),
+            ("attribution.size", r#""large""#),
+            ("attribution.position", r#""topCenter""#),
+            ("attribution.margin", "12"),
+            ("attribution.respectsBottomSafeArea", "true"),
+            ("attribution.textColor", "[0.1,0.2,0.3,0.5]"),
+            ("attribution.emphasizesLeadingCredit", "true"),
+            ("attribution.isProvidedExternally", "true"),
+            ("attribution.showsEngineCredit", "false"),
+            ("attribution.scrollsWhenOverflowing", "false"),
+            ("attribution.scrollSpeed", "45"),
+            ("attribution.scrollPauseSeconds", "1"),
+            ("attribution.attributionOverride", r#"{"credits":[{"text":"© A survey","zoomRange":{"lowerBound":2,"upperBound":9}}],"linkURL":null}"#),
             ("camera.highZoomPitchExtension", "0.2"),
             ("camera.highZoomPitchExtensionStartZoom", "14"),
             ("camera.highZoomPitchExtensionEndZoom", "16"),
@@ -847,6 +993,10 @@ mod tests {
         assert_eq!((settings.camera_motion.pitch_follow, settings.camera_motion.maximum_absolute_bearing), (None, Some(1.5)));
         assert_eq!(settings.render_loop, RenderLoopSettings { force_continuous_rendering: true, interaction_frames_per_second: 90, label_fade_frames_per_second: 20 });
         assert!(!settings.labels.is_prepared);
+        let badge = &settings.attribution;
+        assert_eq!((badge.is_visible, badge.size, badge.position, badge.margin), (false, AttributionSize::Large, AttributionPosition::TopCenter, 12.0));
+        assert_eq!((badge.text_color, badge.shows_engine_credit, badge.scroll_speed), (Some([0.1, 0.2, 0.3, 0.5]), false, 45.0));
+        assert_eq!(badge.attribution_override, Some(Attribution::new(vec![AttributionCredit::in_zooms("© A survey", 2.0..9.0)], None)));
         let loading = &settings.tile_loading;
         assert_eq!(loading.request_headers, [("Authorization".to_owned(), "Bearer of-a-test".to_owned())]);
         assert_eq!((loading.maximum_concurrent_loads, loading.keeps_on_disk, loading.clears_disk_on_launch, loading.disk_time_to_live, loading.disk_bytes), (2, false, true, 3600.0, 1_048_576));

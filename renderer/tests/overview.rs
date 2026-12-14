@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use map_renderer::tiles::archive::{Archive, FileRanges, MemoryRanges};
 use map_renderer::tiles::loader::merge_tiles;
-use map_renderer::{MapSettings, OVERVIEW_CREDIT, OverviewSettings, TileSettings};
+use map_renderer::settings::style_file_with;
+use map_renderer::{AttributionSettings, MapSettings, OVERVIEW_CREDIT, OverviewSettings, TileSettings};
 
 fn overview() -> Archive {
     Archive::new(Box::new(MemoryRanges::new("overview", Arc::from(map_assets::OVERVIEW.bytes))))
@@ -58,10 +59,15 @@ fn the_overviews_credit_shows_below_its_zoom_while_it_is_laid_in() {
     let day = MapSettings::day("en").overview;
     assert_eq!(day, OverviewSettings { is_enabled: true, credit_maximum_zoom: 8.0 });
     // A host that ships no overview credits none.
-    assert_eq!(base.resolved_attribution(&day), base.attribution);
+    let file = MapSettings::day("en");
+    let plain = MapSettings { attribution: AttributionSettings { shows_engine_credit: false, ..file.attribution.clone() }, ..file.clone() };
+    assert_eq!(base.resolved_attribution(&plain), base.attribution);
     let shipped = base.clone().with_overview(Arc::from(map_assets::OVERVIEW.bytes));
     assert_eq!(map_assets::OVERVIEW_CREDIT, OVERVIEW_CREDIT, "the renderer's words are the asset's");
-    let shown = |settings: &TileSettings, overview: &OverviewSettings, zoom: f64| settings.resolved_attribution(overview).credits_at_zoom(Some(zoom)).iter().map(|credit| credit.text.clone()).collect::<Vec<_>>();
+    let shown = |settings: &TileSettings, overview: &OverviewSettings, zoom: f64| {
+        let settings = settings.resolved_attribution(&MapSettings { overview: *overview, ..plain.clone() });
+        settings.credits_at_zoom(Some(zoom)).iter().map(|credit| credit.text.clone()).collect::<Vec<_>>()
+    };
     assert_eq!(shown(&shipped, &day, 2.0), ["© OpenStreetMap", OVERVIEW_CREDIT]);
     assert_eq!(shown(&shipped, &day, 7.99), ["© OpenStreetMap", OVERVIEW_CREDIT]);
     assert_eq!(shown(&shipped, &day, 8.0), ["© OpenStreetMap"]);
@@ -72,4 +78,21 @@ fn the_overviews_credit_shows_below_its_zoom_while_it_is_laid_in() {
     let off = OverviewSettings { is_enabled: false, ..day };
     assert!(!shipped.lays_overview(&off));
     assert_eq!(shown(&shipped, &off, 2.0), ["© OpenStreetMap"]);
+    // The engine's own credit opens the line by the day's file.
+    let words = |attribution: map_style::style::Attribution| attribution.credits.into_iter().map(|credit| credit.text).collect::<Vec<_>>();
+    assert_eq!(words(shipped.resolved_attribution(&file)), ["Powered by ImmersiveMap", "© OpenStreetMap", OVERVIEW_CREDIT]);
+    // An app with its own data states the credit of it, and an empty one takes the whole line off the badge.
+    let with = |value: &str| {
+        let changed = style_file_with(map_renderer::settings::DAY_FILE, &[("attribution.attributionOverride".to_owned(), value.to_owned())]).expect("the file takes a credit");
+        MapSettings::from_style_file(&changed, "en").expect("read back")
+    };
+    let own = with(r#"{"credits": [{"text": "© A survey", "zoomRange": null}, {"text": "© Its roads", "zoomRange": {"lowerBound": 10, "upperBound": 24}}], "linkURL": "https://example.org/licence"}"#);
+    let resolved = shipped.resolved_attribution(&own);
+    assert_eq!(resolved.link_url.as_deref(), Some("https://example.org/licence"));
+    assert_eq!(resolved.credits_at_zoom(Some(4.0)).iter().map(|credit| credit.text.as_str()).collect::<Vec<_>>(), ["Powered by ImmersiveMap", "© A survey", OVERVIEW_CREDIT]);
+    assert!(!own.attribution.warrants_hidden_notice(&resolved));
+    let none = with(r#"{"credits": [], "linkURL": null}"#);
+    let resolved = shipped.resolved_attribution(&none);
+    assert!(resolved.is_empty() && resolved.credits.is_empty());
+    assert!(none.attribution.warrants_hidden_notice(&resolved));
 }
