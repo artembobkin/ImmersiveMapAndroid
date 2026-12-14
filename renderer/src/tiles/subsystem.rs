@@ -35,8 +35,8 @@
 //! ground in the style's colours (`GlobeCapSubsystem`), and fade out over
 //! the first third of the unroll.
 //!
-//! On the plane the far rings' ground is drawn from pictures of its tiles
-//! (`raster`), and the horizon backdrop with it.
+//! The far rings' ground is drawn from pictures of its tiles (`raster`),
+//! on the plane and on the sphere, and the plane's horizon backdrop with it.
 //!
 //! Not yet here: the relief (its uniforms are bound at strength zero).
 
@@ -242,6 +242,8 @@ struct RasterDraw {
     tile: TileKey,
     instance: u32,
     stencil: u32,
+    /// The cells a side of the grid it is drawn on.
+    cells: u32,
 }
 
 /// A picture the frame draws before its passes: the tile's fill runs at the frame's zoom.
@@ -251,7 +253,20 @@ struct RasterBake {
     spans: Vec<(u32, u32)>,
 }
 
-/// The cells a side of the grid a picture is drawn on.
+/// The size of each tile's picture: a tile is a picture or its geometry in
+/// a frame, never both, so one placed with its geometry anywhere has none
+/// (`rasterSources`).
+fn picture_sizes(placements: &[Placement]) -> HashMap<TileKey, u32> {
+    let vector: std::collections::HashSet<TileKey> = placements.iter().filter(|placement| placement.rules.raster < 0).map(|placement| key(placement.source)).collect();
+    let mut sizes: HashMap<TileKey, u32> = HashMap::new();
+    for placement in placements.iter().filter(|placement| placement.rules.raster >= 0 && !vector.contains(&key(placement.source))) {
+        let size = sizes.entry(key(placement.source)).or_default();
+        *size = (*size).max(placement.rules.raster as u32);
+    }
+    sizes
+}
+
+/// The cells a side of the grid a picture is drawn on, on the plane.
 const RASTER_GRID_CELLS: u32 = 16;
 
 /// A group that is made again, as those that read it find it each frame.
@@ -426,8 +441,9 @@ pub struct FlatTilesSubsystem {
     raster_textures: RasterTextures,
     raster_draws: Vec<RasterDraw>,
     raster_bakes: Vec<RasterBake>,
-    /// The map's own colour under a picture's fills.
+    /// The map's own colour under a picture's fills, and the frame's colours in a number (`raster::colors_signature`).
     raster_clear: [f32; 4],
+    raster_colors: u64,
     /// The model's level of detail this frame, 0 the near one.
     tree_level: usize,
     /// Where the roads' draws start in `draws`.
@@ -756,6 +772,7 @@ impl FlatTilesSubsystem {
             raster_draws: Vec::new(),
             raster_bakes: Vec::new(),
             raster_clear: [0.0; 4],
+            raster_colors: 0,
             tree_level: 0,
             roads_start: 0,
             stats: TileStats::default(),
@@ -1010,14 +1027,7 @@ impl FlatTilesSubsystem {
         self.placement_draws.clear();
         self.draws.clear();
         let zoom = context.planning_zoom as f32;
-        // A tile is a picture or its geometry in a frame, never both: one
-        // placed with its geometry anywhere draws it everywhere (`rasterSources`).
-        let vector: std::collections::HashSet<TileKey> = placements.iter().filter(|placement| placement.rules.raster < 0).map(|placement| key(placement.source)).collect();
-        let mut picture_sizes: HashMap<TileKey, u32> = HashMap::new();
-        for placement in placements.iter().filter(|placement| placement.rules.raster >= 0 && !vector.contains(&key(placement.source))) {
-            let size = picture_sizes.entry(key(placement.source)).or_default();
-            *size = (*size).max(placement.rules.raster as u32);
-        }
+        let picture_sizes = picture_sizes(placements);
 
         // The prepass: coarse squares first, so a finer mark lies over a coarser one.
         let mut ordered: Vec<&Placement> = placements.iter().collect();
@@ -1050,23 +1060,13 @@ impl FlatTilesSubsystem {
         }
         self.roads_start = self.draws.len();
 
-        // The pictures: each on its tile's square, drawn first where it
-        // does not hold the tile's fills as the frame's zoom and colours show them.
-        let colors = raster::colors_signature(context.palette, context.base_colors.map);
-        self.raster_clear = [context.base_colors.map[0], context.base_colors.map[1], context.base_colors.map[2], 1.0];
-        let is_fill = |run: &GroundStyleRun| run.flags & RUN_LINES_CLASS == 0;
+        // The pictures, each on its tile's square.
         for source in &sources {
-            let (Some(size), Some(resident)) = (source.raster, self.resident.get(&key(source.tile))) else { continue };
-            let Some(ground) = resident.gpu.as_ref().map(|gpu| &gpu.ground).filter(|ground| ground.styles.is_some()) else { continue };
-            let tile = key(source.tile);
-            let contents = (resident.landed, raster::bake_signature(ground, zoom, colors));
-            let spans = visible_run_spans(ground, zoom, is_fill);
-            let holds = self.raster_textures.assign(&self.raster, tile, size, contents)?;
-            if !holds && !self.raster_bakes.iter().any(|bake| bake.tile == tile) {
-                self.raster_bakes.push(RasterBake { tile, contents, spans });
+            let Some(size) = source.raster else { continue };
+            if self.assign_picture(source.tile, size, zoom)? {
+                let instance = self.record(context, source.tile, source.wrap, 0.0, 0.0, 1.0);
+                self.raster_draws.push(RasterDraw { tile: key(source.tile), instance, stencil: source.stencil, cells: RASTER_GRID_CELLS });
             }
-            let instance = self.record(context, source.tile, source.wrap, 0.0, 0.0, 1.0);
-            self.raster_draws.push(RasterDraw { tile, instance, stencil: source.stencil });
         }
         if !self.raster_draws.is_empty() {
             self.ensure_grid(RASTER_GRID_CELLS)?;
@@ -1136,18 +1136,43 @@ impl FlatTilesSubsystem {
         Ok(())
     }
 
-    /// The far tiles' pictures on their squares, finest first, under the
-    /// vector ground's depth (`RasterTileSubsystem.encodeFlat`).
+    /// Gives `tile` its picture of `size` texels, to be drawn first where
+    /// it does not hold the tile's fills as the frame's zoom and colours
+    /// show them. False for a tile with no ground, which has no picture.
+    fn assign_picture(&mut self, tile: T, size: u32, zoom: f32) -> Result<bool, VulkanError> {
+        let tile = key(tile);
+        let Some(resident) = self.resident.get(&tile) else { return Ok(false) };
+        let Some(ground) = resident.gpu.as_ref().map(|gpu| &gpu.ground).filter(|ground| ground.styles.is_some()) else { return Ok(false) };
+        let contents = (resident.landed, raster::bake_signature(ground, zoom, self.raster_colors));
+        let holds = self.raster_textures.assign(&self.raster, tile, size, contents)?;
+        if !holds && !self.raster_bakes.iter().any(|bake| bake.tile == tile) {
+            let spans = visible_run_spans(ground, zoom, |run: &GroundStyleRun| run.flags & RUN_LINES_CLASS == 0);
+            self.raster_bakes.push(RasterBake { tile, contents, spans });
+        }
+        Ok(true)
+    }
+
+    /// The far tiles' pictures, finest first, under the vector ground's
+    /// depth: on their squares or on the sphere
+    /// (`RasterTileSubsystem.encodeFlat`, `encodeSphere`).
     fn encode_raster(&self, pass: &mut Pass<'_>) {
-        let (Some(grid), false) = (self.grids.get(&RASTER_GRID_CELLS), self.raster_draws.is_empty()) else { return };
-        pass.set_pipeline(&self.raster.flat);
+        if self.raster_draws.is_empty() {
+            return;
+        }
+        pass.set_pipeline(if self.sphere { self.raster.sphere(self.morph) } else { &self.raster.flat });
         pass.set_group(0, &self.frame_group);
         pass.set_group(1, &self.draws_group);
-        pass.set_group_at(3, &self.relief_group, 0);
-        pass.set_vertex_buffer(0, &grid.vertices, 0);
-        pass.set_index_buffer(&grid.indices, 0, grid.index_type);
+        if !self.sphere {
+            pass.set_group_at(3, &self.relief_group, 0);
+        }
+        let mut bound = None;
         for draw in &self.raster_draws {
-            let Some(texture) = self.raster_textures.texture(draw.tile) else { continue };
+            let (Some(texture), Some(grid)) = (self.raster_textures.texture(draw.tile), self.grids.get(&draw.cells)) else { continue };
+            if bound != Some(draw.cells) {
+                bound = Some(draw.cells);
+                pass.set_vertex_buffer(0, &grid.vertices, 0);
+                pass.set_index_buffer(&grid.indices, 0, grid.index_type);
+            }
             pass.set_group(2, &texture.group);
             pass.set_stencil_reference(draw.stencil);
             pass.draw_indexed(0..grid.index_count, 0, draw.instance..draw.instance + 1);
@@ -1474,7 +1499,7 @@ impl FlatTilesSubsystem {
     /// The frame's draws on the globe (`GlobeVectorSurfaceDrawer.draw` and
     /// the prepass's `encodeSphere`): every placement's grid marked, then
     /// every unique source's ground, finest first, class by class.
-    fn record_sphere_draws(&mut self, context: &FrameContext, placements: &[Placement]) {
+    fn record_sphere_draws(&mut self, context: &FrameContext, placements: &[Placement]) -> Result<(), VulkanError> {
         self.records.clear();
         self.placement_draws.clear();
         self.draws.clear();
@@ -1518,6 +1543,17 @@ impl FlatTilesSubsystem {
             resident.get(&key(tile)).and_then(|resident| resident.gpu.as_ref()).map(|gpu| &gpu.ground).filter(|layer| layer.styles.is_some())
         }
 
+        // The pictures, each on its tile's grid. Their fills are not drawn.
+        let picture_sizes = picture_sizes(placements);
+        let mut pictured = std::collections::HashSet::new();
+        for &(tile, _) in &sources {
+            let Some(&size) = picture_sizes.get(&key(tile)) else { continue };
+            if self.assign_picture(tile, size, zoom)? {
+                pictured.insert(key(tile));
+                self.raster_draws.push(RasterDraw { tile: key(tile), instance: records[&key(tile)], stencil: stencil::reference(tile.z), cells: grid_cells(tile.z) });
+            }
+        }
+
         let mut draws: Vec<SphereDraw> = Vec::new();
         let mut push = |class: SphereTileClass, tile: T, layer: &GpuGeometryLayer, spans: Vec<(u32, u32)>| {
             let (first_index, base_vertex) = (layer.first_index(), layer.base_vertex());
@@ -1526,7 +1562,7 @@ impl FlatTilesSubsystem {
             }
         };
         for (class, filter) in [(SphereTileClass::OpaqueFills, &is_opaque_fill as &dyn Fn(&GroundStyleRun) -> bool), (SphereTileClass::Fills, &is_translucent_fill)] {
-            for &(tile, _) in &sources {
+            for &(tile, _) in sources.iter().filter(|(tile, _)| !pictured.contains(&key(*tile))) {
                 if let Some(layer) = ground(&self.resident, tile) {
                     push(class, tile, layer, visible_run_spans(layer, zoom, filter));
                 }
@@ -1549,6 +1585,7 @@ impl FlatTilesSubsystem {
             }
         }
         self.sphere_draws = draws;
+        Ok(())
     }
 
     /// The grid of `cells` cells a side, made the first time it is asked for.
@@ -1720,7 +1757,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         let view = context.view;
         let far_targets = view.content.targets.iter().filter(|target| target.raster_size.is_some()).count();
         let on_plane = view.presentation.surface_mode == SurfaceMode::Flat;
-        let pictured = on_plane && self.pictures_far_rings;
+        let pictured = self.pictures_far_rings;
         let targets: Vec<(Slot, Rules)> = view
             .content
             .targets
@@ -1728,7 +1765,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
             .filter(|target| self.draws_far_rings || target.raster_size.is_none())
             .map(|target| {
                 let tile = T { z: target.tile.z, x: target.tile.x, y: target.tile.y };
-                // A far ring's ground is a picture of this size on the plane. The globe draws geometry alone.
+                // A far ring's ground is a picture of this size.
                 let raster = target.raster_size.filter(|_| pictured).map_or(-1, |size| size as i32);
                 (Slot { tile, wrap: target.tile.wrap }, Rules { lines: target.lines, labels: target.labels, raster })
             })
@@ -1755,8 +1792,10 @@ impl RenderSubsystem for FlatTilesSubsystem {
         self.raster_draws.clear();
         self.raster_bakes.clear();
         self.raster_textures.begin_frame();
+        self.raster_colors = raster::colors_signature(context.palette, context.base_colors.map);
+        self.raster_clear = [context.base_colors.map[0], context.base_colors.map[1], context.base_colors.map[2], 1.0];
         if self.sphere {
-            self.record_sphere_draws(context, &placements);
+            self.record_sphere_draws(context, &placements)?;
             // The caps' records: each its colour in the first row, made opaque, as the planet past the last tile row.
             let cap_colors = [context.base_colors.north_cap, context.base_colors.south_cap].map(|color| [color[0], color[1], color[2], 1.0]);
             self.cap_records = Some(cap_colors.map(|color| {
@@ -1768,7 +1807,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
                 }
                 instance
             }));
-            let cells: Vec<u32> = self.sphere_marks.iter().map(|mark| mark.2).collect();
+            let cells: Vec<u32> = self.sphere_marks.iter().map(|mark| mark.2).chain(self.raster_draws.iter().map(|draw| draw.cells)).collect();
             for cells in cells {
                 self.ensure_grid(cells)?;
             }
@@ -1837,7 +1876,10 @@ impl RenderSubsystem for FlatTilesSubsystem {
             RenderLayer::ShadowCasters => self.encode_casters(pass, 0),
             RenderLayer::FarShadowCasters => self.encode_casters(pass, 1),
             RenderLayer::PlacementStencil if self.sphere => self.encode_sphere_marks(pass),
-            RenderLayer::GlobeVectorSurface => self.encode_sphere_draws(pass),
+            RenderLayer::GlobeVectorSurface => {
+                self.encode_raster(pass);
+                self.encode_sphere_draws(pass);
+            }
             RenderLayer::GlobeCap => self.encode_caps(pass),
             RenderLayer::PlacementStencil => {
                 if self.placement_draws.is_empty() {

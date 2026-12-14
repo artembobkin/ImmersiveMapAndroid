@@ -1060,6 +1060,44 @@ fn the_far_rings_ground_is_drawn_from_pictures_kept_between_frames() {
 }
 
 #[test]
+fn a_globe_that_unrolls_late_draws_its_far_rings_from_pictures_too() {
+    if fixture_archive().is_none() {
+        eprintln!("no fixtures, the sphere's raster test is skipped");
+        return;
+    }
+    // The globe kept to zoom 14: at zoom 13 the rings take the plane's rules, which have
+    // pictures, and over the Alps the fixtures hold the tiles of zooms 10 to 13.
+    let mut settings = day();
+    settings.presentation.automatic_transition_start_zoom = 14.0;
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
+    starless(&mut engine);
+    // The planet in full light: where the sun stands is not the test's matter.
+    let mut scene = engine.scene_settings();
+    scene.globe_light.is_enabled = false;
+    engine.set_scene_settings(scene);
+    engine.set_camera_position(45.98, 7.67, 13.4, 0.0, 1.0).expect("the Alps");
+    frame_with_tiles(&mut engine);
+    let frame = validated_frame(&mut engine);
+    assert!(frame.spherical, "{frame:?}");
+    assert!(frame.tile_stats.raster_tiles >= 1, "{frame:?}");
+    assert_eq!(frame.tile_stats.raster_bakes, 0, "{frame:?}");
+    let pictured = engine.read_pixels().expect("offscreen");
+    keep_frame(&pictured, 1080, 1920, "far-rings-globe");
+
+    // From their geometry the rings are the same ground: a few pixels differ at the edges of the fills.
+    engine.set_far_rings_pictured(false);
+    let frame = validated_frame(&mut engine);
+    assert_eq!(frame.tile_stats.raster_tiles, 0, "{frame:?}");
+    let drawn = engine.read_pixels().expect("offscreen");
+    keep_frame(&drawn, 1080, 1920, "far-rings-globe-geometry");
+    let apart = |limit: u8| pictured.chunks(4).zip(drawn.chunks(4)).filter(|(a, b)| a[..3].iter().zip(&b[..3]).any(|(a, b)| a.abs_diff(*b) > limit)).count();
+    let (touched, different) = (apart(2), apart(48));
+    eprintln!("pixels the pictures touch: {touched}, far from the geometry's: {different}");
+    assert!(touched > 10_000, "the pictures are on screen: {touched}");
+    assert!(different < 1080 * 1920 / 50, "{different}");
+}
+
+#[test]
 fn the_trees_stand_in_the_parks_from_their_zoom() {
     if fixture_archive().is_none() {
         eprintln!("no fixtures, the tree test is skipped");

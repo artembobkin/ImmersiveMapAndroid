@@ -8,7 +8,9 @@
 //! tile's square in place of the fills. A far tile covers few pixels and
 //! holds as many triangles as a near one, so its picture is drawn for a
 //! fraction of its geometry's work. The ring's lines, where it has them,
-//! are drawn over the picture as they are over the fills.
+//! are drawn over the picture as they are over the fills. On the globe and
+//! through its unroll a picture lies on the sphere as the tile does, where
+//! the rings of the zoom have pictures: those of the globe's own zooms have none.
 //!
 //! A picture is drawn again when its tile is another one, when a style's
 //! fade at the zoom takes another step or when the palette's colours
@@ -28,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use ash::vk;
 
 use super::gpu::{GpuGeometryLayer, style_fade_progress};
-use super::pipelines::{FlatTileClass, GRID_VERTEX, TILE_VERTEX, TileLayouts};
+use super::pipelines::{FlatTileClass, GRID_VERTEX, TILE_VERTEX, TileLayouts, globe_shader};
 use super::loader::TileKey;
 use crate::settings::RasterizationSettings;
 use crate::vulkan::image::RASTER_TILE_FORMAT;
@@ -71,6 +73,8 @@ pub struct RasterPipelines {
     pub bake: Pipeline,
     /// A picture on its tile's square on the plane.
     pub flat: Pipeline,
+    /// A picture on its tile's part of the sphere: resting (0) and through the unroll (1).
+    sphere: [Pipeline; 2],
     /// A picture and how it is read (the flat pipeline's group 2).
     texture: GroupLayout,
     sampler: Sampler,
@@ -123,8 +127,37 @@ impl RasterPipelines {
                 subpass: Subpass::World,
             },
         )?;
+        let sphere_shader = Shader::new("tile raster sphere", &globe_shader("tile/shaders/tile-raster-sphere.wgsl", device.capabilities.clip_distances))?;
+        let sphere = |morph: f64| {
+            Pipeline::new(
+                device,
+                pass,
+                &PipelineDescription {
+                    name: "raster tile sphere",
+                    shader: &sphere_shader,
+                    constants: &[("kGlobeMorph", morph), ("kTileRasterMipLevelBias", rasterization.mip_level_bias)],
+                    vertex: "tileRasterSphereVertex",
+                    fragment: "tileRasterSphereFragment",
+                    groups: &[&layouts.frame, &layouts.draws, &texture],
+                    buffers: &[GRID_VERTEX],
+                    topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+                    // The far side of the planet goes by its orientation, as the sphere's tiles'.
+                    cull: Cull::Clockwise,
+                    depth: FlatTileClass::OpaqueFills.depth(),
+                    stencil: Some(FlatTileClass::OpaqueFills.stencil()),
+                    color: Color::Replaced,
+                    subpass: Subpass::World,
+                },
+            )
+        };
+        let sphere = [sphere(0.0)?, sphere(1.0)?];
         let anisotropy = if rasterization.maximum_anisotropy.is_finite() { rasterization.maximum_anisotropy.round().clamp(1.0, 16.0) as u32 } else { 1 };
-        Ok(RasterPipelines { pass: bake_pass, bake, flat, texture, sampler: Sampler::of_levels(device, anisotropy)? })
+        Ok(RasterPipelines { pass: bake_pass, bake, flat, sphere, texture, sampler: Sampler::of_levels(device, anisotropy)? })
+    }
+
+    /// A picture on the sphere, through the unroll when `morph`.
+    pub fn sphere(&self, morph: bool) -> &Pipeline {
+        &self.sphere[usize::from(morph)]
     }
 
     pub fn pass(&self) -> &FramePass {
