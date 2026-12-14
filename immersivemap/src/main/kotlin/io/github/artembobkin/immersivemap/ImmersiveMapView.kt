@@ -444,7 +444,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /** Takes what the view itself goes by of the style file the engine draws by. Render thread. */
     private fun readSettings(engine: ImmersiveMapEngine) {
-        doubleTapZooms = engine.isDoubleTapZoomEnabled()
+        val gestures = engine.gestures()
+        doubleTapZooms = gestures.isDoubleTapZoomEnabled
+        pitchZoneEnabled = gestures.isPitchZoneEnabled
+        zoomZoneEnabled = gestures.isZoomZoneEnabled
         val loop = engine.renderLoop()
         forcesFrames = loop.forceContinuousRendering
         fadeFrameDelayMillis = (MILLIS_PER_SECOND / loop.labelFadeFramesPerSecond.toInt().coerceAtLeast(1) - FADE_FRAME_MARGIN_MILLIS).coerceAtLeast(0L)
@@ -627,6 +630,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private val drag = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(event: MotionEvent): Boolean {
             scrolledSinceDown = false
+            zone = zoneAt(event.x, event.y)
             return true
         }
 
@@ -668,7 +672,21 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             if (current.pointerCount >= 2 && tiltPhase != null && tiltPhase != TiltPhase.REJECTED) return true
             // The distances are from the current event back to the last: the finger's move is their negative.
             val (deltaX, deltaY) = -distanceX / density.toDouble() to -distanceY / density.toDouble()
-            command { it.pan(deltaX, deltaY) }
+            // One thumb that came down in a corner zone drives the camera there, and pans nothing.
+            when (zone.takeUnless { secondFingerSinceDown }) {
+                ControlZone.PITCH -> {
+                    val now = System.nanoTime() / NANOS_PER_SECOND
+                    command { it.tiltByZoneDrag(deltaY, PITCH_ZONE_HEIGHT, now) }
+                }
+                ControlZone.ZOOM -> {
+                    val speed = velocity?.let { tracker ->
+                        tracker.computeCurrentVelocity(MILLIS_PER_SECOND)
+                        tracker.yVelocity / density.toDouble()
+                    } ?: 0.0
+                    command { it.zoomByZoneDrag(deltaY, speed, ZOOM_ZONE_HEIGHT) }
+                }
+                null -> command { it.pan(deltaX, deltaY) }
+            }
             return true
         }
     })
@@ -688,6 +706,35 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Whether a double tap zooms in, as the style file the engine draws by states it (`camera.isDoubleTapZoomEnabled`). */
     @Volatile
     private var doubleTapZooms = true
+
+    /** Whether the bottom corners are the drag zones of the pitch and the zoom (`camera.controlZones`). */
+    @Volatile
+    private var pitchZoneEnabled = false
+
+    @Volatile
+    private var zoomZoneEnabled = false
+
+    /** A drag zone in a bottom corner of the view: one thumb drives the camera there. */
+    private enum class ControlZone { PITCH, ZOOM }
+
+    /** The zone the finger down now came down in, null on the rest of the map. */
+    private var zone: ControlZone? = null
+
+    /**
+     * The zone at a point of the view, in pixels: the pitch's in the
+     * bottom leading corner and the zoom's in the bottom trailing one, as
+     * in the Swift engine. Nothing on screen marks them.
+     */
+    private fun zoneAt(x: Float, y: Float): ControlZone? {
+        val fromLeading = (if (layoutDirection == LAYOUT_DIRECTION_RTL) width - x else x) / density
+        val fromTrailing = width / density - fromLeading
+        val fromBottom = (height - y) / density
+        return when {
+            pitchZoneEnabled && fromLeading <= PITCH_ZONE_WIDTH && fromBottom <= PITCH_ZONE_HEIGHT -> ControlZone.PITCH
+            zoomZoneEnabled && fromTrailing <= ZOOM_ZONE_WIDTH && fromBottom <= ZOOM_ZONE_HEIGHT -> ControlZone.ZOOM
+            else -> null
+        }
+    }
 
     /** The drag's velocity, from the first finger down to the last one up. */
     private var velocity: VelocityTracker? = null
@@ -734,7 +781,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private fun endDrag(released: Boolean) {
         val tracker = velocity
         velocity = null
-        if (released && scrolledSinceDown && !secondFingerSinceDown && tracker != null) {
+        if (released && scrolledSinceDown && !secondFingerSinceDown && tracker != null && zone == null) {
             tracker.computeCurrentVelocity(MILLIS_PER_SECOND)
             val (velocityX, velocityY) = tracker.xVelocity / density.toDouble() to tracker.yVelocity / density.toDouble()
             val now = System.nanoTime() / NANOS_PER_SECOND
@@ -851,6 +898,12 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     }
 
     private companion object {
+        /** The drag zones' sizes, in points, as the Swift engine has them. */
+        const val PITCH_ZONE_WIDTH = 88.0
+        const val PITCH_ZONE_HEIGHT = 188.0
+        const val ZOOM_ZONE_WIDTH = 132.0
+        const val ZOOM_ZONE_HEIGHT = 240.0
+
         /** How far the fingers move together before a two-finger drag is or isn't a tilt, in points. */
         const val TILT_ACTIVATION_DISTANCE = 8.0
 

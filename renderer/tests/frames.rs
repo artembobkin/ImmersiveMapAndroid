@@ -213,6 +213,34 @@ fn a_zoomed_out_globe_is_pulled_upright() {
 }
 
 #[test]
+fn a_thumb_in_a_corner_zooms_and_tilts() {
+    use map_renderer::engine::drag_zoom_delta;
+    // The day's file: two levels a zone's height, and up to 35% more a height a second of speed, five at the most.
+    assert_eq!(drag_zoom_delta(-120.0, 0.0, 240.0, 2.0, 0.35, 5.0), 1.0, "up zooms in");
+    assert_eq!(drag_zoom_delta(120.0, 0.0, 240.0, 2.0, 0.35, 5.0), -1.0);
+    assert!((drag_zoom_delta(-120.0, -480.0, 240.0, 2.0, 0.35, 5.0) - 1.7).abs() < 1e-12, "a fast drag zooms further");
+    assert!((drag_zoom_delta(-120.0, -48_000.0, 240.0, 2.0, 0.35, 5.0) - 2.75).abs() < 1e-12, "up to the limit");
+    assert_eq!(drag_zoom_delta(-120.0, 480.0, 240.0, 2.0, 0.35, 5.0), 1.0, "a drag against its velocity gets no more");
+    assert_eq!(drag_zoom_delta(-120.0, 0.0, 0.0, 2.0, 0.35, 5.0), 0.0, "no zone, no zoom");
+
+    let Some(mut engine) = engine() else { return };
+    let start = engine.camera_state();
+    engine.zoom_by_zone_drag(-120.0, 0.0, 240.0);
+    let zoomed = engine.camera_state();
+    assert!((zoomed.zoom - start.zoom - 1.0).abs() < 1e-9);
+    assert_eq!(zoomed.center_world_mercator, start.center_world_mercator, "about the centre");
+
+    // The pitch zone's whole height is the whole range of the pitch.
+    engine.tilt_by_zone_drag(94.0, 188.0, 0.0);
+    settled(&mut engine, 0.0);
+    assert!((engine.camera_state().pitch - 1.4835298641951802 / 2.0).abs() < 1e-9);
+    engine.tilt_by_zone_drag(-500.0, 188.0, 10.0);
+    settled(&mut engine, 10.0);
+    assert_eq!(engine.camera_state().pitch, 0.0);
+    validated_frame(&mut engine);
+}
+
+#[test]
 fn the_bearing_is_held_within_the_settings_reach() {
     let change = |path: &str, value: &str| (path.to_owned(), value.to_owned());
     let changes = [change("camera.maximumAbsoluteBearing", "0.5"), change("camera.globeBearingLimit", r#"{"minimumAbsoluteBearing":0.1,"unlockZoom":4}"#), change("camera.globeUprightPull", "null"), change("camera.zoomAnchorFactor", "0")];

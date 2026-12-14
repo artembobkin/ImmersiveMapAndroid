@@ -206,6 +206,14 @@ pub struct EnginePin {
     pub is_event: bool,
 }
 
+/// The gestures the view reads by the style file (`camera`).
+#[derive(uniffi::Record)]
+pub struct Gestures {
+    pub is_double_tap_zoom_enabled: bool,
+    pub is_pitch_zone_enabled: bool,
+    pub is_zoom_zone_enabled: bool,
+}
+
 /// How often the map is drawn (the style file's `renderLoop`).
 #[derive(uniffi::Record)]
 pub struct RenderLoop {
@@ -582,9 +590,22 @@ impl ImmersiveMapEngine {
         self.engine().is_fading_slowly()
     }
 
-    /// Whether a double tap zooms in, as the style file states it: with it off a tap need not wait for a second one.
-    pub fn is_double_tap_zoom_enabled(&self) -> bool {
-        self.engine().gesture_settings().is_double_tap_zoom_enabled
+    /// The gestures the view reads by the style file: whether a double
+    /// tap zooms in (with it off a tap need not wait for a second one),
+    /// and whether the bottom corners are the pitch's and the zoom's drag zones.
+    pub fn gestures(&self) -> Gestures {
+        let settings = self.engine().gesture_settings();
+        Gestures { is_double_tap_zoom_enabled: settings.is_double_tap_zoom_enabled, is_pitch_zone_enabled: settings.is_pitch_zone_enabled, is_zoom_zone_enabled: settings.is_zoom_zone_enabled }
+    }
+
+    /// A drag in the zoom zone by a vertical distance in points at a velocity in points a second, in a zone `zone_height` points high: up zooms in.
+    pub fn zoom_by_zone_drag(&self, translation_y: f64, velocity_y: f64, zone_height: f64) {
+        self.engine().zoom_by_zone_drag(translation_y, velocity_y, zone_height);
+    }
+
+    /// A drag in the pitch zone by a vertical distance in points, in a zone `zone_height` points high: down tilts further, eased from `now`, seconds.
+    pub fn tilt_by_zone_drag(&self, translation_y: f64, zone_height: f64, now: f64) {
+        self.engine().tilt_by_zone_drag(translation_y, zone_height, now);
     }
 
     /// The camera at a latitude and longitude in degrees, the bearing and the pitch in radians. True when taken.

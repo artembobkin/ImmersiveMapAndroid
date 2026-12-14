@@ -36,6 +36,18 @@ pub struct GestureSettings {
     pub rotation_gesture_sensitivity: f64,
     /// Whether a double tap zooms in (`camera.isDoubleTapZoomEnabled`).
     pub is_double_tap_zoom_enabled: bool,
+    /// The drag zones in the view's bottom corners that let one thumb
+    /// drive the camera (`camera.controlZones`): the pitch in the leading
+    /// corner, the zoom in the trailing one.
+    pub is_pitch_zone_enabled: bool,
+    pub is_zoom_zone_enabled: bool,
+    /// The levels of zoom a drag up the whole zoom zone gives (`camera.dragZoomFactor`).
+    pub drag_zoom_factor: f64,
+    /// How much a fast drag adds to them, by its speed in zone heights a
+    /// second, and the most of that speed counted
+    /// (`camera.dragZoomVelocityFactor`, `camera.dragZoomVelocityLimit`).
+    pub drag_zoom_velocity_factor: f64,
+    pub drag_zoom_velocity_limit: f64,
 }
 
 /// Where the glyphs of the map's text come from: the style file's
@@ -321,6 +333,13 @@ struct GlobeBearingLimitRepr {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ControlZonesRepr {
+    is_pitch_zone_enabled: bool,
+    is_zoom_zone_enabled: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GlobeUprightPullRepr {
     zoom_range: RangeRepr,
     half_life: f64,
@@ -338,6 +357,10 @@ struct CameraRepr {
     globe_bearing_limit: Option<GlobeBearingLimitRepr>,
     globe_upright_pull: Option<GlobeUprightPullRepr>,
     zoom_anchor_factor: f64,
+    drag_zoom_factor: f64,
+    drag_zoom_velocity_factor: f64,
+    drag_zoom_velocity_limit: f64,
+    control_zones: ControlZonesRepr,
     is_double_tap_zoom_enabled: bool,
     pitch_follow_enabled: bool,
     pitch_follow_half_life: f64,
@@ -527,6 +550,11 @@ impl MapSettings {
                 tilt_gesture_sensitivity: camera.tilt_gesture_sensitivity,
                 rotation_gesture_sensitivity: camera.rotation_gesture_sensitivity,
                 is_double_tap_zoom_enabled: camera.is_double_tap_zoom_enabled,
+                is_pitch_zone_enabled: camera.control_zones.is_pitch_zone_enabled,
+                is_zoom_zone_enabled: camera.control_zones.is_zoom_zone_enabled,
+                drag_zoom_factor: camera.drag_zoom_factor,
+                drag_zoom_velocity_factor: camera.drag_zoom_velocity_factor,
+                drag_zoom_velocity_limit: camera.drag_zoom_velocity_limit,
             },
             render_loop: repr.render_loop,
             camera_motion: CameraMotionSettings {
@@ -746,6 +774,11 @@ mod tests {
             ("camera.globeUprightPull?.zoomRange", r#"{"lowerBound":2,"upperBound":5}"#),
             ("camera.isDoubleTapZoomEnabled", "false"),
             ("camera.zoomAnchorFactor", "0.5"),
+            ("camera.dragZoomFactor", "3"),
+            ("camera.dragZoomVelocityFactor", "0.5"),
+            ("camera.dragZoomVelocityLimit", "4"),
+            ("camera.controlZones.isPitchZoneEnabled", "false"),
+            ("camera.controlZones.isZoomZoneEnabled", "false"),
             ("camera.pitchFollowEnabled", "false"),
             ("camera.pitchFollowHalfLife", "0.1"),
             ("camera.bearingFollowEnabled", "false"),

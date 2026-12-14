@@ -378,6 +378,25 @@ pub struct MapEngine {
     attribution: Attribution,
 }
 
+/// The zoom change of a vertical drag in the zoom zone, `translation_y`
+/// points at `velocity_y` points a second in a zone `zone_height` points
+/// high: up zooms in, the whole height giving `factor` levels, and a fast
+/// drag more, by its speed in heights a second up to `velocity_limit`,
+/// times `velocity_factor`. A drag that has turned back against its
+/// velocity gets no more.
+pub fn drag_zoom_delta(translation_y: f64, velocity_y: f64, zone_height: f64, factor: f64, velocity_factor: f64, velocity_limit: f64) -> f64 {
+    if zone_height.is_nan() || zone_height <= 0.0 || !factor.is_finite() || !velocity_factor.is_finite() || !velocity_limit.is_finite() {
+        return 0.0;
+    }
+    let base = -translation_y / zone_height * factor;
+    if !base.is_finite() || base == 0.0 {
+        return 0.0;
+    }
+    let velocity = -velocity_y / zone_height;
+    let aligned = if velocity.is_finite() && base * velocity > 0.0 { velocity.abs().min(velocity_limit.max(0.0)) } else { 0.0 };
+    base * (1.0 + aligned * velocity_factor.max(0.0))
+}
+
 /// The pitch change of a vertical tilt drag of `translation_y` points in a
 /// view `view_height` points high: down tilts further, up levels off.
 pub fn tilt_drag_pitch_delta(translation_y: f64, view_height: f64, maximum_pitch: f64, sensitivity: f64) -> f64 {
@@ -1154,6 +1173,36 @@ impl MapEngine {
     /// The pins' moves and the zoom's settling want every frame.
     pub fn is_fading_slowly(&self) -> bool {
         self.is_fading() && !self.animated_zoom.is_settling() && !self.pins.as_ref().is_some_and(PinsSubsystem::is_animating) && !self.flat_tiles.is_rising()
+    }
+
+    /// A drag in the zoom zone, the bottom trailing corner of the view,
+    /// by a vertical distance in points at a velocity in points a second,
+    /// in a zone `zone_height` points high: up zooms in, about the
+    /// centre of the view (`drag_zoom_delta`).
+    pub fn zoom_by_zone_drag(&mut self, translation_y: f64, velocity_y: f64, zone_height: f64) {
+        self.pan_inertia.cancel();
+        let delta = drag_zoom_delta(translation_y, velocity_y, zone_height, self.gestures.drag_zoom_factor, self.gestures.drag_zoom_velocity_factor, self.gestures.drag_zoom_velocity_limit);
+        if delta != 0.0 {
+            self.camera.zoom_by_delta(delta, None);
+            self.constrain();
+        }
+    }
+
+    /// A drag in the pitch zone, the bottom leading corner of the view,
+    /// by a vertical distance in points in a zone `zone_height` points
+    /// high: down tilts further, the whole height sweeping the pitch from
+    /// its least to its most. The camera eases to the new pitch from
+    /// `now`, as a two-finger tilt does.
+    pub fn tilt_by_zone_drag(&mut self, translation_y: f64, zone_height: f64, now: f64) {
+        self.pan_inertia.cancel();
+        if zone_height.is_nan() || zone_height <= 0.0 {
+            return;
+        }
+        let state = self.camera.camera_state();
+        let ceiling = self.camera_settings.maximum_reachable_pitch(state.zoom).max(0.0);
+        let floor = self.camera_settings.minimum_pitch.max(0.0).min(ceiling);
+        let base = self.pitch_follow.pending_target().unwrap_or(state.pitch);
+        self.set_pitch_target(base + translation_y / zone_height * (ceiling - floor), now);
     }
 
     /// The gestures' settings, as the style file states them: what the host's gesture reading goes by.

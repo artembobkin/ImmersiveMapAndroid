@@ -171,6 +171,19 @@ class ImmersiveMapSettings private constructor(
     fun noGlobeUprightPull() = changed("camera.globeUprightPull" to NULL).without("camera.globeUprightPull?.zoomRange", "camera.globeUprightPull?.halfLife")
 
     /**
+     * The drag zones in the bottom corners of the map that let one thumb
+     * drive the camera: a vertical drag in the leading corner tilts it,
+     * and one in the trailing corner zooms. Both are on in the engine's
+     * style files. A zone takes the drags that would pan the map there,
+     * and nothing on screen marks it: turn one off where the corner
+     * belongs to the app's own controls.
+     */
+    fun cameraControlZones(pitch: Boolean = true, zoom: Boolean = true) = changed(
+        "camera.controlZones.isPitchZoneEnabled" to pitch.json(),
+        "camera.controlZones.isZoomZoneEnabled" to zoom.json(),
+    )
+
+    /**
      * Whether a double tap flies the camera one level in. While it is on, a
      * tap waits for the system's double tap interval before it acts, and
      * two quick taps on one place are the zoom and not two taps. Off, a tap
@@ -197,7 +210,10 @@ class ImmersiveMapSettings private constructor(
      * keeps the map under the fingers, 0 zooming about the centre. A tilt
      * eases to where the fingers put it by the pitch follow, and a turn a
      * control asks for by the bearing follow, each halving what is left
-     * every half life, seconds.
+     * every half life, seconds. A drag up the whole zoom zone
+     * ([cameraControlZones]) gives [dragZoomFactor] levels, and a fast
+     * one more, by its speed in zone heights a second up to
+     * [dragZoomVelocityLimit], times [dragZoomVelocityFactor].
      */
     fun cameraSettings(
         highZoomPitchExtension: Float? = null,
@@ -218,12 +234,18 @@ class ImmersiveMapSettings private constructor(
         globePanInertiaStopVelocity: Double? = null,
         globePanInertiaMaxInitialVelocity: Double? = null,
         zoomAnchorFactor: Double? = null,
+        dragZoomFactor: Double? = null,
+        dragZoomVelocityFactor: Double? = null,
+        dragZoomVelocityLimit: Double? = null,
         pitchFollowEnabled: Boolean? = null,
         pitchFollowHalfLife: Double? = null,
         bearingFollowEnabled: Boolean? = null,
         bearingFollowHalfLife: Double? = null,
     ) = changed(
         "camera.zoomAnchorFactor" to zoomAnchorFactor?.json(),
+        "camera.dragZoomFactor" to dragZoomFactor?.json(),
+        "camera.dragZoomVelocityFactor" to dragZoomVelocityFactor?.json(),
+        "camera.dragZoomVelocityLimit" to dragZoomVelocityLimit?.json(),
         "camera.pitchFollowEnabled" to pitchFollowEnabled?.json(),
         "camera.pitchFollowHalfLife" to pitchFollowHalfLife?.json(),
         "camera.bearingFollowEnabled" to bearingFollowEnabled?.json(),

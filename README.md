@@ -30,6 +30,7 @@ This is the start of the port. What works:
 - The tiles' requests and their keep, as the style file states them: headers on every request (`tileArchive`, `tileURLTemplate`), the most tiles loaded at once under the device's cores (`tileParsing`), and the disk the fetched tiles take, how long they stay and whether it is emptied as the app starts (`tileCache`).
 - The labels hidden and shown at once with no tile prepared again (`labels(isEnabled)`), or left out of the tiles for a map that never shows one (`labels(isPrepared)`).
 - The labels' fades drawn at their own rate with the camera at rest, 30 frames a second in the engine's style files, and a frame at every refresh for measuring (`renderLoopSettings`).
+- The drag zones in the bottom corners, as in the Swift engine: one thumb tilts the camera in the leading corner and zooms it in the trailing one (`cameraControlZones`), on in the engine's style files.
 - The style file's settings from code, as the Swift engine's modifiers patch them: the rest of the camera's (`cameraSettings`), how the globe gives way to the plane (`presentationSettings`), the labels' layout (`labelLayout`), the space and its stars (`spaceColor`, `starfield`), the light's direction (`sceneLight`), the atmosphere, the sky, the ground fog and the globe's night, each with its curves by the zoom.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 
