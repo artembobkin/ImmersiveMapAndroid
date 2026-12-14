@@ -118,6 +118,8 @@ pub struct TileSettings {
     pub cache_dir: Option<std::path::PathBuf>,
     /// The loader's threads, `None` for the device's default.
     pub loader_threads: Option<usize>,
+    /// Whether the world's edges are smooth (`with_smooth_edges`).
+    pub smooth_edges: bool,
     /// The overview archive's bytes, `map_assets::OVERVIEW` as the host
     /// ships it, or `None` for a host that ships none: the overview zooms
     /// then draw the tiles' own land cover, with no credit for it.
@@ -160,7 +162,15 @@ impl TileSettings {
     /// yet: no overview, no trees, no labels. The credit is the hosted
     /// tiles'.
     pub fn new(cache_dir: Option<std::path::PathBuf>) -> TileSettings {
-        TileSettings { cache_dir, loader_threads: None, overview_archive: None, tree_model: None, label_images: None, system_fonts: None, attribution: hosted_attribution() }
+        TileSettings { cache_dir, loader_threads: None, smooth_edges: false, overview_archive: None, tree_model: None, label_images: None, system_fonts: None, attribution: hosted_attribution() }
+    }
+
+    /// The same map with the edges of the ground and of what stands on it
+    /// smooth: the world drawn with four samples a pixel, where the device
+    /// can (the other engines' `msaa`). Read when the engine is made.
+    pub fn with_smooth_edges(mut self, smooth: bool) -> TileSettings {
+        self.smooth_edges = smooth;
+        self
     }
 
     /// The same tiles with the overview the host ships laid in.
@@ -321,6 +331,8 @@ pub struct MapEngine {
     gestures: GestureSettings,
     /// Whether the text is drawn with the host's fonts, as the engine was made.
     draws_system_glyphs: bool,
+    /// What the engine was made with (`TileSettings::smooth_edges`).
+    smooth_edges: bool,
     /// The drawable's size in device pixels.
     width: u32,
     height: u32,
@@ -355,13 +367,13 @@ fn open_device(tiles: &TileSettings) -> Result<Arc<Device>, EngineError> {
     Device::new(cfg!(debug_assertions), pipelines).map_err(EngineError::NoDevice)
 }
 
-/// What a frame draws before the subsystems add theirs: the plane, with
-/// nothing of the layers whose content is not ported yet.
 /// What a thread of its own made, or the panic it made it with.
 fn made<T>(thread: std::thread::ScopedJoinHandle<'_, T>) -> T {
     thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
 }
 
+/// What a frame draws before the subsystems add theirs: the plane, with
+/// nothing of the layers whose content is not ported yet.
 fn availability(surface: map_camera::SurfaceMode) -> RenderPassAvailability {
     let render_surface_mode = match surface {
         map_camera::SurfaceMode::Flat => RenderSurfaceMode::Flat,
@@ -387,7 +399,7 @@ impl MapEngine {
     pub unsafe fn with_window(window: *mut std::ffi::c_void, width: u32, height: u32, pixels_per_point: f64, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let device = open_device(tiles)?;
         // Safety: the caller's word.
-        let output = unsafe { Output::window(&device, window.cast(), width.max(1), height.max(1))? };
+        let output = unsafe { Output::window(&device, window.cast(), width.max(1), height.max(1), tiles.smooth_edges)? };
         MapEngine::new(device, output, pixels_per_point, tiles, settings)
     }
 
@@ -399,7 +411,7 @@ impl MapEngine {
     /// The same, with the map turned by `turn` in the picture, as a window's is for a phone held sideways.
     pub fn offscreen_turned(width: u32, height: u32, turn: Turn, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let device = open_device(tiles)?;
-        let output = Output::picture(&device, width.max(1), height.max(1), turn)?;
+        let output = Output::picture(&device, width.max(1), height.max(1), turn, tiles.smooth_edges)?;
         MapEngine::new(device, output, 1.0, tiles, settings)
     }
 
@@ -473,6 +485,7 @@ impl MapEngine {
             camera_settings: settings.camera,
             gestures: settings.gestures,
             draws_system_glyphs,
+            smooth_edges: tiles.smooth_edges,
             width,
             height,
             pixels_per_point: pixels_per_point.max(0.1),
@@ -535,7 +548,7 @@ impl MapEngine {
     /// the file asks for other glyphs than the engine was made with, which
     /// needs a new engine, made with `tiles` again.
     pub fn takes(&self, tiles: &TileSettings, settings: &MapSettings) -> bool {
-        matches!(tiles.glyph_choice(settings), GlyphChoice::System(_)) == self.draws_system_glyphs
+        matches!(tiles.glyph_choice(settings), GlyphChoice::System(_)) == self.draws_system_glyphs && tiles.smooth_edges == self.smooth_edges
     }
 
     /// The camera's place: the latitude and longitude it looks at, degrees,

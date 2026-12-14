@@ -147,7 +147,7 @@ fn chartFragment(in: Charted) -> @location(0) vec4f {{
     );
     let bytes = |values: &[f32]| values.iter().flat_map(|value| value.to_le_bytes()).collect::<Vec<u8>>();
     let picture = Image::picture(&device, vk::Format::R8G8B8A8_UNORM, WIDTH, height).expect("a picture");
-    let frame_pass = FramePass::new(&device, vk::Format::R8G8B8A8_UNORM, vk::ImageLayout::TRANSFER_SRC_OPTIMAL).expect("a pass");
+    let frame_pass = FramePass::new(&device, vk::Format::R8G8B8A8_UNORM, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, false).expect("a pass");
     let targets = Targets::new(&device, &frame_pass, (WIDTH, height), Turn::None, &[picture.view()]).expect("the targets");
     let shader = Shader::new("unroll chart", &code).expect("the shader");
     let layout = GroupLayout::new(&device, "unroll chart", &[Binding::Uniform]).expect("a layout");

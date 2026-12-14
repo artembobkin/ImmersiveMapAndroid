@@ -66,26 +66,26 @@ pub struct Output {
 }
 
 impl Output {
-    /// Draws into `window`, `width` by `height`.
+    /// Draws into `window`, `width` by `height`, the world's edges smooth with `smooth` (`FramePass::new`).
     ///
     /// # Safety
     /// `window` is a live native window, and the caller keeps it longer than the output.
     #[cfg(target_os = "android")]
-    pub unsafe fn window(device: &Arc<Device>, window: *mut vk::ANativeWindow, width: u32, height: u32) -> Result<Output, VulkanError> {
+    pub unsafe fn window(device: &Arc<Device>, window: *mut vk::ANativeWindow, width: u32, height: u32, smooth: bool) -> Result<Output, VulkanError> {
         // Safety: the caller's word.
         let swapchain = unsafe { Swapchain::new(device, window, width, height)? };
-        Output::new(device, swapchain.format(), vk::ImageLayout::PRESENT_SRC_KHR, Target::Window(Box::new(swapchain)))
+        Output::new(device, swapchain.format(), vk::ImageLayout::PRESENT_SRC_KHR, smooth, Target::Window(Box::new(swapchain)))
     }
 
     /// Draws the map `width` by `height` into a picture, turned in it by `turn`, read back with `read_pixels`.
-    pub fn picture(device: &Arc<Device>, width: u32, height: u32, turn: Turn) -> Result<Output, VulkanError> {
+    pub fn picture(device: &Arc<Device>, width: u32, height: u32, turn: Turn, smooth: bool) -> Result<Output, VulkanError> {
         let (width, height) = turn.size((width, height));
         let image = Image::picture(device, PICTURE_FORMAT, width, height)?;
-        Output::new(device, PICTURE_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, Target::Picture(image, turn))
+        Output::new(device, PICTURE_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, smooth, Target::Picture(image, turn))
     }
 
-    fn new(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, target: Target) -> Result<Output, VulkanError> {
-        let pass = FramePass::new(device, format, left_in)?;
+    fn new(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, target: Target) -> Result<Output, VulkanError> {
+        let pass = FramePass::new(device, format, left_in, smooth)?;
         let targets = Targets::new(device, &pass, target.size(), target.turn(), &target.views())?;
         Ok(Output { device: device.clone(), ring: Ring::new(device)?, pass, targets, target })
     }
@@ -101,7 +101,7 @@ impl Output {
 
     /// The world's depth, for what the overlay reads of it.
     pub fn world_depth(&self) -> &Image {
-        &self.targets.world_depth
+        self.targets.scene_depth()
     }
 
     /// How long the GPU worked on the last frame known to be done, in seconds.

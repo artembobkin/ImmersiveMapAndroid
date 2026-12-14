@@ -131,6 +131,8 @@ private const val CREDIT_SEPARATOR = " · "
  *
  * [glyphs] says where the text's glyphs come from over the file's
  * `labels.glyphs`: null, as it is unless the app says, leaves it to the file.
+ * [msaa] smooths the edges of the ground, the roads and the buildings
+ * ([ImmersiveMapView.msaa]).
  */
 @Composable
 fun ImmersiveMap(
@@ -138,6 +140,7 @@ fun ImmersiveMap(
     modifier: Modifier = Modifier,
     state: ImmersiveMapState = rememberImmersiveMapState(),
     glyphs: ImmersiveMapGlyphs? = null,
+    msaa: Boolean = false,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
@@ -149,6 +152,7 @@ fun ImmersiveMap(
                 ImmersiveMapView(context).also { view ->
                     view.styleFile = styleFile
                     view.glyphs = glyphs
+                    view.msaa = msaa
                     view.onCredits = { credits = it }
                     state.attach(view)
                 }
@@ -157,6 +161,7 @@ fun ImmersiveMap(
                 view.onFrame = onFrame
                 view.styleFile = styleFile
                 view.glyphs = glyphs
+                view.msaa = msaa
             },
             onRelease = { state.detach() },
         )

@@ -59,6 +59,8 @@ pub struct Capabilities {
     pub depth_stencil_format: vk::Format,
     /// The queue writes timestamps, so a frame's time on the GPU is known.
     pub timestamps: bool,
+    /// The world may be drawn in samples that become its picture and its depth in the pass (`passes`): Vulkan 1.2's.
+    pub smooth_world: bool,
 }
 
 /// What was made of the device, dropped, and not destroyed yet.
@@ -165,7 +167,7 @@ impl Device {
                 extensions.push(khr::portability_enumeration::NAME.as_ptr());
             }
             // 1.1 is what Android 10 devices have.
-            let application = vk::ApplicationInfo::default().application_name(c"ImmersiveMap").api_version(vk::API_VERSION_1_1);
+            let application = vk::ApplicationInfo::default().application_name(c"ImmersiveMap").api_version(vk::API_VERSION_1_2);
             let flags = if portability { vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR } else { vk::InstanceCreateFlags::empty() };
             let instance = entry
                 .create_instance(&vk::InstanceCreateInfo::default().application_info(&application).enabled_layer_names(&layer_names).enabled_extension_names(&extensions).flags(flags), None)
@@ -258,7 +260,10 @@ impl Device {
             let allocator = Allocator::new(&AllocatorCreateDesc { instance: instance.clone(), device: raw.clone(), physical_device: physical, debug_settings: Default::default(), buffer_device_address: false, allocation_sizes: AllocationSizes::new(MEMORY_BLOCK, MEMORY_BLOCK) });
             match allocator {
                 Ok(allocator) => {
-                    let capabilities = Capabilities { clip_distances, depth_stencil_format, timestamps };
+                    let limits = &properties.limits;
+                    let sampled = limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts & limits.framebuffer_stencil_sample_counts;
+                    let smooth_world = properties.api_version >= vk::API_VERSION_1_2 && sampled.contains(super::passes::WORLD_SAMPLES);
+                    let capabilities = Capabilities { clip_distances, depth_stencil_format, timestamps, smooth_world };
                     Ok(Made { physical, name, queue_family, raw, allocator, capabilities, limits: properties.limits })
                 }
                 Err(error) => {

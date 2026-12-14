@@ -20,9 +20,10 @@ fn fixture_archive() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// What the host brings: no cache, two threads, none of the assets.
+/// What the host brings: no cache, two threads, none of the assets. With
+/// SMOOTH set every test draws its world in samples.
 fn tile_settings() -> TileSettings {
-    TileSettings { loader_threads: Some(2), ..TileSettings::new(None) }
+    TileSettings { loader_threads: Some(2), smooth_edges: std::env::var_os("SMOOTH").is_some(), ..TileSettings::new(None) }
 }
 
 /// A style file the engines ship, the names in English, its tiles read

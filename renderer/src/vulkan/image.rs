@@ -114,11 +114,11 @@ fn aspects_of(format: vk::Format) -> vk::ImageAspectFlags {
 impl Image {
     /// An image with memory of its own, of the first kind in `wanted` the device has for it.
     #[allow(clippy::too_many_arguments)]
-    fn new(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, usage: vk::ImageUsageFlags, view_type: vk::ImageViewType, wanted: &[vk::MemoryPropertyFlags]) -> Result<Image, VulkanError> {
+    fn new(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, usage: vk::ImageUsageFlags, view_type: vk::ImageViewType, samples: vk::SampleCountFlags, wanted: &[vk::MemoryPropertyFlags]) -> Result<Image, VulkanError> {
         let failed = VulkanError::at(name);
         let aspects = aspects_of(format);
         let extent = vk::Extent3D { width, height, depth: 1 };
-        let info = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(extent).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1).usage(usage);
+        let info = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(extent).mip_levels(1).array_layers(1).samples(samples).usage(usage);
         let raw = device.raw();
         // Safety: what is made is put in `image` at once, which destroys it, whole or in part.
         unsafe {
@@ -148,7 +148,7 @@ impl Image {
     /// An image the fragment shaders sample, holding `texels`, the top row
     /// first, or zeros.
     pub fn sampled(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, texels: Option<&[u8]>) -> Result<Image, VulkanError> {
-        let image = Image::new(device, name, format, width, height, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageViewType::TYPE_2D, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
+        let image = Image::new(device, name, format, width, height, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
         image.clear();
         if let Some(texels) = texels {
             image.write(name, [0, 0], [width, height], texels)?;
@@ -159,7 +159,7 @@ impl Image {
     /// One texel of zero depth, what a shadow map the frame does not have is bound to.
     pub fn no_shadow_map(device: &Arc<Device>) -> Result<Image, VulkanError> {
         let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let image = Image::new(device, "no shadow map", vk::Format::D32_SFLOAT, 1, 1, usage, vk::ImageViewType::TYPE_2D_ARRAY, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
+        let image = Image::new(device, "no shadow map", vk::Format::D32_SFLOAT, 1, 1, usage, vk::ImageViewType::TYPE_2D_ARRAY, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
         image.clear();
         Ok(image)
     }
@@ -167,19 +167,27 @@ impl Image {
     /// A picture a pass draws into, kept after it to be copied out.
     pub fn picture(device: &Arc<Device>, format: vk::Format, width: u32, height: u32) -> Result<Image, VulkanError> {
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC;
-        Image::new(device, "the picture", format, width, height, usage, vk::ImageViewType::TYPE_2D, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])
+        Image::new(device, "the picture", format, width, height, usage, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])
     }
 
     /// A depth, with a stencil where the format has one, that lives in the
     /// tile memory of the pass that clears it. A later subpass may read the
     /// depth at its own pixel with `is_read`.
-    pub fn transient_depth(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, is_read: bool) -> Result<Image, VulkanError> {
+    pub fn transient_depth(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, samples: vk::SampleCountFlags, is_read: bool) -> Result<Image, VulkanError> {
         let mut usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
         if is_read {
             usage |= vk::ImageUsageFlags::INPUT_ATTACHMENT;
         }
         let own = vk::MemoryPropertyFlags::DEVICE_LOCAL;
-        Image::new(device, name, format, width, height, usage, vk::ImageViewType::TYPE_2D, &[own | vk::MemoryPropertyFlags::LAZILY_ALLOCATED, own])
+        Image::new(device, name, format, width, height, usage, vk::ImageViewType::TYPE_2D, samples, &[own | vk::MemoryPropertyFlags::LAZILY_ALLOCATED, own])
+    }
+
+    /// The samples of a picture, which live in the tile memory of the pass
+    /// and leave it as one colour a pixel.
+    pub fn transient_samples(device: &Arc<Device>, format: vk::Format, width: u32, height: u32, samples: vk::SampleCountFlags) -> Result<Image, VulkanError> {
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT;
+        let own = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        Image::new(device, "the picture's samples", format, width, height, usage, vk::ImageViewType::TYPE_2D, samples, &[own | vk::MemoryPropertyFlags::LAZILY_ALLOCATED, own])
     }
 
     fn clear(&self) {

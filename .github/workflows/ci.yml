@@ -142,6 +142,17 @@ jobs:
           cargo test --locked -- --nocapture 2>&1 | tee tests.log
           ! grep -E "skipped|not tested" tests.log
 
+      # The same frames with the world drawn in samples (`msaa`).
+      - name: Tests, smooth edges
+        working-directory: renderer
+        shell: bash
+        env:
+          SMOOTH: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked --test frames -- --nocapture 2>&1 | tee smooth.log
+          ! grep -E "skipped|not tested" smooth.log
+
   release:
     name: Release
     if: github.event_name == 'push' && github.ref_type == 'tag'

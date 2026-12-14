@@ -220,9 +220,11 @@ impl ImmersiveMapEngine {
     /// `labels`. The trees of the woods and the parks stand when
     /// `tree_model` brings the model (the library's
     /// `tree_broadleaf.immtree` asset, from the core's `map-assets`).
+    /// With `msaa` the edges of the ground and of what stands on it are
+    /// smooth, where the device can (`TileSettings::with_smooth_edges`).
     #[uniffi::constructor]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, glyphs: Option<EngineGlyphs>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
+    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, glyphs: Option<EngineGlyphs>, tree_model: Option<Vec<u8>>, msaa: bool) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let failed = |reason: String| {
             log::error!("the engine could not be made: {reason}");
@@ -234,7 +236,7 @@ impl ImmersiveMapEngine {
         // Before anything is made of the window: with no file there is nothing to draw by.
         let settings = with_glyphs(settings_of(&style_file, &system_language)?, glyphs);
         let (width, height) = (width.max(1) as u32, height.max(1) as u32);
-        let mut tiles = TileSettings::new(Some(cache_dir.into()));
+        let mut tiles = TileSettings::new(Some(cache_dir.into())).with_smooth_edges(msaa);
         if let Some(archive) = overview_archive {
             tiles = tiles.with_overview(Arc::from(archive));
         }

@@ -181,7 +181,7 @@ impl Pipeline {
             Cull::CounterClockwise => (vk::CullModeFlags::BACK, vk::FrontFace::CLOCKWISE),
         };
         let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0).cull_mode(cull).front_face(front);
-        let samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(pass.samples(description.subpass));
         let face = description.stencil.map_or_else(vk::StencilOpState::default, |stencil| vk::StencilOpState {
             fail_op: vk::StencilOp::KEEP,
             pass_op: stencil.pass,

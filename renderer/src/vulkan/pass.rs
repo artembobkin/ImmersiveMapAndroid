@@ -39,7 +39,9 @@ impl<'a> Pass<'a> {
     pub fn begin(device: &'a Device, frame: &Frame, pass: &FramePass, targets: &Targets, picture: usize, clear: [f32; 4]) -> Pass<'a> {
         let (width, height) = (targets.width, targets.height);
         let far = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } };
-        let values = [vk::ClearValue { color: vk::ClearColorValue { float32: clear } }, far, far];
+        let color = vk::ClearValue { color: vk::ClearColorValue { float32: clear } };
+        // The last two are a smooth world's: its samples and the first of its depth.
+        let values = [color, far, far, color, far];
         let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } };
         let commands = frame.commands();
         let raw = device.raw();
