@@ -72,6 +72,11 @@ pub struct MapSettings {
     pub maximum_zoom_level: i32,
     /// The overview laid into the tiles (`tiles.overview`).
     pub overview: OverviewSettings,
+    /// The samples a pixel of the world is drawn with
+    /// (`postProcessing.multisampleCount`): more than one smooths its edges
+    /// (`FramePass::new`). Read when the engine is made: another count needs
+    /// a new one.
+    pub multisample_count: u32,
 }
 
 /// Why a style file's settings could not be taken.
@@ -98,12 +103,19 @@ impl std::error::Error for SettingsError {}
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsRepr {
+    post_processing: PostProcessingRepr,
     camera: CameraRepr,
     presentation: PresentationRepr,
     map_style: MapStyleRepr,
     tiles: TilesRepr,
     labels: LabelsRepr,
     scene: SceneSettings,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PostProcessingRepr {
+    multisample_count: u32,
 }
 
 #[derive(Deserialize)]
@@ -261,6 +273,11 @@ impl MapSettings {
     /// setting of the map. `system_language` is the language of the person
     /// using the map as the host's system states it (`"ru-RU"`), which the
     /// names are shown in where the file names no language of its own.
+    /// Whether the world's edges are smooth (`multisample_count`).
+    pub fn smooths_edges(&self) -> bool {
+        self.multisample_count > 1
+    }
+
     pub fn from_style_file(bytes: &[u8], system_language: &str) -> Result<MapSettings, SettingsError> {
         let file = map_style_file::read(bytes).map_err(SettingsError::File)?;
         let settings = map_style_file::to_engine_json(&file.settings);
@@ -339,6 +356,7 @@ impl MapSettings {
             tile_source,
             maximum_zoom_level: repr.tiles.coverage.maximum_zoom_level.unwrap_or(i32::from(network.tile_url_maximum_zoom)),
             overview: OverviewSettings { is_enabled: repr.tiles.overview.is_enabled, credit_maximum_zoom: repr.tiles.overview.credit_maximum_zoom },
+            multisample_count: repr.post_processing.multisample_count,
         })
     }
 
@@ -356,6 +374,34 @@ impl MapSettings {
 }
 
 /// The day's settings, which the crate's tests draw by.
+/// The style file `bytes` with `changes` made to its settings, each the
+/// path of a setting in the engine's shape (`camera.maximumZoom`) and its
+/// new value as JSON. This is how an app's code sets a value over a file:
+/// the file stays the one source of how the map is drawn, and what it may
+/// not hold is refused here as in any file.
+pub fn style_file_with(bytes: &[u8], changes: &[(String, String)]) -> Result<Vec<u8>, SettingsError> {
+    let mut file = map_style_file::read(bytes).map_err(SettingsError::File)?;
+    let mut settings = map_style_file::to_engine_json(&file.settings);
+    for (path, value) in changes {
+        let value: serde_json::Value = serde_json::from_str(value).map_err(|why| SettingsError::Value(format!("{path}: {why}")))?;
+        let (parents, name) = path.rsplit_once('.').map_or(("", path.as_str()), |(parents, name)| (parents, name));
+        let mut at = &mut settings;
+        for parent in parents.split('.').filter(|parent| !parent.is_empty()) {
+            at = at.get_mut(parent).filter(|group| group.is_object()).ok_or_else(|| SettingsError::Value(format!("{path}: the file has no {parent}")))?;
+        }
+        // A name the file does not have is no setting: the schema would say so less plainly.
+        match at.get_mut(name) {
+            Some(setting) => *setting = value,
+            None => return Err(SettingsError::Value(format!("{path}: the file has no such setting"))),
+        }
+    }
+    file.settings = map_style_file::from_engine_json(&settings).map_err(|problem| SettingsError::Value(problem.to_string()))?;
+    match map_style_file::check(&file).as_slice() {
+        [] => Ok(map_style_file::write(&file)),
+        problems => Err(SettingsError::Value(problems.iter().map(|problem| problem.to_string()).collect::<Vec<_>>().join("; "))),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn day() -> MapSettings {
     MapSettings::day("en")
@@ -364,6 +410,51 @@ pub(crate) fn day() -> MapSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn change(path: &str, value: &str) -> (String, String) {
+        (path.to_owned(), value.to_owned())
+    }
+
+    /// What an app's code sets over a file is in the file the map is drawn
+    /// by, with every other setting as it was.
+    #[test]
+    fn a_change_is_a_setting_of_the_new_file() {
+        let day = map_style_file::presets::DAY_FILE;
+        let changes = [
+            change("postProcessing.multisampleCount", "4"),
+            change("camera.maximumZoom", "17.5"),
+            change("labels.glyphs", "\"baked\""),
+            change("tiles.network.tileArchiveURL", "\"https://example.com/planet.pmtiles\""),
+            change("scene.trees.isEnabled", "false"),
+            change("labels.language", r#"{"code":"ru"}"#),
+            change("labels.fallbackPolicy", "\"localFirst\""),
+            change("tiles.coverage.maximumZoomLevel", "12"),
+            change("camera.bounds", r#"{"southWest":{"latitude":55.5,"longitude":37.3},"northEast":{"latitude":55.9,"longitude":37.9},"pullZoomRange":{"lowerBound":1,"upperBound":2},"pullCurve":{"x1":0.42,"y1":0,"x2":0.58,"y2":1},"edgeBehavior":{"kind":"hard"}}"#),
+        ];
+        let settings = MapSettings::from_style_file(&style_file_with(day, &changes).unwrap(), "en").unwrap();
+        assert!(settings.smooths_edges());
+        assert_eq!(settings.camera.maximum_zoom, 17.5);
+        assert_eq!(settings.label_glyphs, LabelGlyphs::Baked);
+        assert_eq!(settings.tile_source, TileArchiveLocation::Url("https://example.com/planet.pmtiles".to_owned()));
+        assert!(!settings.scene.trees.is_enabled);
+        assert_eq!(settings.labels.language, LabelLanguage::new("ru"));
+        assert_eq!(settings.maximum_zoom_level, 12);
+        assert_eq!(settings.camera.bounds.unwrap().south_west, [55.5, 37.3]);
+        assert_eq!(settings.camera.minimum_zoom, MapSettings::day("en").camera.minimum_zoom);
+        // No change leaves the file's settings as they were.
+        assert!(!MapSettings::from_style_file(&style_file_with(day, &[]).unwrap(), "en").unwrap().smooths_edges());
+    }
+
+    /// A setting the file does not have and a value it may not hold are refused.
+    #[test]
+    fn a_change_the_file_cannot_hold_is_refused() {
+        let day = map_style_file::presets::DAY_FILE;
+        assert!(style_file_with(day, &[change("camera.noSuchSetting", "1")]).is_err());
+        assert!(style_file_with(day, &[change("noSuchGroup.value", "1")]).is_err());
+        assert!(style_file_with(day, &[change("camera.maximumZoom", "\"deep\"")]).is_err());
+        assert!(style_file_with(day, &[change("camera.maximumZoom", "not json")]).is_err());
+        assert!(style_file_with(day, &[change("labels.glyphs", "\"handwritten\"")]).is_err());
+    }
 
     /// The two files the engines ship are files the renderer takes whole,
     /// and the names are in the system's language where the file names none.

@@ -15,10 +15,11 @@ This is the start of the port. What works:
 - The overview of the globe: the biomes, lakes and roads ImmersiveMapCore ships (`map-assets`), laid into the tiles of zooms 0 to 7, as on the web and iOS (`ImmersiveMapOverview`). Its credit, "Biomes © RESOLVE, CC BY 4.0", shows beside the tiles' below zoom 8.
 - The names and the POIs over the map: place and country names, the POIs with their icons, the route numbers on their plates and, on the plane, the street names along their streets, kept apart by the shared collision solve and faded in and out, on the plane, the globe and through the unroll. The names of the seas, the lakes and the oceans lie on the water itself and grow with the map. Their fonts and icons are ImmersiveMapCore's (`map-assets`).
 - Day and night: the two style files ImmersiveMapCore ships (`map-style-file`'s `presets`), each whole, given to the map as `ImmersiveMapStyleFile.day` and `ImmersiveMapStyleFile.night`. The map stays on screen while it changes file.
-- The labels on or off (`ImmersiveMapState.setLabelsEnabled`), and their language (`setLabelLanguage`, a code such as `"ru"`): the device's language by default, as the npm package's `labels.isEnabled` and `labels.language`. The names are written with the device's own fonts, in every script it has a font for (Arabic, Hindi, Japanese, Chinese and the rest), shaped as the system shapes them; a style file whose `labels.glyphs` is `baked` draws them from the library's atlases instead, Latin and Cyrillic only, the same on every device, and `glyphs = ImmersiveMapGlyphs.BAKED` says so over the file. The map stays on screen while its tiles are made again.
+- The labels on or off (`ImmersiveMapState.setLabelsEnabled`), and their language (`setLabelLanguage`, a code such as `"ru"`): the device's language by default, as the npm package's `labels.isEnabled` and `labels.language`. The names are written with the device's own fonts, in every script it has a font for (Arabic, Hindi, Japanese, Chinese and the rest), shaped as the system shapes them; a style file whose `labels.glyphs` is `baked` draws them from the library's atlases instead, Latin and Cyrillic only, the same on every device, and `labels(glyphs = ImmersiveMapGlyphs.BAKED)` says so over the file. The map stays on screen while its tiles are made again.
 - The buildings on the plane, from zoom 14: they rise out of the ground as their tiles arrive, in the day's or the night's colours. From zoom 16 they hide the street names behind them, and the name of a building stands on its roof.
 - The trees of the woods and the parks among them, from zoom 14, drawn with a lighter model below zoom 16.5, rising with their tiles in the day's or the night's colours. The tree model is ImmersiveMapCore's (`map-assets`).
-- Smooth edges when the app asks (`msaa = true` on `ImmersiveMap` and `ImmersiveMapView`), as the other engines' `msaa`: the world is drawn with four samples a pixel, which never leave the GPU's tile memory. Off by default: the GPU works about a half more for it.
+- Smooth edges when the app asks (the `msaa()` modifier), as the other engines' `msaa`: the world is drawn with four samples a pixel, which never leave the GPU's tile memory. Off by default: the GPU works about a half more for it.
+- The settings set in code over a style file, by modifiers as the Swift engine's: `ImmersiveMapSettings.day.msaa().zoomRange(maximum = 18.0)`. There are modifiers for the camera's ranges, bounds and gestures, the globe, the tiles' source and depth, the overview, the labels, the sky, the fog, the sun, the buildings and the trees.
 - The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 
@@ -75,12 +76,23 @@ Then run the app on a device and use the map.
 
 ```kotlin
 val map = rememberImmersiveMapState()
-ImmersiveMap(Modifier.fillMaxSize(), map)
+ImmersiveMap(ImmersiveMapSettings.day, Modifier.fillMaxSize(), map)
 // Latitude and longitude in degrees, the bearing and the pitch in radians.
 map.setCameraPosition(40.7128, -74.0060, zoom = 14.0, bearing = 0.4, pitch = 1.0)
 ```
 
-The overview of the globe is on by default, its credit shown up to zoom 8: `ImmersiveMap(Modifier.fillMaxSize(), map, overview = ImmersiveMapOverview(isEnabled = true, creditMaximumZoom = 8.0))`. The archive adds 5.5 MB to the app, once whatever its ABIs.
+The map is drawn by a style file: `ImmersiveMapSettings.day` and `ImmersiveMapSettings.night` are of the two the library ships, and `ImmersiveMapSettings(ImmersiveMapStyleFile(bytes))` is of a file made in the studio. A modifier sets a value over the file and gives new settings:
+
+```kotlin
+val settings = ImmersiveMapSettings.night
+    .msaa()
+    .zoomRange(minimum = 3.0, maximum = 18.0)
+    .labelSettings(language = "ru")
+    .trees(isEnabled = false)
+ImmersiveMap(settings, Modifier.fillMaxSize(), map)
+```
+
+The overview of the globe is on in the shipped files, its credit shown up to zoom 8: `overviewTiles(isEnabled = false)` leaves it out. The archive adds 5.5 MB to the app, once whatever its ABIs.
 
 The library's open source notices (the map's data, the Java and Kotlin dependencies, and every Rust crate of the engine with its licence) are `ImmersiveMapNotices.text(context)`, for an app's licences screen. The demo app shows them under Notices.
 

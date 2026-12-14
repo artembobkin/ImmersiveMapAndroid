@@ -117,30 +117,24 @@ private const val ATTRIBUTION_URL = "https://www.openstreetmap.org/copyright"
 private const val CREDIT_SEPARATOR = " · "
 
 /**
- * The map, drawn by [styleFile], with its data's credits in the bottom
+ * The map, drawn by [settings], with its data's credits in the bottom
  * right corner, which open the tiles' licence when tapped. Every setting of
- * the map is the file's: [ImmersiveMapStyleFile.day] and
- * [ImmersiveMapStyleFile.night] are the two the library ships, and another
- * file given later is taken with the map kept on screen. A file that cannot
- * be read shows why in the map's place.
+ * the map is a style file's, with what the app's code sets over it by the
+ * modifiers of [ImmersiveMapSettings]: [ImmersiveMapSettings.day] and
+ * [ImmersiveMapSettings.night] are of the two files the library ships.
+ * Other settings given later are taken with the map kept on screen.
+ * Settings that cannot be read show why in the map's place.
  *
  * The engine says which credits show at the zoom: the tiles' OpenStreetMap
  * credit always, the overview's biomes below the zoom the file names.
  * [onFrame] is called after every frame with the number of tiles it drew:
  * frames are drawn on demand, so it is quiet while nothing moves.
- *
- * [glyphs] says where the text's glyphs come from over the file's
- * `labels.glyphs`: null, as it is unless the app says, leaves it to the file.
- * [msaa] smooths the edges of the ground, the roads and the buildings
- * ([ImmersiveMapView.msaa]).
  */
 @Composable
 fun ImmersiveMap(
-    styleFile: ImmersiveMapStyleFile,
+    settings: ImmersiveMapSettings,
     modifier: Modifier = Modifier,
     state: ImmersiveMapState = rememberImmersiveMapState(),
-    glyphs: ImmersiveMapGlyphs? = null,
-    msaa: Boolean = false,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
@@ -150,18 +144,14 @@ fun ImmersiveMap(
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
                 ImmersiveMapView(context).also { view ->
-                    view.styleFile = styleFile
-                    view.glyphs = glyphs
-                    view.msaa = msaa
+                    view.settings = settings
                     view.onCredits = { credits = it }
                     state.attach(view)
                 }
             },
             update = { view ->
                 view.onFrame = onFrame
-                view.styleFile = styleFile
-                view.glyphs = glyphs
-                view.msaa = msaa
+                view.settings = settings
             },
             onRelease = { state.detach() },
         )
@@ -177,3 +167,12 @@ fun ImmersiveMap(
         )
     }
 }
+
+/** The map drawn by a style file with nothing set over it: [ImmersiveMap] with the file's [ImmersiveMapSettings]. */
+@Composable
+fun ImmersiveMap(
+    styleFile: ImmersiveMapStyleFile,
+    modifier: Modifier = Modifier,
+    state: ImmersiveMapState = rememberImmersiveMapState(),
+    onFrame: ((tiles: Int) -> Unit)? = null,
+) = ImmersiveMap(remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, onFrame)

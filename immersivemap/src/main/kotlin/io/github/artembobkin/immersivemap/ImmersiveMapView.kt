@@ -20,7 +20,6 @@ import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.VelocityTracker
-import io.github.artembobkin.immersivemap.engine.EngineGlyphs
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
 import java.io.IOException
@@ -40,8 +39,8 @@ import kotlin.math.atan2
  * frame is drawn at the display's next vsync. A change that should show
  * must call [requestFrame].
  *
- * Every setting of the map is a style file's ([styleFile]): the view holds
- * no value of its own, and with no file, or one that cannot be read, it
+ * Every setting of the map is a style file's, with what the app's code
+ * sets over it ([settings]): the view holds no value of its own, and with no file, or one that cannot be read, it
  * shows why in the map's place.
  */
 class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: AttributeSet? = null) :
@@ -65,66 +64,28 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     var onError: ((reason: String?) -> Unit)? = null
 
     /**
-     * The style file the map is drawn by: [ImmersiveMapStyleFile.day],
-     * [ImmersiveMapStyleFile.night] or a file of the app's own. Another
-     * file is taken with the map kept on screen while its tiles are made
-     * again. Main thread.
+     * The settings the map is drawn by: a style file
+     * ([ImmersiveMapSettings.day], [ImmersiveMapSettings.night] or a file
+     * of the app's own) and what the app's code sets over it. Other
+     * settings are taken with the map kept on screen while its tiles are
+     * made again, but for what an engine reads as it is made (the glyphs,
+     * the smooth edges, where the tiles come from), which makes a new one
+     * where the camera is. Main thread.
      */
-    var styleFile: ImmersiveMapStyleFile? = null
+    var settings: ImmersiveMapSettings? = null
         set(value) {
             if (field == value) return
             field = value
-            render.post { takeStyleFile(value) }
+            render.post { takeSettings(value) }
             requestFrame()
         }
 
-    /**
-     * Where the glyphs of the labels' text come from, over what the style
-     * file says (`labels.glyphs`): the device's fonts, every script it has
-     * a font for, or the library's baked atlases. Null leaves it to the
-     * file. An engine takes its glyphs when it is made, so a change makes
-     * a new one where the camera is. Main thread.
-     */
-    var glyphs: ImmersiveMapGlyphs? = null
+    /** The style file the map is drawn by, with nothing set over it: [settings] of the file alone. Main thread. */
+    var styleFile: ImmersiveMapStyleFile?
+        get() = settings?.styleFile
         set(value) {
-            if (field == value) return
-            field = value
-            render.post {
-                labelGlyphs = value
-                val current = engine ?: return@post
-                pendingCamera = current.cameraPosition().toDoubleArray()
-                destroyEngine()
-                makeEngine()
-            }
-            requestFrame()
+            settings = value?.let(::ImmersiveMapSettings)
         }
-
-    /** [glyphs], as the render thread reads it. */
-    private var labelGlyphs: ImmersiveMapGlyphs? = null
-
-    /**
-     * Whether the edges of the ground, the roads and the buildings are
-     * smooth: the world drawn with four samples a pixel, as the other
-     * engines' `msaa`. The GPU works about a half more for it. A device
-     * that cannot draws as without. An engine takes it when it is made,
-     * so a change makes a new one where the camera is. Main thread.
-     */
-    var msaa: Boolean = false
-        set(value) {
-            if (field == value) return
-            field = value
-            render.post {
-                smoothEdges = value
-                val current = engine ?: return@post
-                pendingCamera = current.cameraPosition().toDoubleArray()
-                destroyEngine()
-                makeEngine()
-            }
-            requestFrame()
-        }
-
-    /** [msaa], as the render thread reads it. */
-    private var smoothEdges = false
 
     private val renderThread = HandlerThread("ImmersiveMapRender").apply { start() }
     private val render = Handler(renderThread.looper)
@@ -140,8 +101,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** The camera to start at, kept until there is an engine to give it to. */
     private var pendingCamera: DoubleArray? = null
 
-    /** The style file every engine the view makes draws by. Render thread only. */
-    private var style: ImmersiveMapStyleFile? = null
+    /** The settings every engine the view makes draws by. Render thread only. */
+    private var style: ImmersiveMapSettings? = null
 
     /** The surface to draw to and its size, null with none. Render thread only. */
     private var surface: Surface? = null
@@ -244,12 +205,16 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         } catch (failure: IOException) {
             report("The style file could not be opened: ${failure.message}")
             null
+        } catch (failure: MapEngineException) {
+            // A modifier set what the file may not hold.
+            report(failure.message)
+            null
         }
     }
 
-    /** Draws by another style file from now on, making the engine when a surface waited for a file. Render thread. */
-    private fun takeStyleFile(file: ImmersiveMapStyleFile?) {
-        style = file
+    /** Draws by other settings from now on, making the engine when a surface waited for them. Render thread. */
+    private fun takeSettings(settings: ImmersiveMapSettings?) {
+        style = settings
         val current = engine
         if (current == null) {
             makeEngine()
@@ -265,8 +230,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
         when (taken) {
             true -> report(null)
-            // The file draws its text from other glyphs than the engine's (`labels.glyphs`),
-            // which an engine takes when it is made: a new one, where the camera is.
+            // The settings ask for what an engine reads as it is made: a new one, where the camera is.
             false -> {
                 pendingCamera = current.cameraPosition().toDoubleArray()
                 destroyEngine()
@@ -290,14 +254,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             } else {
                 ImmersiveMapEngine(
                     window, context.cacheDir.absolutePath, surfaceWidth, surfaceHeight, density, bytes, systemLanguage(),
-                    OverviewArchive.read(context), LabelImages.of(context), SystemFonts,
-                    when (labelGlyphs) {
-                        ImmersiveMapGlyphs.SYSTEM -> EngineGlyphs.SYSTEM
-                        ImmersiveMapGlyphs.BAKED -> EngineGlyphs.BAKED
-                        null -> null
-                    },
-                    TreeModel.read(context),
-                    smoothEdges,
+                    OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModel.read(context),
                 )
             }
         } catch (failure: MapEngineException) {
@@ -391,8 +348,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      * file, which names a language or takes the device's. What a name the
      * map has not in that language falls back to is the file's too. The
      * device's fonts write every script they have; the baked atlases,
-     * for a file that asks for them (`labels.glyphs`) or an app that does
-     * ([glyphs]), have Latin and Cyrillic letters only. The map
+     * for settings that ask for them (`labels.glyphs`), have Latin and Cyrillic letters only. The map
      * stays on screen while its tiles are made again.
      */
     fun setLabelLanguage(code: String?) {

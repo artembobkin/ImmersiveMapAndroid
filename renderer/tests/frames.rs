@@ -20,10 +20,9 @@ fn fixture_archive() -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// What the host brings: no cache, two threads, none of the assets. With
-/// SMOOTH set every test draws its world in samples.
+/// What the host brings: no cache, two threads, none of the assets.
 fn tile_settings() -> TileSettings {
-    TileSettings { loader_threads: Some(2), smooth_edges: std::env::var_os("SMOOTH").is_some(), ..TileSettings::new(None) }
+    TileSettings { loader_threads: Some(2), ..TileSettings::new(None) }
 }
 
 /// A style file the engines ship, the names in English, its tiles read
@@ -32,7 +31,9 @@ fn tile_settings() -> TileSettings {
 /// the same.
 fn settings_of(file: fn(&str) -> MapSettings) -> MapSettings {
     let archive = fixture_archive().unwrap_or_else(|| PathBuf::from("no-archive.pmtiles"));
-    MapSettings { tile_source: TileArchiveLocation::File(archive), ..file("en") }
+    // With SMOOTH set every test draws its world in samples.
+    let multisample_count = if std::env::var_os("SMOOTH").is_some() { 4 } else { 1 };
+    MapSettings { tile_source: TileArchiveLocation::File(archive), multisample_count, ..file("en") }
 }
 
 /// The day's file, which the tests draw by.

@@ -19,7 +19,7 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
 use map_renderer::labels::atlases::LabelImages;
-use map_renderer::{GlyphChoice, GlyphHost, LabelGlyphs, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
+use map_renderer::{GlyphChoice, GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
 use ndk::native_window::NativeWindow;
 
 fn init_logging() {
@@ -134,27 +134,6 @@ impl SystemFonts for Fonts {
     }
 }
 
-/// Where the glyphs of the map's text come from, when the app's code says
-/// so over the style file's `labels.glyphs`.
-#[derive(uniffi::Enum, Clone, Copy, PartialEq, Eq)]
-pub enum EngineGlyphs {
-    /// The device's fonts, every script it has a font for.
-    System,
-    /// The atlases the library ships, Latin and Cyrillic.
-    Baked,
-}
-
-/// The file's settings with the glyphs the app's code set laid over:
-/// `None` leaves what the file says.
-fn with_glyphs(mut settings: MapSettings, glyphs: Option<EngineGlyphs>) -> MapSettings {
-    match glyphs {
-        Some(EngineGlyphs::System) => settings.label_glyphs = LabelGlyphs::System,
-        Some(EngineGlyphs::Baked) => settings.label_glyphs = LabelGlyphs::Baked,
-        None => {}
-    }
-    settings
-}
-
 /// What the app's code sets over the style file's labels: `None` leaves
 /// what the file says.
 #[derive(Default)]
@@ -179,9 +158,6 @@ struct Drawing {
     engine: MapEngine,
     /// The labels as the style file states them, under the modifiers.
     file_labels: LabelSettings,
-    /// The glyphs the app's code set over the file's, which every file
-    /// given later is read under.
-    glyphs: Option<EngineGlyphs>,
     /// What the app brought to the engine, by which a new style file is
     /// told from one that needs a new engine (`MapEngine::takes`).
     tiles: TileSettings,
@@ -196,6 +172,24 @@ fn settings_of(style_file: &[u8], system_language: &str) -> Result<MapSettings, 
         log::error!("the style file could not be read: {reason}");
         MapEngineError::StyleFile { reason }
     })
+}
+
+/// A setting an app's code sets over a style file: its path in the
+/// engine's shape (`camera.maximumZoom`) and its value as JSON.
+#[derive(uniffi::Record)]
+pub struct SettingChange {
+    pub path: String,
+    pub value: String,
+}
+
+/// The style file `style_file` with `changes` made to its settings
+/// (`map_renderer::settings::style_file_with`): what the modifiers of the
+/// Kotlin `ImmersiveMapSettings` come to. A file that cannot be read, a
+/// setting it does not have and a value it may not hold throw.
+#[uniffi::export]
+pub fn style_file_with(style_file: Vec<u8>, changes: Vec<SettingChange>) -> Result<Vec<u8>, MapEngineError> {
+    let changes: Vec<_> = changes.into_iter().map(|change| (change.path, change.value)).collect();
+    map_renderer::settings::style_file_with(&style_file, &changes).map_err(|error| MapEngineError::StyleFile { reason: error.to_string() })
 }
 
 /// The map's engine, drawing to one native window.
@@ -214,17 +208,14 @@ impl ImmersiveMapEngine {
     /// names no language. The tiles it fetches are kept under `cache_dir`,
     /// with the overview of `overview_archive` laid into them when the app
     /// ships one and the file says so, their labels when `labels` brings
-    /// the POI sprites, their text as the file's `labels.glyphs` says, or
-    /// as `glyphs` says over it when the app's code set them: in the
+    /// the POI sprites, their text as the file's `labels.glyphs` says: in the
     /// system's fonts, which `fonts` brings, or from the baked atlases of
     /// `labels`. The trees of the woods and the parks stand when
     /// `tree_model` brings the model (the library's
     /// `tree_broadleaf.immtree` asset, from the core's `map-assets`).
-    /// With `msaa` the edges of the ground and of what stands on it are
-    /// smooth, where the device can (`TileSettings::with_smooth_edges`).
     #[uniffi::constructor]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, glyphs: Option<EngineGlyphs>, tree_model: Option<Vec<u8>>, msaa: bool) -> Result<Arc<Self>, MapEngineError> {
+    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, tree_model: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let failed = |reason: String| {
             log::error!("the engine could not be made: {reason}");
@@ -234,9 +225,9 @@ impl ImmersiveMapEngine {
         // Safety: the number is `acquire`'s, with the reference it took, handed over once.
         let window = unsafe { NativeWindow::from_ptr(pointer) };
         // Before anything is made of the window: with no file there is nothing to draw by.
-        let settings = with_glyphs(settings_of(&style_file, &system_language)?, glyphs);
+        let settings = settings_of(&style_file, &system_language)?;
         let (width, height) = (width.max(1) as u32, height.max(1) as u32);
-        let mut tiles = TileSettings::new(Some(cache_dir.into())).with_smooth_edges(msaa);
+        let mut tiles = TileSettings::new(Some(cache_dir.into()));
         if let Some(archive) = overview_archive {
             tiles = tiles.with_overview(Arc::from(archive));
         }
@@ -256,7 +247,7 @@ impl ImmersiveMapEngine {
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, glyphs, tiles, label_modifiers: LabelModifiers::default(), _window: window }) }))
+        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: window }) }))
     }
 
     pub fn resize(&self, width: i32, height: i32) {
@@ -355,20 +346,16 @@ impl ImmersiveMapEngine {
 
     /// Draws the map by another style file from now on, the bytes of an
     /// .imstyle file: the night in place of the day, or a file of the
-    /// app's own. Everything the file states is taken, but where the tiles
-    /// come from and whether the overview is laid in, which the engine
-    /// reads when it is made. What `set_labels` set stays over the new
-    /// file. The tiles on screen stay until the ones in the new style land:
-    /// the view draws frames while `is_loading` says so. A file that
-    /// cannot be read throws and leaves the map as it was. False, with the
-    /// map as it was, for a file whose text is drawn from other glyphs
-    /// than this engine's (`labels.glyphs`, where the app's code set
-    /// none): the view makes a new engine by that file, at this one's
-    /// `camera_position`.
+    /// app's own. What `set_labels` set stays over the new file. The tiles
+    /// on screen stay until the ones in the new style land: the view draws
+    /// frames while `is_loading` says so. A file that cannot be read throws
+    /// and leaves the map as it was. False, with the map as it was, for a
+    /// file that asks for what an engine reads as it is made
+    /// (`MapEngine::takes`): the view makes a new engine by that file, at
+    /// this one's `camera_position`.
     pub fn set_style_file(&self, style_file: Vec<u8>, system_language: String) -> Result<bool, MapEngineError> {
         let settings = settings_of(&style_file, &system_language)?;
         let mut drawing = self.engine();
-        let settings = with_glyphs(settings, drawing.0.glyphs);
         if !drawing.0.engine.takes(&drawing.0.tiles, &settings) {
             return Ok(false);
         }
