@@ -13,7 +13,7 @@ use super::ring::Frame;
 use super::turn::Turn;
 
 /// The pictures the window is asked for: one on the screen, one waiting for
-/// its refresh, one being drawn.
+/// its refresh, one being drawn. The window may want more: five on the Pixel 10a.
 const PICTURES: u32 = 3;
 
 pub struct Swapchain {
