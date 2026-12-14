@@ -1483,3 +1483,35 @@ fn a_turned_picture_holds_the_same_map() {
         }
     }
 }
+
+#[test]
+fn a_globe_in_a_transparent_space_is_opaque_itself() {
+    if fixture_archive().is_none() {
+        return;
+    }
+    let Some(mut engine) = engine() else { return };
+    engine.set_camera_position(48.0, 10.0, 2.0, 0.0, 0.0).expect("the globe");
+    frame_with_tiles(&mut engine);
+    let painted = engine.read_pixels().expect("offscreen");
+    keep_frame(&painted, 1080, 1920, "globe-painted-space");
+    let mut scene = engine.scene_settings();
+    scene.space.is_transparent = true;
+    engine.set_scene_settings(scene);
+    frame_with_tiles(&mut engine);
+    let pixels = engine.read_pixels().expect("offscreen");
+    keep_frame(&pixels, 1080, 1920, "globe-transparent-space");
+    // The planet is shaded as with the space painted, the cap past the last tile row too.
+    let (mut inside, mut differing, mut partial) = (0, 0, 0);
+    for (painted, clear) in painted.as_chunks::<4>().0.iter().zip(pixels.as_chunks::<4>().0) {
+        partial += usize::from(clear[3] != 0 && clear[3] != 255);
+        if clear[3] == 255 {
+            inside += 1;
+            differing += usize::from((0..3).any(|i| painted[i].abs_diff(clear[i]) > 2));
+        }
+    }
+    // The limb's own pixels have the halo of the painted space over them.
+    assert!(inside > 1_000_000 && differing * 50 < inside, "{differing} of {inside} pixels of the planet differ");
+    // The planet is opaque and the space round it is not there: only a smoothed limb is in between.
+    assert!(partial * 200 < inside, "{partial} pixels are neither");
+    assert_eq!(pixels[(4 * 1080 + 4) * 4 + 3], 0, "a corner of the frame is space");
+}

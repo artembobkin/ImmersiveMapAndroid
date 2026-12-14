@@ -284,6 +284,14 @@ pub fn style_file_with(style_file: Vec<u8>, changes: Vec<SettingChange>) -> Resu
     map_renderer::settings::style_file_with(&style_file, &changes).map_err(|error| MapEngineError::StyleFile { reason: error.to_string() })
 }
 
+/// Whether a style file leaves the space round the globe unpainted
+/// (`scene.space.isTransparent`): the view then draws the map where what
+/// is behind it shows through. False of a file that cannot be read.
+#[uniffi::export]
+pub fn style_file_space_is_transparent(style_file: Vec<u8>) -> bool {
+    MapSettings::from_style_file(&style_file, "en").is_ok_and(|settings| settings.scene.space.is_transparent)
+}
+
 /// The map's engine, drawing to one native window.
 #[derive(uniffi::Object)]
 pub struct ImmersiveMapEngine {

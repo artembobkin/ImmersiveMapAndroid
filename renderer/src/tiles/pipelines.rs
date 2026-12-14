@@ -297,15 +297,19 @@ impl FlatTilePipelines {
         }));
 
         // The polar caps: fans of the sphere past the Mercator edge, under
-        // the scene depth tested less-equal and never written, the stencil
-        // left alone (`globeCapDepthState`).
+        // the scene depth tested less-equal, the stencil left alone
+        // (`globeCapDepthState`). Unlike the other ports the caps write
+        // their depth: they are planet, so the air's ground side lands on
+        // them as on the tiles beside them. Left to the sky side, a cap in
+        // a transparent space, where no sky is drawn, stood out of the
+        // ocean round it unshaded.
         descriptions.push(PipelineDescription {
             name: "globe cap",
             shader: &cap,
             vertex: "globeCapVertex",
             fragment: "globeCapFragment",
             buffers: &[GRID_VERTEX],
-            depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: false },
+            depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: true },
             stencil: None,
             color: Color::Blended(Blend::OVER),
             ..placement

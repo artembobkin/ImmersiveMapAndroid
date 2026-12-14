@@ -444,6 +444,17 @@ class ImmersiveMapSettings private constructor(
 
     // The scene.
 
+    /**
+     * Leaves the space round the globe unpainted: no background, no stars,
+     * and the map's view transparent there, so the app's own background
+     * shows through and around the globe. The globe itself stays opaque,
+     * and the flat map still covers the view. Such a map is drawn in the
+     * view's own layer, not on a surface of its own, which costs the
+     * system one more copy of every frame: for a globe shown as a part of
+     * a screen, not for a map that fills it.
+     */
+    fun transparentSpace(isTransparent: Boolean = true) = changed("scene.space.isTransparent" to isTransparent.json())
+
     /** The colour of the space behind the map, by the zoom. */
     fun spaceColor(clearColor: ImmersiveMapRGBACurve) = changed("scene.space.clearColor" to clearColor.json)
 

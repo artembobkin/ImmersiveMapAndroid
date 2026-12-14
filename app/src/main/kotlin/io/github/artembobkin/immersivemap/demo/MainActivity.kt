@@ -32,6 +32,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -57,7 +58,7 @@ import android.graphics.Color as AndroidColor
 /**
  * The app the work in progress is run in: the map full screen, with the
  * frame's tile count, the tilt, New York, the globe, a flight to Paris, night or day, the
- * labels on or off, the edges smooth or not, pins or none, and the open
+ * labels on or off, the edges smooth or not, pins or none, the space round the globe painted or not, and the open
  * source notices over it.
  */
 class MainActivity : ComponentActivity() {
@@ -70,6 +71,7 @@ class MainActivity : ComponentActivity() {
             var night by remember { mutableStateOf(false) }
             var labels by remember { mutableStateOf(true) }
             var smooth by remember { mutableStateOf(false) }
+            var clearSpace by remember { mutableStateOf(false) }
             var notices by remember { mutableStateOf(false) }
             val pins = remember { ImmersiveMapPinsController() }
             var pinned by remember { mutableStateOf(false) }
@@ -80,10 +82,13 @@ class MainActivity : ComponentActivity() {
                 val coordinate = camera.coordinateAt(x, y)
                 if (pinned && coordinate != null) pins.add(ImmersiveMapPin(1000L + dropped, coordinate, numberPicture(++dropped)))
             }
-            Box(Modifier.fillMaxSize()) {
+            // What shows round the globe with the space left unpainted.
+            Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF2B1055), Color(0xFFD76D77))))) {
                 // The map is drawn by a style file, the day's or the night's the library ships,
                 // with what the buttons set over it.
-                val settings = remember(night, smooth) { ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).msaa(smooth) }
+                val settings = remember(night, smooth, clearSpace) {
+                    ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).msaa(smooth).transparentSpace(clearSpace)
+                }
                 // A tap on a pin selects it, and one on the bare map lets it go and, with the pins on, drops a pin there.
                 ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, onFrame = { tiles = it })
                 Row(
@@ -117,6 +122,7 @@ class MainActivity : ComponentActivity() {
                         pinned = !pinned
                         if (pinned) pins.set(demoPins()) else pins.clear()
                     }) { Text(if (pinned) "No pins" else "Pins") }
+                    FilledTonalButton(onClick = { clearSpace = !clearSpace }) { Text(if (clearSpace) "Space" else "Clear space") }
                     FilledTonalButton(onClick = { notices = true }) { Text("Notices") }
                 }
                 if (notices) Notices(onClose = { notices = false })

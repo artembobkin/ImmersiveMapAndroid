@@ -8,6 +8,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.PointF
+import android.graphics.SurfaceTexture
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Handler
@@ -20,11 +21,14 @@ import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.TextureView
 import android.view.VelocityTracker
+import android.widget.FrameLayout
 import io.github.artembobkin.immersivemap.engine.FlightAltitudeStyle
 import io.github.artembobkin.immersivemap.engine.FlightRouteStyle
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
+import io.github.artembobkin.immersivemap.engine.styleFileSpaceIsTransparent
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
@@ -48,7 +52,7 @@ import kotlin.math.atan2
  * shows why in the map's place.
  */
 class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: AttributeSet? = null) :
-    SurfaceView(context, attrs), SurfaceHolder.Callback {
+    FrameLayout(context, attrs), SurfaceHolder.Callback, TextureView.SurfaceTextureListener {
 
     /** Called on the main thread after a frame, with the number of tiles it drew. */
     var onFrame: ((tiles: Int) -> Unit)? = null
@@ -354,17 +358,40 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     }
     private var listensToNetwork = false
 
-    init {
-        holder.addCallback(this)
-        // The view draws over its surface: the reason the map is not there.
-        setWillNotDraw(false)
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
+    /** The reason the map is not there, drawn over where it would be. */
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
         val reason = error ?: return
         canvas.drawColor(ERROR_BACKGROUND_COLOR)
         canvas.drawText(reason, width / 2f, height / 2f, errorPaint)
+    }
+
+    /**
+     * Whether the map is drawn where what is behind the view shows through
+     * it, null before the first settings. Render thread only.
+     */
+    private var drawsTransparent: Boolean? = null
+
+    /**
+     * Puts the map on a surface of its own, or in the view's own layer.
+     * A surface of its own is what the system shows for the least work,
+     * and it is under the app's window: nothing of the app shows through
+     * it. A map with a transparent space is drawn in the view's layer,
+     * which the app's own background shows through, for one more copy of
+     * the frame. The engine of the surface before is destroyed with it,
+     * and one is made as the new surface arrives. Main thread.
+     */
+    private fun showMapOn(transparent: Boolean) {
+        removeAllViews()
+        val surface = if (transparent) {
+            TextureView(context).also {
+                it.isOpaque = false
+                it.surfaceTextureListener = this
+            }
+        } else {
+            SurfaceView(context).also { it.holder.addCallback(this) }
+        }
+        addView(surface, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
     }
 
     /** Shows why the map is not drawn, or the map again with null. Render thread. */
@@ -402,14 +429,22 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Draws by other settings from now on, making the engine when a surface waited for them. Render thread. */
     private fun takeSettings(settings: ImmersiveMapSettings?) {
         style = settings
+        val bytes = readStyle()
+        // Where the map is drawn is the settings' to say, and is another surface.
+        val transparent = bytes != null && styleFileSpaceIsTransparent(bytes)
+        if (drawsTransparent != transparent) {
+            drawsTransparent = transparent
+            post { showMapOn(transparent) }
+            return
+        }
         val current = engine
         if (current == null) {
             makeEngine()
             return
         }
-        val taken = readStyle()?.let { bytes ->
+        val taken = bytes?.let { file ->
             try {
-                current.setStyleFile(bytes, systemLanguage())
+                current.setStyleFile(file, systemLanguage())
             } catch (failure: MapEngineException) {
                 report(failure.message)
                 null
@@ -491,12 +526,16 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         frameRequested = false
         endFlight(landed = false)
+        // The engine made in its place starts where this one looked.
+        engine?.let { pendingCamera = it.cameraPosition().toDoubleArray() }
         engine?.close()
         engine = null
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        // A view given no settings says so in the map's place.
+        render.post { if (drawsTransparent == null) takeSettings(style) }
         try {
             context.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(networkCallback)
             listensToNetwork = true
@@ -588,10 +627,42 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     // The surface
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        val surface = holder.surface
         val (width, height) = holder.surfaceFrame.let { it.width() to it.height() }
+        surfaceArrived(holder.surface, width, height)
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        command { it.resize(width, height) }
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) = surfaceLeft()
+
+    /** The view's own layer, when the map is drawn there: a surface over its texture, which this view releases. */
+    private var layerSurface: Surface? = null
+
+    override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
+        val surface = Surface(texture)
+        layerSurface = surface
+        surfaceArrived(surface, width, height)
+    }
+
+    override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) {
+        command { it.resize(width, height) }
+    }
+
+    override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
+        surfaceLeft()
+        layerSurface?.release()
+        layerSurface = null
+        return true
+    }
+
+    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+
+    /** A surface to draw the map to. Main thread. */
+    private fun surfaceArrived(arrived: Surface, width: Int, height: Int) {
         render.post {
-            this.surface = surface
+            surface = arrived
             surfaceWidth = width
             surfaceHeight = height
             makeEngine()
@@ -599,12 +670,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         requestFrame()
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-        command { it.resize(width, height) }
-    }
-
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
-        // The surface is gone when this returns: the engine that draws to it is destroyed first.
+    /** The surface is gone when this returns: the engine that draws to it is destroyed first. Main thread. */
+    private fun surfaceLeft() {
         val done = CountDownLatch(1)
         render.post {
             destroyEngine()
