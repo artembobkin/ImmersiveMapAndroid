@@ -17,6 +17,7 @@ pub mod ground_fog;
 pub mod horizon;
 pub mod labels;
 pub mod output;
+pub mod pins;
 pub mod render_layer;
 pub mod scene;
 pub mod settings;

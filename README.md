@@ -20,8 +20,9 @@ This is the start of the port. What works:
 - The trees of the woods and the parks among them, from zoom 14, drawn with a lighter model below zoom 16.5, rising with their tiles in the day's or the night's colours. The tree model is ImmersiveMapCore's (`map-assets`).
 - The shadows of the sun on the plane, coming in between zoom 14 and 15: the buildings cast them on the ground and on each other through the light's two windows, a sharp near one and a coarse far one, and each tree lays a soft one under its crown. A window's map is drawn again only when the camera leaves it or what casts changes, as on the web, so a map that stands still or pans a little reads the map it has: on a Pixel 10a drawing both maps every frame took more power than the rest of the shadows together. The `shadows()` modifier sets them, its zoom curves as the Swift engine's (`ImmersiveMapZoomCurve`).
 - The far rings' ground from pictures of its tiles, as on the web and iOS: a tile the coverage places far from the camera has its fills drawn once into a picture of 64 or 128 texels with its smaller levels, and the frames draw the picture on its square, read along the slant of the ground (`tiles.rasterization`). The horizon backdrop is such a picture too. A file that keeps the globe past zoom 7 has the pictures on the sphere as well. Each picture is drawn in a pass of its own whose samples never leave the GPU's tile memory, where the web keeps an atlas and copies out of it. Over Europe at zoom 8.3 toward the horizon a Pixel 10a's GPU works 1.2 ms a frame with them and 1.7 ms without.
+- The app's pins, as the Swift engine's: pictures in a frame standing on their coordinates over the labels, changed through an `ImmersiveMapPinsController` (add, move, update, merge, remove). A pin glides to a new coordinate, a selected one breathes, crowded pins push apart on cones to their places and gather into flowers (the core's solver, the one the web runs), a merged pin wears a counter, and a tap finds the topmost pin (`onPinTap`). The frame is the bubble, a circle, a rounded rectangle, SVG path data, a mask or the bare picture (`pinSettings(shape = ...)`). A pin's bitmap is drawn into the atlas when the pin first comes into view, a few a frame, and the atlas takes its memory a page of 1024 texels at a time, 4 MB each, where the other engines take the whole of it up front. Nothing of the pins is made until the map has one.
 - Smooth edges when the app asks (the `msaa()` modifier), as the other engines' `msaa`: the world is drawn with four samples a pixel, which never leave the GPU's tile memory. Off by default: the GPU works about a half more for it.
-- The settings set in code over a style file, by modifiers as the Swift engine's: `ImmersiveMapSettings(ImmersiveMapStyleFile.day).msaa().zoomRange(maximum = 18.0)`. There are modifiers for the camera's ranges, bounds and gestures, the globe, the tiles' source and depth, the overview, the labels, the sky, the fog, the sun, the buildings, the trees, the shadows and the far rings' pictures.
+- The settings set in code over a style file, by modifiers as the Swift engine's: `ImmersiveMapSettings(ImmersiveMapStyleFile.day).msaa().zoomRange(maximum = 18.0)`. There are modifiers for the camera's ranges, bounds and gestures, the globe, the tiles' source and depth, the overview, the labels, the sky, the fog, the sun, the buildings, the trees, the shadows, the far rings' pictures and the pins.
 - The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 
@@ -93,6 +94,18 @@ val settings = ImmersiveMapSettings(ImmersiveMapStyleFile.night)
     .trees(isEnabled = false)
 ImmersiveMap(settings, Modifier.fillMaxSize(), map)
 ```
+
+Pins are kept by a controller the app holds, and changed through it from any thread:
+
+```kotlin
+val pins = remember { ImmersiveMapPinsController() }
+ImmersiveMap(settings.pinSettings(shape = ImmersiveMapPinShape.circle), Modifier.fillMaxSize(), map, pins,
+    onPinTap = { tap -> pins.update(tap.pin.id, isSelected = !tap.pin.isSelected) })
+pins.add(ImmersiveMapPin(id = 1, GeoCoordinate(48.8584, 2.2945), bitmap))
+pins.move(id = 1, latitude = 48.8606, longitude = 2.3376)
+```
+
+Pins that show the same `Bitmap` share its place in the map's memory.
 
 The overview of the globe is on in the shipped files, its credit shown up to zoom 8: `overviewTiles(isEnabled = false)` leaves it out. The archive adds 5.5 MB to the app, once whatever its ABIs.
 

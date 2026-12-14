@@ -65,8 +65,8 @@ pub(super) struct Upload {
 enum Work {
     /// A new image made zero.
     Clear,
-    /// `size` texels at `at`, tightly packed.
-    Copy { staging: RawBuffer, at: [u32; 2], size: [u32; 2] },
+    /// `size` texels at `at` of a layer, tightly packed.
+    Copy { staging: RawBuffer, layer: u32, at: [u32; 2], size: [u32; 2] },
 }
 
 impl Upload {
@@ -83,7 +83,7 @@ impl Upload {
             return false;
         }
         match (&self.work, &other.work) {
-            (Work::Copy { at: a, size: b, .. }, Work::Copy { at: c, size: d, .. }) => (0..2).all(|axis| a[axis] < c[axis] + d[axis] && c[axis] < a[axis] + b[axis]),
+            (Work::Copy { layer: first, at: a, size: b, .. }, Work::Copy { layer: second, at: c, size: d, .. }) => first == second && (0..2).all(|axis| a[axis] < c[axis] + d[axis] && c[axis] < a[axis] + b[axis]),
             _ => true,
         }
     }
@@ -182,6 +182,14 @@ impl Image {
         Ok(image)
     }
 
+    /// An image of `layers` layers the fragment shaders sample as an array, holding zeros.
+    pub fn sampled_layers(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, layers: u32) -> Result<Image, VulkanError> {
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let image = Image::layered(device, name, format, (width, height, layers, 1), usage, vk::ImageViewType::TYPE_2D_ARRAY, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
+        image.clear();
+        Ok(image)
+    }
+
     /// The light's two windows (`shadows`): the depths of what casts, `resolution`
     /// texels a side, a layer a window, which a pass draws and the shaders compare with.
     pub fn shadow_map(device: &Arc<Device>, resolution: u32) -> Result<Image, VulkanError> {
@@ -267,8 +275,13 @@ impl Image {
     /// Writes `size` texels at `at`, tightly packed, the top row first. The
     /// next frame draws with them. Any thread may.
     pub fn write(&self, name: &str, at: [u32; 2], size: [u32; 2], texels: &[u8]) -> Result<(), VulkanError> {
+        self.write_layer(name, 0, at, size, texels)
+    }
+
+    /// The same into one layer of an image of several.
+    pub fn write_layer(&self, name: &str, layer: u32, at: [u32; 2], size: [u32; 2], texels: &[u8]) -> Result<(), VulkanError> {
         let staging = RawBuffer::staging(&self.0.device, name, texels)?;
-        self.0.device.upload([Upload { image: self.raw(), aspects: self.0.aspects, work: Work::Copy { staging, at, size } }]);
+        self.0.device.upload([Upload { image: self.raw(), aspects: self.0.aspects, work: Work::Copy { staging, layer, at, size } }]);
         Ok(())
     }
 
@@ -373,9 +386,9 @@ pub(super) fn record_uploads(device: &Device, commands: vk::CommandBuffer) {
             match &upload.work {
                 Work::Clear if upload.aspects.contains(vk::ImageAspectFlags::COLOR) => raw.cmd_clear_color_image(commands, upload.image, written.0, &vk::ClearColorValue::default(), &[range(upload.aspects)]),
                 Work::Clear => raw.cmd_clear_depth_stencil_image(commands, upload.image, written.0, &vk::ClearDepthStencilValue::default(), &[range(upload.aspects)]),
-                Work::Copy { staging, at, size } => {
+                Work::Copy { staging, layer, at, size } => {
                     let copy = vk::BufferImageCopy::default()
-                        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(upload.aspects).layer_count(1))
+                        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(upload.aspects).base_array_layer(*layer).layer_count(1))
                         .image_offset(vk::Offset3D { x: at[0] as i32, y: at[1] as i32, z: 0 })
                         .image_extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 });
                     raw.cmd_copy_buffer_to_image(commands, staging.raw, upload.image, written.0, &[copy]);

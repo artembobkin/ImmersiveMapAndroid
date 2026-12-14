@@ -25,6 +25,7 @@ import io.github.artembobkin.immersivemap.engine.MapEngineException
 import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -87,6 +88,26 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             settings = value?.let(::ImmersiveMapSettings)
         }
 
+    /**
+     * The pins the map shows, none with null: the app changes them through
+     * the controller. Main thread.
+     */
+    var pins: ImmersiveMapPinsController? = null
+        set(value) {
+            if (field === value) return
+            field?.removeListener(pinsChanged)
+            field = value
+            if (isAttachedToWindow) value?.addListener(pinsChanged)
+            render.post {
+                shownPins = value
+                givePins(newController = true)
+            }
+            requestFrame()
+        }
+
+    /** Called on the main thread for a tap on a pin. */
+    var onPinTap: ((ImmersiveMapPinTapEvent) -> Unit)? = null
+
     private val renderThread = HandlerThread("ImmersiveMapRender").apply { start() }
     private val render = Handler(renderThread.looper)
 
@@ -122,6 +143,31 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         color = ERROR_TEXT_COLOR
         textAlign = Paint.Align.CENTER
         textSize = ERROR_TEXT_SIZE_POINTS * resources.displayMetrics.density
+    }
+
+    /** The controller whose pins the engine has. Render thread only. */
+    private var shownPins: ImmersiveMapPinsController? = null
+
+    /** Whether the pins changed since the engine took them: many changes in a row are taken once. */
+    private val pinsAwaited = AtomicBoolean(false)
+
+    /** The controller's pins changed, on any thread. */
+    private val pinsChanged: () -> Unit = {
+        if (pinsAwaited.compareAndSet(false, true)) {
+            render.post {
+                pinsAwaited.set(false)
+                givePins(newController = false)
+            }
+            requestFrame()
+        }
+    }
+
+    /** Gives the engine the pins as they are now, and what draws their pictures when it has not met the controller. Render thread. */
+    private fun givePins(newController: Boolean) {
+        val engine = engine ?: return
+        val controller = shownPins
+        if (controller != null && newController) engine.setPinImages(controller.pictures)
+        engine.setPins(controller?.snapshot().orEmpty())
     }
 
     /** The credits last handed to [onCredits]. Render thread only. */
@@ -270,6 +316,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
         // A new engine has the file's labels: it takes what the app's code set over them.
         if (labelsEnabled != null || labelLanguage != null) made.setLabels(labelsEnabled, labelLanguage)
+        givePins(newController = true)
     }
 
     /** Destroys the engine, and stops its frames. Render thread. */
@@ -289,6 +336,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             // An app that took ACCESS_NETWORK_STATE out of its manifest: the tiles are still asked
             // for again when their pauses end.
         }
+        pins?.addListener(pinsChanged)
     }
 
     /** Asks for one frame at the next vsync. Any thread. */
@@ -403,6 +451,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             context.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback)
             listensToNetwork = false
         }
+        // A controller that outlives the view has nothing to tell it.
+        pins?.removeListener(pinsChanged)
         renderThread.quitSafely()
     }
 
@@ -411,6 +461,18 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private val drag = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(event: MotionEvent): Boolean {
             scrolledSinceDown = false
+            return true
+        }
+
+        /** A tap that no second tap followed: on a pin it is the app's ([onPinTap]). */
+        override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
+            val listener = onPinTap ?: return false
+            val (x, y) = event.x to event.y
+            render.post {
+                val id = engine?.pinAt(x / density.toDouble(), y / density.toDouble()) ?: return@post
+                val pin = shownPins?.pin(id.toLong()) ?: return@post
+                post { listener(ImmersiveMapPinTapEvent(pin, x, y)) }
+            }
             return true
         }
 

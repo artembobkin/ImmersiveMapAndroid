@@ -129,12 +129,17 @@ private const val CREDIT_SEPARATOR = " · "
  * credit always, the overview's biomes below the zoom the file names.
  * [onFrame] is called after every frame with the number of tiles it drew:
  * frames are drawn on demand, so it is quiet while nothing moves.
+ *
+ * [pins] are the pins the map shows, changed through their controller, and
+ * [onPinTap] is called for a tap on one.
  */
 @Composable
 fun ImmersiveMap(
     settings: ImmersiveMapSettings,
     modifier: Modifier = Modifier,
     state: ImmersiveMapState = rememberImmersiveMapState(),
+    pins: ImmersiveMapPinsController? = null,
+    onPinTap: ((ImmersiveMapPinTapEvent) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
@@ -151,6 +156,8 @@ fun ImmersiveMap(
             },
             update = { view ->
                 view.onFrame = onFrame
+                view.onPinTap = onPinTap
+                view.pins = pins
                 view.settings = settings
             },
             onRelease = { state.detach() },
@@ -174,5 +181,7 @@ fun ImmersiveMap(
     styleFile: ImmersiveMapStyleFile,
     modifier: Modifier = Modifier,
     state: ImmersiveMapState = rememberImmersiveMapState(),
+    pins: ImmersiveMapPinsController? = null,
+    onPinTap: ((ImmersiveMapPinTapEvent) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
-) = ImmersiveMap(remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, onFrame)
+) = ImmersiveMap(remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, onFrame)

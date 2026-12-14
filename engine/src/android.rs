@@ -19,6 +19,8 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
 use map_renderer::labels::atlases::LabelImages;
+use map_renderer::pins::{Pin, PinImages};
+use map_renderer::settings::PinShape;
 use map_renderer::{GlyphChoice, GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
 use ndk::native_window::NativeWindow;
 
@@ -132,6 +134,59 @@ impl SystemFonts for Fonts {
     fn draw(&self, text: &str, bold: bool, left: i32, top: i32, width: u32, height: u32) -> Vec<u8> {
         self.0.draw(text.to_owned(), bold, left, top, width, height)
     }
+}
+
+/// The pictures of the app's pins, as the app's Kotlin draws them
+/// (`PinPictures`, over `android.graphics`): asked for on the thread that
+/// draws the map, a few a frame, when a pin that shows one is first in view.
+/// A picture is RGBA with the colour multiplied by its alpha, the top row
+/// first. The core's `map_renderer::pins::PinImages`.
+#[uniffi::export(with_foreign)]
+pub trait EnginePinImages: Send + Sync {
+    /// The picture `image` at `size` texels a side, nothing for one the app let go of.
+    fn picture(&self, image: u64, size: u32) -> Option<Vec<u8>>;
+    /// A counter reading `text`.
+    fn count_badge(&self, text: String, size: u32) -> Option<Vec<u8>>;
+    /// The coverage of the pins' shape, `side` bytes a side, the top row
+    /// first, 255 inside the shape: the outlines `paths`, SVG path data in
+    /// a unit square, filled, or the picture at `mask_url` where it is
+    /// light. The unit square is inset by `margin` sides.
+    fn shape_coverage(&self, paths: Vec<String>, mask_url: Option<String>, side: u32, margin: f64) -> Option<Vec<u8>>;
+}
+
+/// The app's pictures as the core takes them.
+struct PinPictures(Arc<dyn EnginePinImages>);
+
+impl PinImages for PinPictures {
+    fn picture(&self, image: u64, size: u32) -> Option<Vec<u8>> {
+        self.0.picture(image, size)
+    }
+
+    fn count_badge(&self, text: &str, size: u32) -> Option<Vec<u8>> {
+        self.0.count_badge(text.to_owned(), size)
+    }
+
+    fn shape_coverage(&self, shape: &PinShape, side: u32, margin: f64) -> Option<Vec<u8>> {
+        self.0.shape_coverage(shape.paths.clone(), shape.mask_url.clone(), side, margin)
+    }
+}
+
+/// A pin of the app's (the Kotlin `ImmersiveMapPin`, the core's `Pin`).
+#[derive(uniffi::Record)]
+pub struct EnginePin {
+    pub id: u64,
+    pub latitude: f64,
+    pub longitude: f64,
+    /// The picture it shows, as `EnginePinImages::picture` knows it.
+    pub image: u64,
+    /// The number on its counter, zero for none.
+    pub count: u32,
+    /// The outline's colour, red, green, blue and alpha, the settings' for `None`.
+    pub border_color: Option<Vec<f32>>,
+    pub screen_size_scale: f32,
+    pub is_selected: bool,
+    pub draw_priority: i32,
+    pub is_event: bool,
 }
 
 /// What the app's code sets over the style file's labels: `None` leaves
@@ -395,6 +450,38 @@ impl ImmersiveMapEngine {
     /// The labels' language, its code normalized (`"pt-br"`).
     pub fn label_language(&self) -> String {
         self.engine().label_settings().language.code().to_owned()
+    }
+
+    /// What draws the pictures of the app's pins: set before the pins are.
+    pub fn set_pin_images(&self, images: Arc<dyn EnginePinImages>) {
+        self.engine().set_pin_images(Arc::new(PinPictures(images)));
+    }
+
+    /// The app's pins as they are now, all of them: a pin the map had
+    /// glides to a new coordinate, and one that is not among them is gone.
+    pub fn set_pins(&self, pins: Vec<EnginePin>) {
+        let pins = pins
+            .into_iter()
+            .map(|pin| Pin {
+                id: pin.id,
+                latitude: pin.latitude,
+                longitude: pin.longitude,
+                image: pin.image,
+                count: pin.count,
+                border_color: pin.border_color.and_then(|color| color.try_into().ok()),
+                screen_size_scale: pin.screen_size_scale,
+                is_selected: pin.is_selected,
+                draw_priority: pin.draw_priority,
+                is_event: pin.is_event,
+            })
+            .collect();
+        self.engine().set_pins(pins);
+    }
+
+    /// The pin the last frame drew at a point, in points from the view's
+    /// top left corner: the topmost one, what a tap there finds.
+    pub fn pin_at(&self, x: f64, y: f64) -> Option<u64> {
+        self.engine().pin_at(x, y)
     }
 
     /// A tilt of the camera by an angle, radians.

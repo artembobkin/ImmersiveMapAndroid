@@ -61,6 +61,7 @@ use crate::shadow_pass::{GroundShadowMaskSubsystem, ShadowTargets};
 use crate::shadows::{ShadowInput, ShadowWindows};
 use crate::settings::{GestureSettings, LabelGlyphs, MapSettings};
 use crate::starfield::StarfieldSubsystem;
+use crate::pins::{Pin, PinImages, PinsSubsystem};
 use crate::tile_grid::TileGridSubsystem;
 use map_style::style::{Attribution, AttributionCredit, BaseColors};
 
@@ -288,6 +289,8 @@ pub struct FrameStats {
     pub surface_names_shown: usize,
     /// Of `labels_shown`, the base labels standing on a roof: lifted by the buildings risen under them.
     pub labels_on_roofs: usize,
+    /// The app's pins the frame draws.
+    pub pins_shown: usize,
 }
 
 pub struct MapEngine {
@@ -309,6 +312,12 @@ pub struct MapEngine {
     palette: map_style::style::Palette,
     tile_grid: TileGridSubsystem,
     show_tile_grid: bool,
+    /// The app's pins, made when the map first has one.
+    pins: Option<PinsSubsystem>,
+    /// What draws the pins' pictures, and the settings they are drawn by:
+    /// the file's `pins`, and the labels' fade times, in and out.
+    pin_images: Option<Arc<dyn PinImages>>,
+    pin_settings: (crate::settings::PinSettings, [f64; 2]),
     /// The debug colour of ground no tile covers, `set_uncovered_color`.
     uncovered_color: Option<[f64; 4]>,
     starfield: StarfieldSubsystem,
@@ -367,6 +376,11 @@ pub const DOUBLE_TAP_FLIGHT_DURATION: f64 = 0.35;
 fn open_device(tiles: &TileSettings) -> Result<Arc<Device>, EngineError> {
     let pipelines = tiles.cache_dir.as_ref().map(|dir| dir.join("pipelines.bin"));
     Device::new(cfg!(debug_assertions), pipelines).map_err(EngineError::NoDevice)
+}
+
+/// What the pins are drawn by: the file's `pins`, and the labels' fade times, which the pins appear and go by too.
+fn pin_settings(settings: &MapSettings) -> (crate::settings::PinSettings, [f64; 2]) {
+    (settings.pins.clone(), [settings.label_base.fade_in_seconds, settings.label_base.fade_out_seconds])
 }
 
 /// What a thread of its own made, or the panic it made it with.
@@ -478,6 +492,9 @@ impl MapEngine {
             palette: crate::tiles::subsystem::style_palette(&settings.style),
             tile_grid,
             show_tile_grid: false,
+            pins: None,
+            pin_images: None,
+            pin_settings: pin_settings(settings),
             uncovered_color: None,
             starfield,
             horizon,
@@ -596,6 +613,50 @@ impl MapEngine {
         self.gestures = settings.gestures;
         self.settings = view_settings(settings);
         self.horizon.set_presentation(settings.presentation);
+        self.pin_settings = pin_settings(settings);
+        if let Some(pins) = &mut self.pins
+            && let Err(error) = pins.set_settings(&self.pin_settings.0, self.pin_settings.1)
+        {
+            log::error!("the pins did not take the new settings: {error}");
+        }
+    }
+
+    /// What draws the pictures of the app's pins. Without it the map draws no pin.
+    pub fn set_pin_images(&mut self, images: Arc<dyn PinImages>) {
+        self.pin_images = Some(images);
+        self.pins = None;
+    }
+
+    /// The app's pins as they are now, all of them: a pin the map had
+    /// glides to a new coordinate, and one that is not among them is gone.
+    pub fn set_pins(&mut self, pins: Vec<Pin>) {
+        let time = self.time_seconds();
+        if self.pins.is_none() && !pins.is_empty() {
+            let Some(images) = self.pin_images.clone() else {
+                log::warn!("the map has pins and nothing to draw their pictures with (set_pin_images)");
+                return;
+            };
+            match PinsSubsystem::new(&self.device, self.output.pass(), &self.pin_settings.0, self.pin_settings.1, images) {
+                Ok(made) => self.pins = Some(made),
+                Err(error) => {
+                    log::error!("the pins were not made: {error}");
+                    return;
+                }
+            }
+        }
+        if let Some(subsystem) = &mut self.pins {
+            subsystem.set_pins(pins, time);
+        }
+    }
+
+    /// The pin the last frame drew at a point, in points from the top left as the gestures are: what a tap there finds.
+    pub fn pin_at(&self, x: f64, y: f64) -> Option<u64> {
+        self.pins.as_ref()?.pin_at(x * self.pixels_per_point, y * self.pixels_per_point, self.height)
+    }
+
+    /// The frames' clock now, seconds.
+    fn time_seconds(&self) -> f64 {
+        self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64())
     }
 
     /// Draws the map in `style` from now on: the built-in style with a
@@ -691,11 +752,11 @@ impl MapEngine {
         self.flat_tiles.network_returned()
     }
 
-    /// Whether labels are fading in or out, or buildings rising out of the
-    /// ground: an animation, which the host draws at every vsync until it
+    /// Whether labels are fading in or out, buildings rising out of the
+    /// ground, or pins moving: an animation, which the host draws at every vsync until it
     /// ends (not a little later, as it waits on loading tiles).
     pub fn is_fading(&self) -> bool {
-        self.flat_tiles.is_rising() || (self.flat_tiles.label_settings().is_enabled && self.screen_labels.as_ref().is_some_and(ScreenLabelSubsystem::is_fading))
+        self.pins.as_ref().is_some_and(PinsSubsystem::is_animating) || self.flat_tiles.is_rising() || (self.flat_tiles.label_settings().is_enabled && self.screen_labels.as_ref().is_some_and(ScreenLabelSubsystem::is_fading))
     }
 
     /// The drawable changed its size, in device pixels.
@@ -939,8 +1000,13 @@ impl MapEngine {
         if self.show_tile_grid {
             subsystems.push(&mut self.tile_grid);
         }
+        // Over the labels and the grid.
+        if let Some(pins) = self.pins.as_mut().filter(|pins| pins.has_pins()) {
+            subsystems.push(pins);
+        }
         let is_shown = self.output.draw(availability(view.presentation.surface_mode), clear_color, &self.shadow_targets, &context, &mut subsystems)?;
         stats.tile_stats = self.flat_tiles.stats();
+        stats.pins_shown = self.pins.as_ref().map_or(0, |pins| pins.drawn_count() as usize);
         if labels_enabled {
             stats.labels_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::shown_count);
             stats.road_names_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::road_names_shown);

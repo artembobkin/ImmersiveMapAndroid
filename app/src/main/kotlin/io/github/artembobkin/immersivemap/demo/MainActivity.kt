@@ -3,6 +3,10 @@
 
 package io.github.artembobkin.immersivemap.demo
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -33,17 +37,22 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.dp
+import io.github.artembobkin.immersivemap.GeoCoordinate
 import io.github.artembobkin.immersivemap.ImmersiveMap
 import io.github.artembobkin.immersivemap.ImmersiveMapNotices
+import io.github.artembobkin.immersivemap.ImmersiveMapPin
+import io.github.artembobkin.immersivemap.ImmersiveMapPinsController
 import io.github.artembobkin.immersivemap.ImmersiveMapSettings
 import io.github.artembobkin.immersivemap.ImmersiveMapStyleFile
 import io.github.artembobkin.immersivemap.rememberImmersiveMapState
+import kotlin.random.Random
+import android.graphics.Color as AndroidColor
 
 /**
  * The app the work in progress is run in: the map full screen, with the
  * frame's tile count, the tilt, New York, the globe, night or day, the
- * labels on or off, the edges smooth or not, and the open source notices
- * over it.
+ * labels on or off, the edges smooth or not, pins or none, and the open
+ * source notices over it.
  */
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -56,11 +65,14 @@ class MainActivity : ComponentActivity() {
             var labels by remember { mutableStateOf(true) }
             var smooth by remember { mutableStateOf(false) }
             var notices by remember { mutableStateOf(false) }
+            val pins = remember { ImmersiveMapPinsController() }
+            var pinned by remember { mutableStateOf(false) }
             Box(Modifier.fillMaxSize()) {
                 // The map is drawn by a style file, the day's or the night's the library ships,
                 // with what the buttons set over it.
                 val settings = remember(night, smooth) { ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).msaa(smooth) }
-                ImmersiveMap(settings, Modifier.fillMaxSize(), map, onFrame = { tiles = it })
+                // A tap on a pin selects it, or lets it go.
+                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, onPinTap = { tap -> pins.update(tap.pin.id, isSelected = !tap.pin.isSelected) }, onFrame = { tiles = it })
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)
@@ -84,11 +96,47 @@ class MainActivity : ComponentActivity() {
                         labels = !labels
                         map.setLabelsEnabled(labels)
                     }) { Text(if (labels) "No labels" else "Labels") }
+                    FilledTonalButton(onClick = {
+                        pinned = !pinned
+                        if (pinned) pins.set(demoPins()) else pins.clear()
+                    }) { Text(if (pinned) "No pins" else "Pins") }
                     FilledTonalButton(onClick = { notices = true }) { Text("Notices") }
                 }
                 if (notices) Notices(onClose = { notices = false })
             }
         }
+    }
+}
+
+/** A numbered square, a pin's picture where the app has none of its own. */
+private fun numberPicture(number: Int): Bitmap {
+    val side = 128
+    val bitmap = Bitmap.createBitmap(side, side, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    canvas.drawColor(AndroidColor.HSVToColor(floatArrayOf(number * 47f % 360f, 0.55f, 0.75f)))
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = AndroidColor.WHITE
+        typeface = Typeface.DEFAULT_BOLD
+        textAlign = Paint.Align.CENTER
+        textSize = side * 0.5f
+    }
+    canvas.drawText(number.toString(), side / 2f, side / 2f - (paint.ascent() + paint.descent()) / 2, paint)
+    return bitmap
+}
+
+/**
+ * Pins to try the map's with: a crowd in lower Manhattan, where the New
+ * York button looks, that pushes apart and gathers as the map zooms, and
+ * one in each of a few cities for the globe, one of them with a counter.
+ */
+private fun demoPins(): List<ImmersiveMapPin> {
+    val random = Random(7)
+    val crowd = List(40) { index ->
+        ImmersiveMapPin(index.toLong(), GeoCoordinate(40.7128 + random.nextDouble(-0.003, 0.003), -74.0060 + random.nextDouble(-0.003, 0.003)), numberPicture(index + 1))
+    }
+    val cities = listOf(48.8584 to 2.2945, 55.7539 to 37.6208, 35.6762 to 139.6503, -33.8688 to 151.2093, -22.9068 to -43.1729, 30.0444 to 31.2357)
+    return crowd + cities.mapIndexed { index, (latitude, longitude) ->
+        ImmersiveMapPin(100L + index, GeoCoordinate(latitude, longitude), numberPicture(41 + index), count = if (index == 0) 12 else null)
     }
 }
 

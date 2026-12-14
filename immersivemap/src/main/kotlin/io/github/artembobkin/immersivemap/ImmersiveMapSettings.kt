@@ -4,6 +4,7 @@
 package io.github.artembobkin.immersivemap
 
 import android.content.Context
+import androidx.annotation.ColorInt
 import io.github.artembobkin.immersivemap.engine.SettingChange
 import io.github.artembobkin.immersivemap.engine.styleFileWith
 import org.json.JSONObject
@@ -34,6 +35,15 @@ data class ImmersiveMapCameraBounds(
         /** The camera passes the edge by up to [maximumStretch] points and is pulled back. */
         data class Elastic(val maximumStretch: Double, val pullHalfLife: Double, val pullProgression: Double) : EdgeBehavior
     }
+}
+
+/** The side of a pin's picture as the map keeps it, pixels ([ImmersiveMapSettings.pinSettings]). */
+enum class ImmersiveMapPinSize(internal val pixels: Int) {
+    PX64(64),
+    PX128(128),
+    PX256(256),
+    PX512(512),
+    PX1024(1024),
 }
 
 /** What a label shows when the feature has no name in the map's language. */
@@ -262,6 +272,59 @@ class ImmersiveMapSettings private constructor(
         "scene.trees.maximumPerTile" to maximumPerTile?.coerceAtLeast(0)?.json(),
     )
 
+    // The pins.
+
+    /**
+     * How the app's pins look and crowd ([ImmersiveMapPinsController]).
+     * [size] is the side of a pin's picture as the map keeps it, and
+     * [sizeScale] the pin's side on the screen in those. Where pins crowd
+     * they push each other up to [maxOffsetPx] from their places, shrink
+     * down to [compressedScale] and, [groupingThreshold] and more in one
+     * place, gather into a flower: with [spreadsApart] false each stands
+     * where it is put. The widths and distances are pixels of the screen.
+     * [atlasSizePx] and [atlasPagesMax] bound the memory of the pins'
+     * pictures, which is taken a page at a time as pictures come.
+     */
+    fun pinSettings(
+        shape: ImmersiveMapPinShape? = null,
+        size: ImmersiveMapPinSize? = null,
+        sizeScale: Float? = null,
+        compressedScale: Float? = null,
+        atlasSizePx: Int? = null,
+        atlasPagesMax: Int? = null,
+        borderWidthPx: Float? = null,
+        @ColorInt borderColor: Int? = null,
+        @ColorInt fillColor: Int? = null,
+        contentInset: Float? = null,
+        @ColorInt beamColor: Int? = null,
+        collisionPaddingPx: Float? = null,
+        groupingThreshold: Int? = null,
+        maxOffsetPx: Float? = null,
+        collisionIterations: Int? = null,
+        springK: Float? = null,
+        smoothing: Float? = null,
+        spreadsApart: Boolean? = null,
+    ) = changed(
+        "pins.shape" to shape?.json,
+        "pins.size" to size?.pixels?.json(),
+        "pins.sizeScale" to sizeScale?.json(),
+        "pins.compressedScale" to compressedScale?.json(),
+        "pins.atlasSizePx" to atlasSizePx?.json(),
+        "pins.atlasPagesMax" to atlasPagesMax?.json(),
+        "pins.borderWidthPx" to borderWidthPx?.json(),
+        "pins.borderColor" to borderColor?.colorJson(),
+        "pins.fillColor" to fillColor?.colorJson(),
+        "pins.contentInset" to contentInset?.json(),
+        "pins.beamColor" to beamColor?.colorJson(),
+        "pins.collisionPaddingPx" to collisionPaddingPx?.json(),
+        "pins.groupingThreshold" to groupingThreshold?.json(),
+        "pins.maxOffsetPx" to maxOffsetPx?.json(),
+        "pins.collisionIterations" to collisionIterations?.json(),
+        "pins.springK" to springK?.json(),
+        "pins.smoothing" to smoothing?.json(),
+        "pins.spreadsApart" to spreadsApart?.json(),
+    )
+
     // The picture.
 
     /**
@@ -286,6 +349,9 @@ class ImmersiveMapSettings private constructor(
         private fun Number.json() = toString()
 
         private fun String.json() = JSONObject.quote(this)
+
+        /** A colour as the file holds one: red, green, blue and alpha, each from zero to one. */
+        private fun Int.colorJson() = ImmersiveMapPinsController.colorComponents(this).joinToString(",", "[", "]")
 
         private fun GeoCoordinate.json() = JSONObject().put("latitude", latitude).put("longitude", longitude)
 

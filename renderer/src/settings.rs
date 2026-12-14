@@ -83,6 +83,8 @@ pub struct MapSettings {
     /// How a far tile's picture is read (`tiles.rasterization`). Read when
     /// the engine is made: other values need a new one.
     pub rasterization: RasterizationSettings,
+    /// The pins the app puts on the map: their size, shape and how they make room for each other.
+    pub pins: PinSettings,
 }
 
 /// How the far rings' ground, drawn from pictures of its tiles, reads them
@@ -117,6 +119,89 @@ impl std::fmt::Display for SettingsError {
 
 impl std::error::Error for SettingsError {}
 
+/// A point of a pin's shape, in its unit square: the origin top left, y down.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct PinShapePoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+/// A part of a pin's shape, in its unit square.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct PinShapeRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// What a pin's outline is drawn from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PinShapeKind {
+    /// The engine's own bubble with its tail.
+    Bubble,
+    /// Outlines as SVG path data, filled.
+    Paths,
+    /// A picture, the shape where it is light.
+    Mask,
+    /// No frame: the pin is its picture.
+    Picture,
+}
+
+/// The shape every pin of a map is drawn in (`PinShape`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinShape {
+    pub kind: PinShapeKind,
+    /// The point that stands on the pin's coordinate.
+    pub anchor: PinShapePoint,
+    /// Where the pin's picture is shown.
+    pub picture_area: PinShapeRect,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default, rename = "maskURL")]
+    pub mask_url: Option<String>,
+}
+
+impl PinShape {
+    /// Whether its distance field is made from an outline the host draws.
+    pub fn is_baked(&self) -> bool {
+        matches!(self.kind, PinShapeKind::Paths | PinShapeKind::Mask)
+    }
+}
+
+/// The file's `pins` (`PinSettings`). Sizes are device pixels.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinSettings {
+    /// The side of a pin's picture as the atlas keeps it.
+    pub size: u32,
+    /// The pin's side on the screen, in sides of its picture.
+    pub size_scale: f64,
+    /// How small a crowded pin may get.
+    pub compressed_scale: f64,
+    /// The most the pictures' atlas may take: its side and its pages.
+    pub atlas_size_px: u32,
+    pub atlas_pages_max: u32,
+    pub shape: PinShape,
+    pub border_width_px: f64,
+    pub border_color: [f32; 4],
+    pub fill_color: [f32; 4],
+    /// The picture's inset from the outline, in sides of the pin.
+    pub content_inset: f64,
+    /// The colour of the cone from a pushed pin to its place.
+    pub beam_color: [f32; 4],
+    pub collision_padding_px: f64,
+    pub grouping_threshold: f64,
+    pub max_offset_px: f64,
+    pub collision_iterations: f64,
+    pub spring_k: f64,
+    pub smoothing: f64,
+    /// Whether the pins push each other apart, or stand where they are put.
+    pub spreads_apart: bool,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsRepr {
@@ -127,6 +212,7 @@ struct SettingsRepr {
     tiles: TilesRepr,
     labels: LabelsRepr,
     scene: SceneSettings,
+    pins: PinSettings,
 }
 
 #[derive(Deserialize)]
@@ -378,6 +464,7 @@ impl MapSettings {
             multisample_count: repr.post_processing.multisample_count,
             raster_band_margin_share: repr.tiles.coverage.raster_band_margin_share,
             rasterization: repr.tiles.rasterization,
+            pins: repr.pins,
         })
     }
 
@@ -487,6 +574,26 @@ mod tests {
         assert_eq!(shadows.tint.value_f64(17.0).map(|value| (value * 10.0).round()), [5.0, 6.0, 7.0]);
         assert_eq!(shadows.map_resolution, 2048.0);
         assert_eq!((settings.rasterization.maximum_anisotropy, settings.raster_band_margin_share), (4.0, 0.5));
+    }
+
+    #[test]
+    fn the_pins_take_what_a_modifier_sets() {
+        let day = map_style_file::presets::DAY_FILE;
+        let read = |changes: &[(String, String)]| MapSettings::from_style_file(&style_file_with(day, changes).expect("the day's file with other pins"), "en").expect("read back").pins;
+        let pins = read(&[]);
+        assert_eq!((pins.size, pins.shape.kind, pins.spreads_apart), (64, PinShapeKind::Bubble, true));
+
+        // A shape of paths, as the Kotlin `pinSettings` writes it, and one of a mask.
+        let paths = r#"{"kind":"paths","anchor":{"x":0.5,"y":0.5},"pictureArea":{"x":0,"y":0,"width":1,"height":1},"paths":["M0,0H1V1H0Z"]}"#;
+        let pins = read(&[change("pins.shape", paths), change("pins.size", "128"), change("pins.borderColor", "[1,0,0,1]"), change("pins.spreadsApart", "false"), change("pins.groupingThreshold", "3")]);
+        assert_eq!((pins.size, pins.shape.kind, pins.spreads_apart, pins.grouping_threshold), (128, PinShapeKind::Paths, false, 3.0));
+        assert_eq!(pins.shape.paths, ["M0,0H1V1H0Z"]);
+        assert_eq!(pins.border_color, [1.0, 0.0, 0.0, 1.0]);
+        let mask = r#"{"kind":"mask","anchor":{"x":0.5,"y":1},"pictureArea":{"x":0,"y":0,"width":1,"height":1},"maskURL":"data:image/png;base64,AAAA"}"#;
+        let pins = read(&[change("pins.shape", mask)]);
+        assert_eq!((pins.shape.kind, pins.shape.mask_url.as_deref()), (PinShapeKind::Mask, Some("data:image/png;base64,AAAA")));
+        let picture = r#"{"kind":"picture","anchor":{"x":0.5,"y":0.5},"pictureArea":{"x":0,"y":0,"width":1,"height":1}}"#;
+        assert_eq!(read(&[change("pins.shape", picture)]).shape.kind, PinShapeKind::Picture);
     }
 
     #[test]
