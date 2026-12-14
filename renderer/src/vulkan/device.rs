@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ash::{ext, khr, vk};
+use gpu_allocator::AllocationSizes;
 use gpu_allocator::vulkan::{Allocator, AllocatorCreateDesc};
 
 use super::buffer::RawBuffer;
@@ -80,6 +81,10 @@ struct PipelineCache {
     /// The bytes the file holds, so it is written again only when there is more.
     saved: Mutex<usize>,
 }
+
+/// The blocks the buffers' memory is taken from the system in: enough for
+/// a few tiles, so a block is given back soon after its tiles go.
+const MEMORY_BLOCK: u64 = 16 << 20;
 
 /// The device the engine draws with. Everything made of it holds it, so it goes last.
 pub struct Device {
@@ -249,7 +254,7 @@ impl Device {
             let raw = instance
                 .create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions).enabled_features(&features), None)
                 .map_err(VulkanError::at("the device"))?;
-            let allocator = Allocator::new(&AllocatorCreateDesc { instance: instance.clone(), device: raw.clone(), physical_device: physical, debug_settings: Default::default(), buffer_device_address: false, allocation_sizes: Default::default() });
+            let allocator = Allocator::new(&AllocatorCreateDesc { instance: instance.clone(), device: raw.clone(), physical_device: physical, debug_settings: Default::default(), buffer_device_address: false, allocation_sizes: AllocationSizes::new(MEMORY_BLOCK, MEMORY_BLOCK) });
             match allocator {
                 Ok(allocator) => {
                     let capabilities = Capabilities { clip_distances, depth_stencil_format, timestamps };
