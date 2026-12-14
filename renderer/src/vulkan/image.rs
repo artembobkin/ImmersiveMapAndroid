@@ -18,11 +18,14 @@ use ash::vk;
 
 use super::buffer::RawBuffer;
 use super::device::{Device, Garbage, VulkanError};
+use super::ring::Frame;
 
 /// The depths of the shadow map: sixteen bits serve a window's depth, at half the memory of thirty-two.
 pub const SHADOW_MAP_FORMAT: vk::Format = vk::Format::D16_UNORM;
 /// The ground's shadow mask: how much light is left, one value a pixel.
 pub const SHADOW_MASK_FORMAT: vk::Format = vk::Format::R8_UNORM;
+/// A far tile's ground as a picture (`tiles::raster`).
+pub const RASTER_TILE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
 /// An image with its memory and views, with nothing that frees them.
 pub(super) struct RawImage {
@@ -31,7 +34,8 @@ pub(super) struct RawImage {
     view: vk::ImageView,
     /// The depth alone of an image with a stencil too: what a shader reads.
     depth_view: vk::ImageView,
-    /// Each layer alone of an image with several: what a pass draws into.
+    /// Each layer alone of an image with several, or the first level alone
+    /// of one with smaller levels: what a pass draws into.
     layer_views: Vec<vk::ImageView>,
 }
 
@@ -92,6 +96,8 @@ struct Inner {
     aspects: vk::ImageAspectFlags,
     width: u32,
     height: u32,
+    /// The levels, each half the one before: one for an image without them.
+    levels: u32,
     memory_flags: vk::MemoryPropertyFlags,
 }
 
@@ -125,21 +131,22 @@ impl Image {
     /// An image with memory of its own, of the first kind in `wanted` the device has for it.
     #[allow(clippy::too_many_arguments)]
     fn new(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, usage: vk::ImageUsageFlags, view_type: vk::ImageViewType, samples: vk::SampleCountFlags, wanted: &[vk::MemoryPropertyFlags]) -> Result<Image, VulkanError> {
-        Image::layered(device, name, format, (width, height, 1), usage, view_type, samples, wanted)
+        Image::layered(device, name, format, (width, height, 1, 1), usage, view_type, samples, wanted)
     }
 
-    /// The same of `layers` layers, with a view of each beside the view of them all.
+    /// The same of `layers` layers and `levels` levels, with a view of each
+    /// layer, or of the first level, beside the view of them all.
     #[allow(clippy::too_many_arguments)]
-    fn layered(device: &Arc<Device>, name: &str, format: vk::Format, (width, height, layers): (u32, u32, u32), usage: vk::ImageUsageFlags, view_type: vk::ImageViewType, samples: vk::SampleCountFlags, wanted: &[vk::MemoryPropertyFlags]) -> Result<Image, VulkanError> {
+    fn layered(device: &Arc<Device>, name: &str, format: vk::Format, (width, height, layers, levels): (u32, u32, u32, u32), usage: vk::ImageUsageFlags, view_type: vk::ImageViewType, samples: vk::SampleCountFlags, wanted: &[vk::MemoryPropertyFlags]) -> Result<Image, VulkanError> {
         let failed = VulkanError::at(name);
         let aspects = aspects_of(format);
         let extent = vk::Extent3D { width, height, depth: 1 };
-        let info = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(extent).mip_levels(1).array_layers(layers).samples(samples).usage(usage);
+        let info = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(extent).mip_levels(levels).array_layers(layers).samples(samples).usage(usage);
         let raw = device.raw();
         // Safety: what is made is put in `image` at once, which destroys it, whole or in part.
         unsafe {
             let handle = raw.create_image(&info, None).map_err(failed)?;
-            let mut image = Inner { device: device.clone(), image: Some(RawImage { raw: handle, memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), depth_view: vk::ImageView::null(), layer_views: Vec::new() }), aspects, width, height, memory_flags: vk::MemoryPropertyFlags::empty() };
+            let mut image = Inner { device: device.clone(), image: Some(RawImage { raw: handle, memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), depth_view: vk::ImageView::null(), layer_views: Vec::new() }), aspects, width, height, levels, memory_flags: vk::MemoryPropertyFlags::empty() };
             let parts = image.image.as_mut().expect("made above");
             let requirements = raw.get_image_memory_requirements(handle);
             let properties = device.memory_properties();
@@ -149,16 +156,16 @@ impl Image {
             image.memory_flags = kinds[index].property_flags;
             parts.memory = raw.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(index as u32), None).map_err(failed)?;
             raw.bind_image_memory(handle, parts.memory, 0).map_err(failed)?;
-            let view = |aspects: vk::ImageAspectFlags, kind: vk::ImageViewType, first: u32, count: u32| {
-                let range = vk::ImageSubresourceRange::default().aspect_mask(aspects).level_count(1).base_array_layer(first).layer_count(count);
+            let view = |aspects: vk::ImageAspectFlags, kind: vk::ImageViewType, first: u32, count: u32, levels: u32| {
+                let range = vk::ImageSubresourceRange::default().aspect_mask(aspects).level_count(levels).base_array_layer(first).layer_count(count);
                 raw.create_image_view(&vk::ImageViewCreateInfo::default().image(handle).view_type(kind).format(format).subresource_range(range), None).map_err(failed)
             };
-            parts.view = view(aspects, view_type, 0, layers)?;
+            parts.view = view(aspects, view_type, 0, layers, levels)?;
             if aspects.contains(vk::ImageAspectFlags::STENCIL) {
-                parts.depth_view = view(vk::ImageAspectFlags::DEPTH, view_type, 0, layers)?;
+                parts.depth_view = view(vk::ImageAspectFlags::DEPTH, view_type, 0, layers, levels)?;
             }
-            for layer in 0..if layers > 1 { layers } else { 0 } {
-                parts.layer_views.push(view(aspects, vk::ImageViewType::TYPE_2D, layer, 1)?);
+            for layer in 0..if layers > 1 || levels > 1 { layers } else { 0 } {
+                parts.layer_views.push(view(aspects, vk::ImageViewType::TYPE_2D, layer, 1, 1)?);
             }
             Ok(Image(Arc::new(image)))
         }
@@ -179,7 +186,7 @@ impl Image {
     /// texels a side, a layer a window, which a pass draws and the shaders compare with.
     pub fn shadow_map(device: &Arc<Device>, resolution: u32) -> Result<Image, VulkanError> {
         let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let image = Image::layered(device, "the shadow map", SHADOW_MAP_FORMAT, (resolution, resolution, 2), usage, vk::ImageViewType::TYPE_2D_ARRAY, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
+        let image = Image::layered(device, "the shadow map", SHADOW_MAP_FORMAT, (resolution, resolution, 2, 1), usage, vk::ImageViewType::TYPE_2D_ARRAY, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
         // Left as the shaders read it, which is how a pass finds it and leaves it.
         image.clear();
         Ok(image)
@@ -191,6 +198,40 @@ impl Image {
         let image = Image::new(device, "the ground's shadow mask", SHADOW_MASK_FORMAT, width, height, usage, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
         image.clear();
         Ok(image)
+    }
+
+    /// A far tile's ground (`tiles::raster`): `size` texels a side with
+    /// every smaller level, drawn by a pass into the first, the rest made of
+    /// it (`record_levels`), and read by the ground's shaders. It holds
+    /// nothing until its pass has run.
+    pub fn raster_tile(device: &Arc<Device>, size: u32) -> Result<Image, VulkanError> {
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        let levels = size.max(1).ilog2() + 1;
+        Image::layered(device, "a raster tile", RASTER_TILE_FORMAT, (size, size, 1, levels), usage, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])
+    }
+
+    /// Makes every smaller level of the first, each of the one before it,
+    /// after the pass that drew the first and left it to be copied from
+    /// (`FramePass::bake`), and leaves them all as the shaders read them.
+    /// What the smaller levels held is not kept.
+    pub fn record_levels(&self, frame: &Frame) {
+        use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+        let (raw, commands, image) = (self.0.device.raw(), frame.commands(), self.raw());
+        let range = |first: u32, count: u32| vk::ImageSubresourceRange::default().aspect_mask(self.0.aspects).base_mip_level(first).level_count(count).layer_count(1);
+        let moved = |level: u32, count: u32, (from, to): (Layout, Layout), (was, will): (Access, Access)| vk::ImageMemoryBarrier::default().image(image).subresource_range(range(level, count)).old_layout(from).new_layout(to).src_access_mask(was).dst_access_mask(will).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED);
+        let side = |level: u32| [vk::Offset3D::default(), vk::Offset3D { x: (self.0.width >> level).max(1) as i32, y: (self.0.height >> level).max(1) as i32, z: 1 }];
+        let layers = |level: u32| vk::ImageSubresourceLayers::default().aspect_mask(self.0.aspects).mip_level(level).layer_count(1);
+        // Safety: the image is live until the frame is done, and no pass is open.
+        unsafe {
+            for level in 1..self.0.levels {
+                // The frame before read it as the shaders do. Its texels go.
+                raw.cmd_pipeline_barrier(commands, Stage::FRAGMENT_SHADER | Stage::TRANSFER, Stage::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[moved(level, 1, (Layout::UNDEFINED, Layout::TRANSFER_DST_OPTIMAL), (Access::SHADER_READ, Access::TRANSFER_WRITE))]);
+                let blit = vk::ImageBlit::default().src_subresource(layers(level - 1)).src_offsets(side(level - 1)).dst_subresource(layers(level)).dst_offsets(side(level));
+                raw.cmd_blit_image(commands, image, Layout::TRANSFER_SRC_OPTIMAL, image, Layout::TRANSFER_DST_OPTIMAL, &[blit], vk::Filter::LINEAR);
+                raw.cmd_pipeline_barrier(commands, Stage::TRANSFER, Stage::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[moved(level, 1, (Layout::TRANSFER_DST_OPTIMAL, Layout::TRANSFER_SRC_OPTIMAL), (Access::TRANSFER_WRITE, Access::TRANSFER_READ))]);
+            }
+            raw.cmd_pipeline_barrier(commands, Stage::COLOR_ATTACHMENT_OUTPUT | Stage::TRANSFER, Stage::FRAGMENT_SHADER, vk::DependencyFlags::empty(), &[], &[], &[moved(0, self.0.levels, (Layout::TRANSFER_SRC_OPTIMAL, Layout::SHADER_READ_ONLY_OPTIMAL), (Access::COLOR_ATTACHMENT_WRITE | Access::TRANSFER_READ, Access::SHADER_READ))]);
+        }
     }
 
     /// A picture a pass draws into, kept after it to be copied out.
@@ -366,15 +407,21 @@ pub struct Sampler(Arc<SamplerInner>);
 
 impl Sampler {
     pub fn linear(device: &Arc<Device>) -> Result<Sampler, VulkanError> {
-        Sampler::new(device, None)
+        Sampler::new(device, None, None)
+    }
+
+    /// Reads between an image's levels too, and along a slanted surface up
+    /// to `anisotropy` texels a pixel, as many of them as the device reads.
+    pub fn of_levels(device: &Arc<Device>, anisotropy: u32) -> Result<Sampler, VulkanError> {
+        Sampler::new(device, None, Some(anisotropy.clamp(1, device.capabilities.maximum_anisotropy) as f32))
     }
 
     /// Compares the depths it reads with the shader's: less or equal passes.
     pub fn comparison(device: &Arc<Device>) -> Result<Sampler, VulkanError> {
-        Sampler::new(device, Some(vk::CompareOp::LESS_OR_EQUAL))
+        Sampler::new(device, Some(vk::CompareOp::LESS_OR_EQUAL), None)
     }
 
-    fn new(device: &Arc<Device>, compare: Option<vk::CompareOp>) -> Result<Sampler, VulkanError> {
+    fn new(device: &Arc<Device>, compare: Option<vk::CompareOp>, levels: Option<f32>) -> Result<Sampler, VulkanError> {
         let edge = vk::SamplerAddressMode::CLAMP_TO_EDGE;
         let info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -383,7 +430,11 @@ impl Sampler {
             .address_mode_v(edge)
             .address_mode_w(edge)
             .compare_enable(compare.is_some())
-            .compare_op(compare.unwrap_or(vk::CompareOp::ALWAYS));
+            .compare_op(compare.unwrap_or(vk::CompareOp::ALWAYS))
+            .mipmap_mode(if levels.is_some() { vk::SamplerMipmapMode::LINEAR } else { vk::SamplerMipmapMode::NEAREST })
+            .max_lod(if levels.is_some() { vk::LOD_CLAMP_NONE } else { 0.0 })
+            .anisotropy_enable(levels.is_some_and(|anisotropy| anisotropy > 1.0))
+            .max_anisotropy(levels.unwrap_or(1.0));
         // Safety: the description lives through the call.
         let raw = unsafe { device.raw().create_sampler(&info, None) }.map_err(VulkanError::at("a sampler"))?;
         Ok(Sampler(Arc::new(SamplerInner { device: device.clone(), raw })))

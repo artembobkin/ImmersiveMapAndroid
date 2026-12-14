@@ -1028,6 +1028,38 @@ fn the_buildings_cast_shadows_on_the_ground_from_their_zoom() {
 }
 
 #[test]
+fn the_far_rings_ground_is_drawn_from_pictures_kept_between_frames() {
+    if fixture_archive().is_none() {
+        eprintln!("no fixtures, the raster ground's test is skipped");
+        return;
+    }
+    let Some(mut engine) = engine() else { return };
+    starless(&mut engine);
+    // Over Europe toward the horizon: the rings past the first are the coarse tiles the fixtures hold.
+    engine.set_camera_position(48.0, 10.0, 8.3, 0.35, 1.19).expect("Europe");
+    frame_with_tiles(&mut engine);
+    let stats = validated_frame(&mut engine).tile_stats;
+    keep_frame(&engine.read_pixels().expect("offscreen"), 1080, 1920, "far-rings-europe");
+    // The horizon backdrop and tiles of the rings.
+    assert!(stats.raster_tiles >= 2, "{stats:?}");
+    assert_eq!(stats.raster_bakes, 0, "a picture drawn is kept: {stats:?}");
+    let kept = engine.read_pixels().expect("offscreen");
+    validated_frame(&mut engine);
+    assert!(kept == engine.read_pixels().expect("offscreen"), "a kept picture is the same ground");
+
+    // Other colours are other pictures, each drawn once.
+    set_night(&mut engine, true);
+    let night = validated_frame(&mut engine).tile_stats;
+    assert_eq!(night.raster_bakes, night.raster_tiles, "{night:?}");
+    assert_eq!(validated_frame(&mut engine).tile_stats.raster_bakes, 0);
+
+    // The globe draws no pictures, and those of the plane are let go.
+    engine.set_camera_position(48.0, 10.0, 3.0, 0.0, 0.0).expect("the globe");
+    frame_with_tiles(&mut engine);
+    assert_eq!(validated_frame(&mut engine).tile_stats.raster_tiles, 0);
+}
+
+#[test]
 fn the_trees_stand_in_the_parks_from_their_zoom() {
     if fixture_archive().is_none() {
         eprintln!("no fixtures, the tree test is skipped");

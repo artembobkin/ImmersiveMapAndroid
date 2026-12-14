@@ -61,6 +61,8 @@ pub struct Capabilities {
     pub timestamps: bool,
     /// The world may be drawn in samples that become its picture and its depth in the pass (`passes`): Vulkan 1.2's.
     pub smooth_world: bool,
+    /// The most texels a sampler may read along a slanted surface's pixel, 1 where the device reads one.
+    pub maximum_anisotropy: u32,
 }
 
 /// What was made of the device, dropped, and not destroyed yet.
@@ -252,7 +254,9 @@ impl Device {
             let is_portability = offered.iter().any(|extension| extension.extension_name_as_c_str() == Ok(khr::portability_subset::NAME));
             let clip_distances = has.shader_clip_distance == vk::TRUE && !is_portability;
             // A shader that reads past the end of a buffer gets a value of it or zero, and the GPU goes on.
-            let features = vk::PhysicalDeviceFeatures::default().shader_clip_distance(clip_distances).robust_buffer_access(true);
+            let anisotropy = has.sampler_anisotropy == vk::TRUE;
+            let maximum_anisotropy = if anisotropy { properties.limits.max_sampler_anisotropy.max(1.0) as u32 } else { 1 };
+            let features = vk::PhysicalDeviceFeatures::default().shader_clip_distance(clip_distances).robust_buffer_access(true).sampler_anisotropy(anisotropy);
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&[1.0])];
             let raw = instance
                 .create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions).enabled_features(&features), None)
@@ -263,7 +267,7 @@ impl Device {
                     let limits = &properties.limits;
                     let sampled = limits.framebuffer_color_sample_counts & limits.framebuffer_depth_sample_counts & limits.framebuffer_stencil_sample_counts;
                     let smooth_world = properties.api_version >= vk::API_VERSION_1_2 && sampled.contains(super::passes::WORLD_SAMPLES);
-                    let capabilities = Capabilities { clip_distances, depth_stencil_format, timestamps, smooth_world };
+                    let capabilities = Capabilities { clip_distances, depth_stencil_format, timestamps, smooth_world, maximum_anisotropy };
                     Ok(Made { physical, name, queue_family, raw, allocator, capabilities, limits: properties.limits })
                 }
                 Err(error) => {

@@ -49,7 +49,8 @@ impl<'a> Pass<'a> {
     /// picture in it is upright whatever the screen's turn.
     pub fn begin_side(device: &'a Device, frame: &Frame, pass: &FramePass, targets: &SideTargets, layer: usize, clear: [f32; 4]) -> Pass<'a> {
         let value = if pass.has_color() { vk::ClearValue { color: vk::ClearColorValue { float32: clear } } } else { vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } } };
-        Pass::record(device, frame, pass, targets.framebuffer(layer), (targets.width, targets.height), Turn::None, &[value])
+        // The second is unread but by a pass that draws into samples first.
+        Pass::record(device, frame, pass, targets.framebuffer(layer), (targets.width, targets.height), Turn::None, &[value, value])
     }
 
     fn record(device: &'a Device, frame: &Frame, pass: &FramePass, framebuffer: vk::Framebuffer, (width, height): (u32, u32), turn: Turn, values: &[vk::ClearValue]) -> Pass<'a> {

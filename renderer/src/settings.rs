@@ -77,6 +77,23 @@ pub struct MapSettings {
     /// (`FramePass::new`). Read when the engine is made: another count needs
     /// a new one.
     pub multisample_count: u32,
+    /// How far past the ground the camera sees the far rings' pictures
+    /// reach, as a share of it (`tiles.coverage.rasterBandMarginShare`).
+    pub raster_band_margin_share: f64,
+    /// How a far tile's picture is read (`tiles.rasterization`). Read when
+    /// the engine is made: other values need a new one.
+    pub rasterization: RasterizationSettings,
+}
+
+/// How the far rings' ground, drawn from pictures of its tiles, reads them
+/// (`tiles.rasterization`).
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RasterizationSettings {
+    /// The most texels read along a slanted pixel, 1 to 16.
+    pub maximum_anisotropy: f64,
+    /// Added to the level the GPU picks: below zero sharper, above softer.
+    pub mip_level_bias: f64,
 }
 
 /// Why a style file's settings could not be taken.
@@ -207,12 +224,14 @@ struct TilesRepr {
     coverage: CoverageRepr,
     network: NetworkRepr,
     overview: OverviewRepr,
+    rasterization: RasterizationSettings,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CoverageRepr {
     maximum_zoom_level: Option<i32>,
+    raster_band_margin_share: f64,
 }
 
 #[derive(Deserialize)]
@@ -357,6 +376,8 @@ impl MapSettings {
             maximum_zoom_level: repr.tiles.coverage.maximum_zoom_level.unwrap_or(i32::from(network.tile_url_maximum_zoom)),
             overview: OverviewSettings { is_enabled: repr.tiles.overview.is_enabled, credit_maximum_zoom: repr.tiles.overview.credit_maximum_zoom },
             multisample_count: repr.post_processing.multisample_count,
+            raster_band_margin_share: repr.tiles.coverage.raster_band_margin_share,
+            rasterization: repr.tiles.rasterization,
         })
     }
 
@@ -454,14 +475,18 @@ mod tests {
             change("scene.shadows.nearCoverageMeters", r#"{"14.0":4000.0,"18.0":300.0,"interpolation":"geometric"}"#),
             change("scene.shadows.tint", r#"{"14.0":[1.0,1.0,1.0],"16.5":[0.5,0.6,0.7]}"#),
             change("scene.shadows.mapResolution", "2048"),
+            change("tiles.rasterization.maximumAnisotropy", "4"),
+            change("tiles.coverage.rasterBandMarginShare", "0.5"),
         ];
         let file = style_file_with(map_style_file::presets::DAY_FILE, &changes).expect("the day's file with other shadows");
-        let shadows = MapSettings::from_style_file(&file, "en").expect("the new file").scene.shadows;
+        let settings = MapSettings::from_style_file(&file, "en").expect("the new file");
+        let shadows = settings.scene.shadows;
         assert_eq!(shadows.strength.value_f64(9.0) as f32, 0.3);
         assert_eq!(shadows.near_coverage_meters.value_f64(18.0), 300.0);
         assert!((shadows.near_coverage_meters.value_f64(16.0) - (4000.0f64 * 300.0).sqrt()).abs() < 1.0);
         assert_eq!(shadows.tint.value_f64(17.0).map(|value| (value * 10.0).round()), [5.0, 6.0, 7.0]);
         assert_eq!(shadows.map_resolution, 2048.0);
+        assert_eq!((settings.rasterization.maximum_anisotropy, settings.raster_band_margin_share), (4.0, 0.5));
     }
 
     #[test]

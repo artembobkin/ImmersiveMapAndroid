@@ -35,9 +35,10 @@
 //! ground in the style's colours (`GlobeCapSubsystem`), and fade out over
 //! the first third of the unroll.
 //!
-//! Not yet here: raster stand-ins for the far rings (their targets draw
-//! their geometry), the relief, the shadows and the fog (their uniforms are
-//! bound at strength zero), and the sphere.
+//! On the plane the far rings' ground is drawn from pictures of its tiles
+//! (`raster`), and the horizon backdrop with it.
+//!
+//! Not yet here: the relief (its uniforms are bound at strength zero).
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -62,6 +63,7 @@ use super::gpu::{GpuGeometryLayer, GpuTile, TileMaker, ROAD_ROLES, ROAD_STRUCTUR
 use crate::labels::system_glyphs::{GlyphLease, SystemGlyphAtlas};
 use super::loader::{LabelSettings, Outcome, ParseSettings, TileKey, TileLoader, key};
 use super::pipelines::{self, FlatTileClass, FlatTilePipelines, TileLayouts, stencil};
+use super::raster::{self, RasterPipelines, RasterTextures};
 use crate::frame::{FrameContext, RenderSubsystem};
 use crate::labels::cache::label_sources;
 use crate::labels::screen::SharedLabelSources;
@@ -134,6 +136,8 @@ struct Resident {
     last_used: u64,
     /// Parsed in a style the map has left: drawn until its replacement lands, and asked for again.
     stale: bool,
+    /// Its place among the tiles that landed: another tile of the same key has another.
+    landed: u64,
     /// The tile's hold of its glyphs in the system's atlas, given back when it goes.
     _glyphs: Option<GlyphLease>,
 }
@@ -229,7 +233,26 @@ struct Source {
     wrap: i32,
     stencil: u32,
     draws_lines: bool,
+    /// Its ground is drawn from a picture of this size, not from its fills.
+    raster: Option<u32>,
 }
+
+/// A far tile's picture on its square (`raster`).
+struct RasterDraw {
+    tile: TileKey,
+    instance: u32,
+    stencil: u32,
+}
+
+/// A picture the frame draws before its passes: the tile's fill runs at the frame's zoom.
+struct RasterBake {
+    tile: TileKey,
+    contents: raster::Contents,
+    spans: Vec<(u32, u32)>,
+}
+
+/// The cells a side of the grid a picture is drawn on.
+const RASTER_GRID_CELLS: u32 = 16;
 
 /// A group that is made again, as those that read it find it each frame.
 /// What a window's map was drawn of: the name of the window's fit
@@ -295,6 +318,9 @@ pub struct TileStats {
     pub glyph_seconds: f64,
     /// Tiles wanted or on their way.
     pub loading: bool,
+    /// The far tiles drawn from pictures in the frame, and the pictures it drew.
+    pub raster_tiles: usize,
+    pub raster_bakes: usize,
 }
 
 pub struct FlatTilesSubsystem {
@@ -313,6 +339,8 @@ pub struct FlatTilesSubsystem {
     started: Instant,
     previous: Vec<Placement>,
     use_clock: u64,
+    /// The tiles that landed so far.
+    landed_count: u64,
 
     camera_buffer: Buffer,
     /// The ground fog (`GroundFog` in ground-fog.wgsl), written each frame.
@@ -334,6 +362,8 @@ pub struct FlatTilesSubsystem {
     lays_backdrop: bool,
     /// Whether the far rings' targets are drawn (off: the debug measure of what they cost).
     draws_far_rings: bool,
+    /// Whether the far rings' ground is drawn from pictures: off, from its geometry, to measure the pictures by.
+    pictures_far_rings: bool,
     /// This frame's caps' draw records, on the globe.
     cap_records: Option<[u32; 2]>,
     /// The sphere's placement marks: draw record, stencil reference, grid cells.
@@ -391,6 +421,13 @@ pub struct FlatTilesSubsystem {
     globe_light: GlobeLightSettings,
     tree_rise: ExtrusionRise<buildings::Square>,
     tree_draws: Vec<TreeDraw>,
+    /// The far rings' pictures: their pipelines, the pictures kept, and the frame's draws and bakes.
+    raster: RasterPipelines,
+    raster_textures: RasterTextures,
+    raster_draws: Vec<RasterDraw>,
+    raster_bakes: Vec<RasterBake>,
+    /// The map's own colour under a picture's fills.
+    raster_clear: [f32; 4],
     /// The model's level of detail this frame, 0 the near one.
     tree_level: usize,
     /// Where the roads' draws start in `draws`.
@@ -618,6 +655,7 @@ impl FlatTilesSubsystem {
             (tiles, building.join().expect("the buildings' pipeline"), tree.join().expect("the trees' pipeline"), caster.join().expect("the casters' pipeline"), tree_shadow.join().expect("the trees' shadows' pipeline"))
         });
         let (pipelines, building_pipeline, tree_pipeline, caster_pipeline, tree_shadow_pipeline) = (pipelines?, building_pipeline?, tree_pipeline?, caster_pipeline?, tree_shadow_pipeline?);
+        let raster = RasterPipelines::new(device, pass, &pipelines.layouts, &settings.rasterization)?;
         let camera_buffer = frame_uniform(device, "tile camera", pipelines::CAMERA_BYTES)?;
         let overview_fade_buffer = frame_uniform(device, "tile overview fade", pipelines::OVERVIEW_FADE_BYTES)?;
         let globe_buffer = frame_uniform(device, "globe", globe::GLOBE_FRAME_BYTES)?;
@@ -659,6 +697,7 @@ impl FlatTilesSubsystem {
             started: Instant::now(),
             previous: Vec::new(),
             use_clock: 0,
+            landed_count: 0,
             camera_buffer,
             fog_buffer,
             overview_fade_buffer,
@@ -669,6 +708,7 @@ impl FlatTilesSubsystem {
             palette_buffer,
             lays_backdrop: true,
             draws_far_rings: true,
+            pictures_far_rings: true,
             cap_records: None,
             sphere: false,
             morph: false,
@@ -711,6 +751,11 @@ impl FlatTilesSubsystem {
             globe_light: settings.scene.globe_light.clone(),
             tree_rise: ExtrusionRise::new(),
             tree_draws: Vec::new(),
+            raster,
+            raster_textures: RasterTextures::new(device),
+            raster_draws: Vec::new(),
+            raster_bakes: Vec::new(),
+            raster_clear: [0.0; 4],
             tree_level: 0,
             roads_start: 0,
             stats: TileStats::default(),
@@ -730,6 +775,12 @@ impl FlatTilesSubsystem {
     /// Draws the far rings' targets, or leaves them out: a debug switch to
     /// measure what drawing their geometry costs, the most the raster rings
     /// could save.
+    /// Draws the far rings' ground from pictures, or from its geometry: a
+    /// debug switch to measure the pictures by.
+    pub fn set_pictures_far_rings(&mut self, pictures: bool) {
+        self.pictures_far_rings = pictures;
+    }
+
     pub fn set_draws_far_rings(&mut self, draws: bool) {
         self.draws_far_rings = draws;
     }
@@ -847,15 +898,16 @@ impl FlatTilesSubsystem {
             if stale && self.resident.contains_key(&tile_key) {
                 continue;
             }
+            self.landed_count += 1;
             match landed.outcome {
                 Outcome::Ready(prepared) => {
                     self.stats.glyphs_drawn += prepared.glyphs_drawn;
                     self.stats.glyph_seconds += prepared.glyph_seconds;
-                    self.resident.insert(tile_key, Resident { gpu: Some(prepared.tile), last_used: self.use_clock, stale, _glyphs: prepared.glyphs });
+                    self.resident.insert(tile_key, Resident { gpu: Some(prepared.tile), last_used: self.use_clock, stale, landed: self.landed_count, _glyphs: prepared.glyphs });
                     self.retry.register_success(&tile_key, now);
                 }
                 Outcome::Missing => {
-                    self.resident.insert(tile_key, Resident { gpu: None, last_used: self.use_clock, stale: false, _glyphs: None });
+                    self.resident.insert(tile_key, Resident { gpu: None, last_used: self.use_clock, stale: false, landed: self.landed_count, _glyphs: None });
                 }
                 Outcome::Failed(error) => {
                     log::warn!("tile {tile_key:?}: {error}");
@@ -953,11 +1005,19 @@ impl FlatTilesSubsystem {
     }
 
     /// The frame's draws over its placements, in the web's order.
-    fn record_draws(&mut self, context: &FrameContext, placements: &[Placement]) {
+    fn record_draws(&mut self, context: &FrameContext, placements: &[Placement]) -> Result<(), VulkanError> {
         self.records.clear();
         self.placement_draws.clear();
         self.draws.clear();
         let zoom = context.planning_zoom as f32;
+        // A tile is a picture or its geometry in a frame, never both: one
+        // placed with its geometry anywhere draws it everywhere (`rasterSources`).
+        let vector: std::collections::HashSet<TileKey> = placements.iter().filter(|placement| placement.rules.raster < 0).map(|placement| key(placement.source)).collect();
+        let mut picture_sizes: HashMap<TileKey, u32> = HashMap::new();
+        for placement in placements.iter().filter(|placement| placement.rules.raster >= 0 && !vector.contains(&key(placement.source))) {
+            let size = picture_sizes.entry(key(placement.source)).or_default();
+            *size = (*size).max(placement.rules.raster as u32);
+        }
 
         // The prepass: coarse squares first, so a finer mark lies over a coarser one.
         let mut ordered: Vec<&Placement> = placements.iter().collect();
@@ -972,7 +1032,7 @@ impl FlatTilesSubsystem {
         for placement in placements {
             match sources.iter_mut().find(|source| source.tile == placement.source && source.wrap == placement.place_in.wrap) {
                 Some(source) => source.draws_lines |= placement.rules.lines,
-                None => sources.push(Source { tile: placement.source, wrap: placement.place_in.wrap, stencil: stencil::reference(placement.source.z), draws_lines: placement.rules.lines }),
+                None => sources.push(Source { tile: placement.source, wrap: placement.place_in.wrap, stencil: stencil::reference(placement.source.z), draws_lines: placement.rules.lines, raster: picture_sizes.get(&key(placement.source)).copied() }),
             }
         }
         sources.sort_by_key(|source| std::cmp::Reverse(source.stencil));
@@ -983,12 +1043,34 @@ impl FlatTilesSubsystem {
         let is_lines = |run: &GroundStyleRun| run.flags & RUN_LINES_CLASS != 0;
 
         for (class, filter) in [(FlatTileClass::OpaqueFills, &is_opaque_fill as &dyn Fn(&GroundStyleRun) -> bool), (FlatTileClass::Fills, &is_translucent_fill)] {
-            for source in &sources {
+            for source in sources.iter().filter(|source| source.raster.is_none()) {
                 let spans = self.layer(source, LayerRef::Ground).map(|layer| visible_run_spans(layer, zoom, filter)).unwrap_or_default();
                 self.draw_layer(context, source, LayerRef::Ground, class, 0.0, &spans, 1.0);
             }
         }
         self.roads_start = self.draws.len();
+
+        // The pictures: each on its tile's square, drawn first where it
+        // does not hold the tile's fills as the frame's zoom and colours show them.
+        let colors = raster::colors_signature(context.palette, context.base_colors.map);
+        self.raster_clear = [context.base_colors.map[0], context.base_colors.map[1], context.base_colors.map[2], 1.0];
+        let is_fill = |run: &GroundStyleRun| run.flags & RUN_LINES_CLASS == 0;
+        for source in &sources {
+            let (Some(size), Some(resident)) = (source.raster, self.resident.get(&key(source.tile))) else { continue };
+            let Some(ground) = resident.gpu.as_ref().map(|gpu| &gpu.ground).filter(|ground| ground.styles.is_some()) else { continue };
+            let tile = key(source.tile);
+            let contents = (resident.landed, raster::bake_signature(ground, zoom, colors));
+            let spans = visible_run_spans(ground, zoom, is_fill);
+            let holds = self.raster_textures.assign(&self.raster, tile, size, contents)?;
+            if !holds && !self.raster_bakes.iter().any(|bake| bake.tile == tile) {
+                self.raster_bakes.push(RasterBake { tile, contents, spans });
+            }
+            let instance = self.record(context, source.tile, source.wrap, 0.0, 0.0, 1.0);
+            self.raster_draws.push(RasterDraw { tile, instance, stencil: source.stencil });
+        }
+        if !self.raster_draws.is_empty() {
+            self.ensure_grid(RASTER_GRID_CELLS)?;
+        }
 
         let lined: Vec<&Source> = sources.iter().filter(|source| source.draws_lines).collect();
         for &source in &lined {
@@ -1050,6 +1132,51 @@ impl FlatTilesSubsystem {
             if count > 0 {
                 self.draw_layer(context, source, LayerRef::Bridge, FlatTileClass::Lines, depth_rank::depth_offset(depth_rank::BRIDGE_OVERLAY_BAND), &[(0, count)], 1.0);
             }
+        }
+        Ok(())
+    }
+
+    /// The far tiles' pictures on their squares, finest first, under the
+    /// vector ground's depth (`RasterTileSubsystem.encodeFlat`).
+    fn encode_raster(&self, pass: &mut Pass<'_>) {
+        let (Some(grid), false) = (self.grids.get(&RASTER_GRID_CELLS), self.raster_draws.is_empty()) else { return };
+        pass.set_pipeline(&self.raster.flat);
+        pass.set_group(0, &self.frame_group);
+        pass.set_group(1, &self.draws_group);
+        pass.set_group_at(3, &self.relief_group, 0);
+        pass.set_vertex_buffer(0, &grid.vertices, 0);
+        pass.set_index_buffer(&grid.indices, 0, grid.index_type);
+        for draw in &self.raster_draws {
+            let Some(texture) = self.raster_textures.texture(draw.tile) else { continue };
+            pass.set_group(2, &texture.group);
+            pass.set_stencil_reference(draw.stencil);
+            pass.draw_indexed(0..grid.index_count, 0, draw.instance..draw.instance + 1);
+        }
+    }
+
+    /// Draws the pictures the frame's far tiles lack, each in a pass of its
+    /// own, and makes their smaller levels (`RasterTileSubsystem.prepareGPU`).
+    fn bake_raster(&self, device: &Device, frame: &Frame) {
+        for bake in &self.raster_bakes {
+            let Some(texture) = self.raster_textures.texture(bake.tile) else { continue };
+            let Some(gpu) = self.resident.get(&bake.tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
+            let Some(styles) = &gpu.ground.styles else { continue };
+            {
+                let mut pass = Pass::begin_side(device, frame, self.raster.pass(), &texture.targets, 0, self.raster_clear);
+                if !bake.spans.is_empty() {
+                    pass.set_pipeline(&self.raster.bake);
+                    pass.set_group(0, &self.frame_group);
+                    pass.set_group(1, styles);
+                    pass.set_vertex_buffer(0, &gpu.buffer, 0);
+                    pass.set_index_buffer(&gpu.buffer, 0, gpu.ground.index_type);
+                    let (first_index, base_vertex) = (gpu.ground.first_index(), gpu.ground.base_vertex());
+                    for &(start, count) in &bake.spans {
+                        pass.draw_indexed(first_index + start..first_index + start + count, base_vertex, 0..1);
+                    }
+                }
+            }
+            texture.targets.image().record_levels(frame);
+            self.raster_textures.drawn(bake.tile, bake.contents);
         }
     }
 
@@ -1545,10 +1672,10 @@ impl FlatTilesSubsystem {
 /// end somewhere, and from a tilted camera the ground beyond the last band
 /// would show the clear colour under the sky; the backdrop is the ground
 /// there, fogged like the rest. Its mark is the coarsest, so every other
-/// placement paints over it. The web draws it as a 64-texel texture; until
-/// the raster ground is ported it draws its fills, without lines or labels.
+/// placement paints over it. It is drawn from a picture of 64 texels, as
+/// the web draws it, without lines or labels.
 const HORIZON_BACKDROP_TILE: T = T { z: 0, x: 0, y: 0 };
-const HORIZON_BACKDROP_RULES: Rules = Rules { lines: false, labels: false, raster: -1 };
+const HORIZON_BACKDROP_RULES: Rules = Rules { lines: false, labels: false, raster: 64 };
 
 /// The backdrop once per world copy the targets stand in.
 fn horizon_backdrops(targets: &[(Slot, Rules)]) -> Vec<Placement> {
@@ -1592,6 +1719,8 @@ impl RenderSubsystem for FlatTilesSubsystem {
         self.take_landed();
         let view = context.view;
         let far_targets = view.content.targets.iter().filter(|target| target.raster_size.is_some()).count();
+        let on_plane = view.presentation.surface_mode == SurfaceMode::Flat;
+        let pictured = on_plane && self.pictures_far_rings;
         let targets: Vec<(Slot, Rules)> = view
             .content
             .targets
@@ -1599,18 +1728,19 @@ impl RenderSubsystem for FlatTilesSubsystem {
             .filter(|target| self.draws_far_rings || target.raster_size.is_none())
             .map(|target| {
                 let tile = T { z: target.tile.z, x: target.tile.x, y: target.tile.y };
-                // The far rings' raster ground is not ported: their targets draw their geometry.
-                (Slot { tile, wrap: target.tile.wrap }, Rules { lines: target.lines, labels: target.labels, raster: -1 })
+                // A far ring's ground is a picture of this size on the plane. The globe draws geometry alone.
+                let raster = target.raster_size.filter(|_| pictured).map_or(-1, |size| size as i32);
+                (Slot { tile, wrap: target.tile.wrap }, Rules { lines: target.lines, labels: target.labels, raster })
             })
             .collect();
-        let flat = view.presentation.surface_mode == SurfaceMode::Flat && self.lays_backdrop;
+        let flat = on_plane && self.lays_backdrop;
         // The plane's horizon backdrop wants the world tile too.
         let backdrop_slot = (Slot { tile: HORIZON_BACKDROP_TILE, wrap: 0 }, HORIZON_BACKDROP_RULES);
         self.want(&if flat { targets.iter().copied().chain([backdrop_slot]).collect() } else { targets.clone() });
         let resident: Vec<T> = self.resident.keys().map(|&(z, x, y)| T { z, x, y }).collect();
         let mut placements = planner::plan(&PlannerInput { targets: &targets, resident: &resident, backdrop_zoom: None, descendant_search_depth: i32::MAX, previous: &self.previous }, &mut NoRelief);
         if flat && self.resident.get(&key(HORIZON_BACKDROP_TILE)).is_some_and(|resident| resident.gpu.is_some()) {
-            placements.extend(horizon_backdrops(&targets));
+            placements.extend(horizon_backdrops(&targets).into_iter().map(|backdrop| Placement { rules: Rules { raster: if pictured { backdrop.rules.raster } else { -1 }, ..backdrop.rules }, ..backdrop }));
         }
         for tile in placements.iter().map(|placement| placement.source).chain(targets.iter().map(|(slot, _)| slot.tile)) {
             if let Some(resident) = self.resident.get_mut(&key(tile)) {
@@ -1622,6 +1752,9 @@ impl RenderSubsystem for FlatTilesSubsystem {
         self.sphere = presentation.surface_mode == SurfaceMode::Spherical;
         self.morph = self.sphere && !globe::is_pure_sphere(presentation.surface_mode, presentation.globe.transition);
         self.cap_records = None;
+        self.raster_draws.clear();
+        self.raster_bakes.clear();
+        self.raster_textures.begin_frame();
         if self.sphere {
             self.record_sphere_draws(context, &placements);
             // The caps' records: each its colour in the first row, made opaque, as the planet past the last tile row.
@@ -1642,8 +1775,11 @@ impl RenderSubsystem for FlatTilesSubsystem {
         } else {
             self.sphere_marks.clear();
             self.sphere_draws.clear();
-            self.record_draws(context, &placements);
+            self.record_draws(context, &placements)?;
         }
+        self.raster_textures.end_frame();
+        self.stats.raster_tiles = self.raster_textures.count();
+        self.stats.raster_bakes = self.raster_bakes.len();
         self.record_buildings(context, &placements);
         // Before the casters: a new map holds none of them.
         self.take_shadow_images(context)?;
@@ -1655,7 +1791,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         }
         self.stats.placements = placements.len();
         self.stats.far_targets = far_targets;
-        self.stats.draws = self.draws.len() + self.placement_draws.len() + self.sphere_draws.len() + self.sphere_marks.len() + self.building_draws.len() + self.tree_draws.len();
+        self.stats.draws = self.raster_draws.len() + self.draws.len() + self.placement_draws.len() + self.sphere_draws.len() + self.sphere_marks.len() + self.building_draws.len() + self.tree_draws.len();
         self.stats.loading = self.loader.is_busy();
         self.previous = placements;
 
@@ -1692,6 +1828,10 @@ impl RenderSubsystem for FlatTilesSubsystem {
         self.write_trees(frame, context.planning_zoom)
     }
 
+    fn prepare(&self, device: &Device, frame: &Frame, _context: &FrameContext) {
+        self.bake_raster(device, frame);
+    }
+
     fn encode(&self, layer: RenderLayer, pass: &mut Pass<'_>, _context: &FrameContext) {
         match layer {
             RenderLayer::ShadowCasters => self.encode_casters(pass, 0),
@@ -1715,7 +1855,10 @@ impl RenderSubsystem for FlatTilesSubsystem {
                 self.encode_buildings(pass);
                 self.encode_trees(pass);
             }
-            RenderLayer::FlatMapSurface => self.encode_draws(pass, &self.draws[..self.roads_start]),
+            RenderLayer::FlatMapSurface => {
+                self.encode_raster(pass);
+                self.encode_draws(pass, &self.draws[..self.roads_start]);
+            }
             RenderLayer::FlatMapRoads => {
                 self.encode_draws(pass, &self.draws[self.roads_start..]);
                 self.encode_tree_shadows(pass);

@@ -91,6 +91,9 @@ pub trait RenderSubsystem {
     /// After `update`: what the subsystem's content turns on in the frame's
     /// passes, such as the tile grid's layer when there are tiles.
     fn contribute_availability(&self, _availability: &mut RenderPassAvailability) {}
+    /// Draws, before the frame's passes, what they read of images of its
+    /// own, in passes of its own. Recorded only for a frame that is drawn.
+    fn prepare(&self, _device: &Device, _frame: &Frame, _context: &FrameContext) {}
     /// Draws one of its layers into the half of the pass that hosts it.
     fn encode(&self, layer: RenderLayer, pass: &mut Pass<'_>, context: &FrameContext);
 }
@@ -140,6 +143,9 @@ pub fn draw(device: &Device, frame: &Frame, picture: &Picture, layers: &FrameLay
             }
         }
     };
+    for subsystem in subsystems {
+        subsystem.prepare(device, frame, context);
+    }
     if layers.shadows {
         let targets = picture.shadows;
         // A window whose map holds what the frame reads is not drawn again.

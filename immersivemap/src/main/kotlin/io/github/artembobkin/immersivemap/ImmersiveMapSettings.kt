@@ -201,6 +201,20 @@ class ImmersiveMapSettings private constructor(
     )
 
     /**
+     * How the far rings' ground, drawn from pictures of its tiles, reads
+     * them: `maximumAnisotropy` is the most texels read along a slanted
+     * pixel, 1 to 16, and `mipLevelBias` is added to the level the GPU
+     * picks, below zero sharper and above softer. The map is made again for it.
+     */
+    fun tileRasterization(maximumAnisotropy: Int? = null, mipLevelBias: Double? = null) = changed(
+        "tiles.rasterization.maximumAnisotropy" to maximumAnisotropy?.coerceIn(1, 16)?.json(),
+        "tiles.rasterization.mipLevelBias" to mipLevelBias?.json(),
+    )
+
+    /** How far past the ground the camera sees the far rings' pictures reach, as a share of it. */
+    fun tileCoverage(rasterBandMarginShare: Double) = changed("tiles.coverage.rasterBandMarginShare" to rasterBandMarginShare.coerceAtLeast(0.0).json())
+
+    /**
      * The shadows the sun casts on the flat map: the buildings' on the
      * ground and on each other, and a soft one under each tree. `strength`
      * is how dark they are, from the zoom they come in at. `nearCoverageMeters`

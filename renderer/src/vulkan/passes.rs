@@ -231,6 +231,32 @@ impl FramePass {
         Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color: format, world_samples: vk::SampleCountFlags::TYPE_1, has_color })))
     }
 
+    /// The pass a far tile's ground is drawn in (`tiles::raster`): into
+    /// four samples a texel, which stay in the pass's tile memory, and out
+    /// of them into the first level of the tile's image, which it leaves to
+    /// be copied from (`Image::record_levels`). What the image held is not kept.
+    pub fn bake(device: &Arc<Device>, format: vk::Format) -> Result<FramePass, VulkanError> {
+        use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+        let samples = vk::SampleCountFlags::TYPE_4;
+        let attachment = vk::AttachmentDescription::default().format(format).stencil_load_op(vk::AttachmentLoadOp::DONT_CARE).stencil_store_op(vk::AttachmentStoreOp::DONT_CARE).initial_layout(Layout::UNDEFINED);
+        let attachments = [
+            attachment.samples(samples).load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::DONT_CARE).final_layout(Layout::COLOR_ATTACHMENT_OPTIMAL),
+            attachment.samples(vk::SampleCountFlags::TYPE_1).load_op(vk::AttachmentLoadOp::DONT_CARE).store_op(vk::AttachmentStoreOp::STORE).final_layout(Layout::TRANSFER_SRC_OPTIMAL),
+        ];
+        let colors = [vk::AttachmentReference { attachment: 0, layout: Layout::COLOR_ATTACHMENT_OPTIMAL }];
+        let resolves = [vk::AttachmentReference { attachment: 1, layout: Layout::COLOR_ATTACHMENT_OPTIMAL }];
+        let subpasses = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&colors).resolve_attachments(&resolves)];
+        // The frame before read the image, and the levels are copied from it after the pass.
+        let (stage, written) = (Stage::COLOR_ATTACHMENT_OUTPUT, Access::COLOR_ATTACHMENT_WRITE);
+        let dependencies = [
+            vk::SubpassDependency::default().src_subpass(vk::SUBPASS_EXTERNAL).dst_subpass(0).src_stage_mask(Stage::FRAGMENT_SHADER | Stage::TRANSFER | stage).src_access_mask(Access::SHADER_READ | Access::TRANSFER_READ | written).dst_stage_mask(stage).dst_access_mask(written),
+            vk::SubpassDependency::default().src_subpass(0).dst_subpass(vk::SUBPASS_EXTERNAL).src_stage_mask(stage).src_access_mask(written).dst_stage_mask(Stage::TRANSFER).dst_access_mask(Access::TRANSFER_READ),
+        ];
+        // Safety: the description lives through the call.
+        let raw = unsafe { device.raw().create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }.map_err(VulkanError::at("the raster tiles' pass"))?;
+        Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color: format, world_samples: samples, has_color: true })))
+    }
+
     /// Whether the pass draws a colour.
     pub fn has_color(&self) -> bool {
         self.0.has_color
@@ -305,6 +331,8 @@ pub struct SideTargets {
     pub height: u32,
     /// Kept as long as its framebuffers.
     image: Image,
+    /// The samples a pass draws before they become the image's texels (`FramePass::bake`).
+    _samples: Option<Image>,
     framebuffers: Vec<vk::Framebuffer>,
 }
 
@@ -313,13 +341,23 @@ impl SideTargets {
         let (width, height) = (image.width(), image.height());
         let whole = [image.view()];
         let views = if image.layer_views().is_empty() { &whole[..] } else { image.layer_views() };
-        let mut targets = SideTargets { device: device.clone(), width, height, image: image.clone(), framebuffers: Vec::with_capacity(views.len()) };
+        let mut targets = SideTargets { device: device.clone(), width, height, image: image.clone(), _samples: None, framebuffers: Vec::with_capacity(views.len()) };
         for view in views {
             // Safety: the view is live, and what is made goes before it.
             let framebuffer = unsafe { device.raw().create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(pass.raw()).attachments(std::slice::from_ref(view)).width(width).height(height).layers(1), None) }.map_err(VulkanError::at("a framebuffer"))?;
             targets.framebuffers.push(framebuffer);
         }
         Ok(targets)
+    }
+
+    /// What `FramePass::bake` draws into: `samples`, of the image's size,
+    /// and the first level of `image`.
+    pub fn resolved(device: &Arc<Device>, pass: &FramePass, samples: &Image, image: &Image) -> Result<SideTargets, VulkanError> {
+        let (width, height) = (image.width(), image.height());
+        let views = [samples.view(), image.layer_views()[0]];
+        // Safety: the views are live, and what is made goes before them.
+        let framebuffer = unsafe { device.raw().create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(pass.raw()).attachments(&views).width(width).height(height).layers(1), None) }.map_err(VulkanError::at("a raster tile's framebuffer"))?;
+        Ok(SideTargets { device: device.clone(), width, height, image: image.clone(), _samples: Some(samples.clone()), framebuffers: vec![framebuffer] })
     }
 
     /// The image the pass draws, as the shaders read it after.

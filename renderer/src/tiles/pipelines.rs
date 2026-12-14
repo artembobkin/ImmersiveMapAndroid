@@ -147,20 +147,20 @@ impl FlatTileClass {
     }
 
     /// The depth the class is drawn over (`flatTileDepthStencil`), on the plane.
-    fn depth(self) -> DepthTest {
+    pub(super) fn depth(self) -> DepthTest {
         let compare = if self == FlatTileClass::OpaqueFills { vk::CompareOp::LESS_OR_EQUAL } else { vk::CompareOp::LESS };
         DepthTest { compare, writes: matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::RoadOpaque | FlatTileClass::RoadBlended) }
     }
 
     /// The marks it keeps to: its source's, and what stands on the ground but for the opaque fills, which lie under it.
-    fn stencil(self) -> StencilTest {
+    pub(super) fn stencil(self) -> StencilTest {
         let read_mask = if self == FlatTileClass::OpaqueFills { stencil::PRIORITY_MASK } else { stencil::PRIORITY_MASK | stencil::SURFACE_MASK_BIT };
         StencilTest { compare: vk::CompareOp::EQUAL, pass: vk::StencilOp::KEEP, read_mask, write_mask: 0 }
     }
 }
 
 /// The tile vertex (`TileVertexIn`), 16 bytes.
-const TILE_VERTEX: [(u32, vk::Format, u32); 5] = [
+pub(super) const TILE_VERTEX: [(u32, vk::Format, u32); 5] = [
     (0, vk::Format::R32G32_SFLOAT, 0),
     (1, vk::Format::R8_UINT, 8),
     (2, vk::Format::R8_SINT, 9),
@@ -169,7 +169,7 @@ const TILE_VERTEX: [(u32, vk::Format, u32); 5] = [
 ];
 
 /// A grid vertex (`RasterTileGrid`): x, y in tile units.
-const GRID_VERTEX: VertexBuffer<'static> = VertexBuffer { stride: 8, is_per_instance: false, attributes: &[(0, vk::Format::R32G32_SFLOAT, 0)] };
+pub(super) const GRID_VERTEX: VertexBuffer<'static> = VertexBuffer { stride: 8, is_per_instance: false, attributes: &[(0, vk::Format::R32G32_SFLOAT, 0)] };
 
 /// What the tiles' groups hold, for the pipelines and for the tiles made on the loader's threads.
 #[derive(Clone)]

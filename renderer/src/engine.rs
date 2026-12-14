@@ -333,6 +333,8 @@ pub struct MapEngine {
     /// Where the tiles come from and whether the overview is laid into
     /// them, as the loader was made.
     tile_source: (TileArchiveLocation, bool),
+    /// How the far tiles' pictures are read, which the pipelines were made with.
+    rasterization: crate::settings::RasterizationSettings,
     /// The drawable's size in device pixels.
     width: u32,
     height: u32,
@@ -383,10 +385,10 @@ fn availability(surface: map_camera::SurfaceMode) -> RenderPassAvailability {
 }
 
 /// What a frame's view is resolved by: the file's presentation and the
-/// tileset's depth. This port places no texture bands past the visible
-/// ground, so their margin is none.
+/// tileset's depth, with the margin the far rings' pictures reach past the
+/// visible ground by.
 fn view_settings(settings: &MapSettings) -> ViewSettings {
-    ViewSettings { presentation: settings.presentation, maximum_zoom_level: settings.maximum_zoom_level, raster_band_margin_share: 0.0, rule_sets: RingRuleSets::default() }
+    ViewSettings { presentation: settings.presentation, maximum_zoom_level: settings.maximum_zoom_level, raster_band_margin_share: settings.raster_band_margin_share, rule_sets: RingRuleSets::default() }
 }
 
 impl MapEngine {
@@ -492,6 +494,7 @@ impl MapEngine {
             draws_system_glyphs,
             smooth_edges: settings.smooths_edges(),
             tile_source: (settings.tile_source.clone(), tiles.lays_overview(&settings.overview)),
+            rasterization: settings.rasterization,
             width,
             height,
             pixels_per_point: pixels_per_point.max(0.1),
@@ -559,6 +562,7 @@ impl MapEngine {
         matches!(tiles.glyph_choice(settings), GlyphChoice::System(_)) == self.draws_system_glyphs
             && settings.smooths_edges() == self.smooth_edges
             && settings.tile_source == self.tile_source.0
+            && settings.rasterization == self.rasterization
             && tiles.lays_overview(&settings.overview) == self.tile_source.1
     }
 
@@ -654,6 +658,13 @@ impl MapEngine {
     /// what their geometry costs, which the web draws as textures.
     pub fn set_far_rings_drawn(&mut self, drawn: bool) {
         self.flat_tiles.set_draws_far_rings(drawn);
+    }
+
+    /// Draws the far rings' ground from pictures of its tiles, as it does
+    /// unless told otherwise, or from their geometry: the debug measure of
+    /// what the pictures save.
+    pub fn set_far_rings_pictured(&mut self, pictured: bool) {
+        self.flat_tiles.set_pictures_far_rings(pictured);
     }
 
     /// Whether tiles are on their way: the host draws again until they land.
