@@ -189,6 +189,8 @@ pub struct MapSettings {
     /// What the camera state reads (`camera`).
     pub camera: CameraSettings,
     pub gestures: GestureSettings,
+    /// The part of the view the camera leaves out when it centres (`camera.padding`).
+    pub camera_padding: CameraPadding,
     /// How often the map is drawn (`renderLoop`).
     pub render_loop: RenderLoopSettings,
     /// The badge of the data's credits (`attribution`).
@@ -592,9 +594,42 @@ struct GlobeUprightPullRepr {
     half_life: f64,
 }
 
+/// The part of the view the camera leaves out when it centres, points
+/// from each edge (the Swift `ImmersiveMapCameraPadding`): the point the
+/// camera looks at is drawn at the middle of what is left. The whole view
+/// is still drawn. A padding larger than the view puts that point outside
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Deserialize)]
+pub struct CameraPadding {
+    pub top: f64,
+    pub left: f64,
+    pub bottom: f64,
+    pub right: f64,
+}
+
+impl CameraPadding {
+    /// A padding of four numbers, one that is not a number taken as none.
+    pub fn new(top: f64, left: f64, bottom: f64, right: f64) -> CameraPadding {
+        let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
+        CameraPadding { top: finite(top), left: finite(left), bottom: finite(bottom), right: finite(right) }
+    }
+
+    /// Where the point the camera looks at is drawn from the middle of the view, points, x right and y down.
+    pub fn center_offset(&self) -> [f64; 2] {
+        [(self.left - self.right) * 0.5, (self.top - self.bottom) * 0.5]
+    }
+
+    /// The padding a share of the way to another.
+    pub fn interpolated(&self, to: &CameraPadding, progress: f64) -> CameraPadding {
+        let mix = |from: f64, to: f64| from + (to - from) * progress;
+        CameraPadding { top: mix(self.top, to.top), left: mix(self.left, to.left), bottom: mix(self.bottom, to.bottom), right: mix(self.right, to.right) }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CameraRepr {
+    padding: CameraPadding,
     maximum_pitch: f64,
     minimum_pitch: f64,
     minimum_zoom: f64,
@@ -814,6 +849,7 @@ impl MapSettings {
                 globe_pan_inertia_stop_velocity: camera.globe_pan_inertia_stop_velocity,
                 globe_pan_inertia_max_initial_velocity: camera.globe_pan_inertia_max_initial_velocity,
             },
+            camera_padding: CameraPadding::new(camera.padding.top, camera.padding.left, camera.padding.bottom, camera.padding.right),
             gestures: GestureSettings {
                 tilt_gesture_sensitivity: camera.tilt_gesture_sensitivity,
                 rotation_gesture_sensitivity: camera.rotation_gesture_sensitivity,
@@ -1141,6 +1177,7 @@ mod tests {
             ("attribution.scrollPauseSeconds", "1"),
             ("attribution.attributionOverride", r#"{"credits":[{"text":"© A survey","zoomRange":{"lowerBound":2,"upperBound":9}}],"linkURL":null}"#),
             ("camera.highZoomPitchExtension", "0.2"),
+            ("camera.padding", r#"{"top":10,"left":0,"bottom":120,"right":0}"#),
             ("camera.highZoomPitchExtensionStartZoom", "14"),
             ("camera.highZoomPitchExtensionEndZoom", "16"),
             ("camera.extraHighZoomPitchExtension", "0.1"),

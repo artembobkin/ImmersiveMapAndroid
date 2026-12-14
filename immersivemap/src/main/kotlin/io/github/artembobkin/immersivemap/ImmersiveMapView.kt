@@ -284,6 +284,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** The camera to start at, kept until there is an engine to give it to. */
     private var pendingCamera: DoubleArray? = null
 
+    /** The padding the app's code gave the camera before there was an engine to take it. Render thread only. */
+    private var pendingPadding: ImmersiveMapCameraPadding? = null
+
     /** The settings every engine the view makes draws by. Render thread only. */
     private var style: ImmersiveMapSettings? = null
 
@@ -332,20 +335,29 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             ImmersiveMapCameraPosition(at[0], at[1], at[2], at[3].toFloat(), at[4].toFloat()),
             now.maximumAbsoluteBearing.toFloat(), now.minimumPitch.toFloat(), now.maximumPitch.toFloat(),
             now.isSpherical, now.metersPerPoint, now.globeRadiusScale,
+            ImmersiveMapCameraPadding(now.padding[0], now.padding[1], now.padding[2], now.padding[3]),
         )
         main.post { controller.moved(snapshot) }
     }
 
     /** Puts the camera at a position at once: a flight ends unlanded. */
-    internal fun jump(position: ImmersiveMapCameraPosition) =
+    internal fun jump(position: ImmersiveMapCameraPosition, padding: ImmersiveMapCameraPadding? = null) {
+        if (padding != null) {
+            render.post {
+                val engine = engine
+                if (engine == null) pendingPadding = padding else engine.setCameraPadding(padding.top, padding.left, padding.bottom, padding.right)
+            }
+        }
         setCameraPosition(position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble())
+    }
 
-    /** Flies the camera to a position. With no engine yet the map starts there. */
-    internal fun fly(position: ImmersiveMapCameraPosition, options: ImmersiveMapCameraFlightOptions, completion: ((Boolean) -> Unit)?) {
+    /** Flies the camera to a position, and its padding to another with it. With no engine yet the map starts there. */
+    internal fun fly(position: ImmersiveMapCameraPosition, padding: ImmersiveMapCameraPadding?, options: ImmersiveMapCameraFlightOptions, completion: ((Boolean) -> Unit)?) {
         val now = System.nanoTime() / NANOS_PER_SECOND
         render.post {
             endFlight(landed = false)
             val engine = engine
+            val seconds = options.duration.inWholeMilliseconds / 1000.0
             val flies = engine?.flyTo(
                 position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble(),
                 options.duration.inWholeMilliseconds / 1000.0,
@@ -360,10 +372,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 },
                 now,
             )
+            // After the flight, which stops what flew before it. A flight to where the camera is, with another padding, moves the picture alone.
+            val pads = padding != null && engine?.flyCameraPadding(padding.top, padding.left, padding.bottom, padding.right, seconds, now) == true
+            if (engine == null && padding != null) pendingPadding = padding
             flightCompletion = completion
             if (engine == null) pendingCamera = doubleArrayOf(position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble())
             // The camera is there already, or will start there.
-            if (flies != true) endFlight(landed = true)
+            if (flies != true && !pads) endFlight(landed = true)
         }
         requestFrame()
     }
@@ -747,6 +762,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         pendingCamera?.let { camera ->
             made.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
             pendingCamera = null
+        }
+        pendingPadding?.let { padding ->
+            made.setCameraPadding(padding.top, padding.left, padding.bottom, padding.right)
+            pendingPadding = null
         }
         // A new engine has the file's labels: it takes what the app's code set over them.
         if (labelsEnabled != null || labelLanguage != null) made.setLabels(labelsEnabled, labelLanguage)

@@ -254,6 +254,8 @@ pub struct CameraSnapshot {
     pub meters_per_point: Option<f64>,
     /// The globe's size on the screen, which the scale of the ground goes by.
     pub globe_radius_scale: f64,
+    /// The camera's padding as the frame draws it, points from the view's top, left, bottom and right.
+    pub padding: Vec<f64>,
 }
 
 /// Metres of ground a point of a view `view_height` points high spans at
@@ -691,6 +693,18 @@ impl ImmersiveMapEngine {
         })
     }
 
+    /// Puts the camera's padding at once: points left out of the view at
+    /// its top, left, bottom and right when the camera centres.
+    pub fn set_camera_padding(&self, top: f64, left: f64, bottom: f64, right: f64) {
+        self.engine().set_camera_padding(map_renderer::settings::CameraPadding::new(top, left, bottom, right));
+    }
+
+    /// Eases the camera's padding to another over `duration` seconds from
+    /// `now`, beside a flight started just before it. True while it eases.
+    pub fn fly_camera_padding(&self, top: f64, left: f64, bottom: f64, right: f64, duration: f64, now: f64) -> bool {
+        self.engine().fly_camera_padding(map_renderer::settings::CameraPadding::new(top, left, bottom, right), duration, now)
+    }
+
     /// Whether the camera is in a flight.
     pub fn is_flying(&self) -> bool {
         self.engine().is_flying()
@@ -769,6 +783,7 @@ impl ImmersiveMapEngine {
             is_spherical: snapshot.is_spherical,
             meters_per_point: snapshot.meters_per_point,
             globe_radius_scale: snapshot.globe_radius_scale,
+            padding: vec![snapshot.padding.top, snapshot.padding.left, snapshot.padding.bottom, snapshot.padding.right],
         }
     }
 

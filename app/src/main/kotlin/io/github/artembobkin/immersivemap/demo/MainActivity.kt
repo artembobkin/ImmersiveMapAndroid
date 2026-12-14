@@ -85,6 +85,7 @@ class MainActivity : ComponentActivity() {
             var fxaa by remember { mutableStateOf(false) }
             var notices by remember { mutableStateOf(false) }
             var controls by remember { mutableStateOf(false) }
+            var sheet by remember { mutableStateOf(false) }
             val screen = LocalConfiguration.current
             val pins = remember { ImmersiveMapPinsController() }
             var pinned by remember { mutableStateOf(false) }
@@ -142,7 +143,7 @@ class MainActivity : ComponentActivity() {
                     FilledTonalButton(onClick = { map.setCameraPosition(48.0, 10.0, 2.0) }) { Text("Globe") }
                     // Up over the Earth and down to the Eiffel Tower.
                     FilledTonalButton(onClick = {
-                        camera.fly(ImmersiveMapCameraPosition(48.8584, 2.2945, zoom = 15.5, bearing = -0.5f, pitch = 1.0f), ImmersiveMapCameraFlightOptions(4.seconds, altitudeStyle = ImmersiveMapCameraFlightAltitudeStyle.OVERVIEW_FIRST))
+                        camera.fly(ImmersiveMapCameraPosition(48.8584, 2.2945, zoom = 15.5, bearing = -0.5f, pitch = 1.0f), options = ImmersiveMapCameraFlightOptions(4.seconds, altitudeStyle = ImmersiveMapCameraFlightAltitudeStyle.OVERVIEW_FIRST))
                     }) { Text("Fly to Paris") }
                     // Along the Seine from the tower to the cathedral, the river's course up the screen.
                     FilledTonalButton(onClick = {
@@ -160,8 +161,14 @@ class MainActivity : ComponentActivity() {
                             GeoCoordinate(40.700, -74.020), GeoCoordinate(40.880, -73.907),
                             screen.screenWidthDp.toDouble(), screen.screenHeightDp.toDouble(),
                             ImmersiveMapCameraPadding(top = 40.0, bottom = 96.0), globeRadiusScale = scale,
-                        )?.let(camera::fly)
+                        )?.let { camera.fly(it) }
                     }) { Text("Fit") }
+                    // A sheet over the bottom third of the map: the camera's centre eases up to the middle of what is left.
+                    FilledTonalButton(onClick = {
+                        val position = camera.currentCameraPosition() ?: return@FilledTonalButton
+                        sheet = !sheet
+                        camera.fly(position, ImmersiveMapCameraPadding(bottom = if (sheet) screen.screenHeightDp / 3.0 else 0.0))
+                    }) { Text(if (sheet) "No sheet" else "Sheet") }
                     FilledTonalButton(onClick = { controls = !controls }) { Text(if (controls) "No controls" else "Controls") }
                     FilledTonalButton(onClick = { night = !night }) { Text(if (night) "Day" else "Night") }
                     FilledTonalButton(onClick = { smooth = !smooth }) { Text(if (smooth) "Sharp" else "Smooth") }

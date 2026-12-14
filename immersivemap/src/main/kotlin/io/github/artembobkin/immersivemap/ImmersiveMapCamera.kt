@@ -112,9 +112,11 @@ data class ImmersiveMapCameraPosition(
 }
 
 /**
- * The part of the map's view a fit leaves out, dp from its edges: what a
- * sheet, a bar or a panel of the app covers
- * ([ImmersiveMapCameraPosition.fitting]).
+ * The part of the map's view the camera leaves out when it centres, dp
+ * from its edges: what a sheet, a bar or a panel of the app covers. The
+ * point the camera looks at is drawn at the middle of what is left
+ * ([ImmersiveMapSettings.cameraPadding]), and a fit keeps within it
+ * ([ImmersiveMapCameraPosition.fitting]). The whole view is still drawn.
  */
 data class ImmersiveMapCameraPadding(val top: Double = 0.0, val left: Double = 0.0, val bottom: Double = 0.0, val right: Double = 0.0) {
     internal fun insetWidth(width: Double) = max(width - left - right, 0.0)
@@ -150,6 +152,8 @@ data class ImmersiveMapCameraSnapshot(
     val metersPerDp: Double?,
     /** The globe's size on the screen, which [ImmersiveMapCameraPosition.fitting] asks for. */
     val globeRadiusScale: Double,
+    /** The camera's padding as the frame drew it: through a flight, the padding of the moment. */
+    val padding: ImmersiveMapCameraPadding = ImmersiveMapCameraPadding.zero,
 ) {
     /** A position with its bearing and its pitch held to what the camera may take. */
     fun clampedPosition(position: ImmersiveMapCameraPosition): ImmersiveMapCameraPosition {
@@ -284,19 +288,31 @@ class ImmersiveMapCameraController {
     /** What the map's own camera controls hear the camera by, beside the app's callback. Main thread. */
     internal var controlsListener: ((ImmersiveMapCameraSnapshot) -> Unit)? = null
 
-    /** Puts the camera at a position at once. */
-    fun jump(position: ImmersiveMapCameraPosition) {
+    /**
+     * Puts the camera at a position at once. [padding] sets the camera's
+     * padding with it, and null leaves the padding as it is.
+     */
+    fun jump(position: ImmersiveMapCameraPosition, padding: ImmersiveMapCameraPadding? = null) {
         this.position = position
-        command { it.jump(position) }
+        command { it.jump(position, padding) }
     }
 
     /**
-     * Flies the camera to a position. [completion] is called once, on the
-     * main thread: with true when the flight landed, with false when
-     * another camera command, [cancelFlight] or the user's finger ended it.
+     * Flies the camera to a position. [padding] is the camera's padding
+     * the flight ends with, eased to on the flight's own curve, and null
+     * leaves the padding as it is. A flight to the position the camera
+     * already has, with another padding, moves the picture alone: a sheet
+     * coming up over the map. [completion] is called once, on the main
+     * thread: with true when the flight landed, with false when another
+     * camera command, [cancelFlight] or the user's finger ended it, in
+     * which case the padding stays where the flight left it.
      */
-    fun fly(position: ImmersiveMapCameraPosition, options: ImmersiveMapCameraFlightOptions = ImmersiveMapCameraFlightOptions.default, completion: ((landed: Boolean) -> Unit)? = null) =
-        command { it.fly(position, options, completion) }
+    fun fly(
+        position: ImmersiveMapCameraPosition,
+        padding: ImmersiveMapCameraPadding? = null,
+        options: ImmersiveMapCameraFlightOptions = ImmersiveMapCameraFlightOptions.default,
+        completion: ((landed: Boolean) -> Unit)? = null,
+    ) = command { it.fly(position, padding, options, completion) }
 
     /** Ends the flight where the camera is. */
     fun cancelFlight() = command { it.cancelFlight() }

@@ -119,6 +119,23 @@ class ImmersiveMapSettings private constructor(
     fun pitchRange(minimum: Float? = null, maximum: Float? = null) =
         changed("camera.minimumPitch" to minimum?.json(), "camera.maximumPitch" to maximum?.json())
 
+    /**
+     * Moves the point the camera looks at off the middle of the view: it
+     * is the middle of the view inset by [padding], in dp. The globe's
+     * centre and the flat map's target sit there, and the gestures turn,
+     * tilt and zoom about it. The whole view is still drawn. For a map
+     * under a sheet, give the sheet's height as the bottom. A padding
+     * larger than the view puts the centre outside it, which shows the
+     * planet rising from an edge.
+     *
+     * A change here is taken at once. To ease it, fly the camera
+     * ([ImmersiveMapCameraController.fly]). A padding the controller has
+     * set stays until this one changes.
+     */
+    fun cameraPadding(padding: ImmersiveMapCameraPadding) = changed(
+        "camera.padding" to JSONObject().put("top", padding.top).put("left", padding.left).put("bottom", padding.bottom).put("right", padding.right).toString(),
+    )
+
     /** The part of the Earth the camera stays over, or the whole of it with null. */
     fun cameraBounds(bounds: ImmersiveMapCameraBounds?) = changed("camera.bounds" to (bounds?.json() ?: NULL))
 

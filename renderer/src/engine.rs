@@ -62,7 +62,7 @@ use crate::labels::surface::SurfaceLabelSubsystem;
 use crate::scene::{SceneSettings, frame_clear_color};
 use crate::shadow_pass::{GroundShadowMaskSubsystem, ShadowTargets};
 use crate::shadows::{ShadowInput, ShadowWindows};
-use crate::settings::{AttributionSettings, GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings};
+use crate::settings::{CameraPadding, AttributionSettings, GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings};
 use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
 use crate::screen::{ProjectionBasis, ScreenProjection};
@@ -414,6 +414,11 @@ pub struct MapEngine {
     path_follow: PathFollow,
     /// Where a flight the app asked for lands, to the last bit: the flight's own last step is near it.
     flight_landing: Option<CameraState>,
+    /// The camera's padding as the settings last gave it, as the frames
+    /// draw it, and its own flight from one to another.
+    declared_padding: CameraPadding,
+    camera_padding: CameraPadding,
+    padding_flight: Option<PaddingFlight>,
     /// How the last frame laid the Earth on the screen: what a tap is answered by.
     projection: Option<ScreenProjection>,
     /// The places the host keeps views of its own over, worked out once for the projection.
@@ -473,6 +478,17 @@ pub struct CameraSnapshot {
     pub meters_per_point: Option<f64>,
     /// The globe's size on the screen, which the scale of the ground goes by (the style file's `presentation.globeRadiusScale`).
     pub globe_radius_scale: f64,
+    /// The camera's padding as the frame draws it: through a flight, the padding of the moment.
+    pub padding: CameraPadding,
+}
+
+/// The camera's padding on its way from one to another.
+#[derive(Debug, Clone, Copy)]
+struct PaddingFlight {
+    start: CameraPadding,
+    target: CameraPadding,
+    start_time: f64,
+    duration: f64,
 }
 
 /// The pitch change of a vertical tilt drag of `translation_y` points in a
@@ -644,6 +660,9 @@ impl MapEngine {
             flight: CameraFlightAnimator::default(),
             path_follow: PathFollow::default(),
             flight_landing: None,
+            declared_padding: settings.camera_padding,
+            camera_padding: settings.camera_padding,
+            padding_flight: None,
             projection: None,
             annotations: Vec::new(),
             pan_inertia: PanInertia::new(PanInertiaConfiguration::from_settings(&settings.camera)),
@@ -770,6 +789,7 @@ impl MapEngine {
             is_spherical,
             meters_per_point: (metres > 0.0 && metres.is_finite()).then_some(metres),
             globe_radius_scale: self.settings.presentation.globe_radius_scale,
+            padding: self.camera_padding,
         }
     }
 
@@ -792,6 +812,12 @@ impl MapEngine {
         self.pan_inertia.update_configuration(PanInertiaConfiguration::from_settings(&settings.camera));
         self.camera_settings = settings.camera;
         self.gestures = settings.gestures;
+        // The settings' padding is taken when it changes, and not with every other setting:
+        // one the host's code has flown to since would be undone.
+        if settings.camera_padding != self.declared_padding {
+            self.declared_padding = settings.camera_padding;
+            self.set_camera_padding(settings.camera_padding);
+        }
         self.render_loop = settings.render_loop;
         self.flat_tiles.set_ground_flattening(settings.ground_flattening.clone());
         if let Err(error) = self.output.set_fxaa(settings.fxaa_enabled) {
@@ -1191,6 +1217,7 @@ impl MapEngine {
             transition_after: self.transition(),
             globe_radius_scale: self.settings.presentation.globe_radius_scale,
             anchor_factor: self.motion.zoom_anchor_factor,
+            center_offset: self.camera_padding.center_offset(),
         });
         self.camera.set_center_world_mercator(center);
     }
@@ -1250,6 +1277,36 @@ impl MapEngine {
         Ok(flies)
     }
 
+    /// The camera's padding as the frames draw it: the settings' own, or
+    /// the one the host's code last set or flew to, a flight's of the moment.
+    pub fn camera_padding(&self) -> CameraPadding {
+        self.camera_padding
+    }
+
+    /// Puts the camera's padding at once. A flight of the padding ends.
+    pub fn set_camera_padding(&mut self, padding: CameraPadding) {
+        self.padding_flight = None;
+        self.camera_padding = padding;
+    }
+
+    /// Eases the camera's padding to another over `duration` seconds from
+    /// `now`, on the curve a flight of the camera eases by, so the two
+    /// started together move as one. Call it after `fly_to`, which stops
+    /// what flew before. False when the padding is there already, and one
+    /// of no duration is taken at once.
+    pub fn fly_camera_padding(&mut self, padding: CameraPadding, duration: f64, now: f64) -> bool {
+        self.padding_flight = None;
+        if padding == self.camera_padding {
+            return false;
+        }
+        if duration.is_nan() || duration <= 0.0 {
+            self.camera_padding = padding;
+            return false;
+        }
+        self.padding_flight = Some(PaddingFlight { start: self.camera_padding, target: padding, start_time: now, duration });
+        true
+    }
+
     /// Travels the camera along `path`, latitudes and longitudes in
     /// degrees joined by great circles, over `duration` seconds from
     /// `now`, in seconds on the clock `advance_animations` is given
@@ -1278,7 +1335,7 @@ impl MapEngine {
 
     /// Whether the camera is in a flight: one that is no longer has landed, or was stopped.
     pub fn is_flying(&self) -> bool {
-        self.flight.is_active()
+        self.flight.is_active() || self.padding_flight.is_some()
     }
 
     /// Moves the camera's animations to `now`, in seconds on the clock
@@ -1337,6 +1394,16 @@ impl MapEngine {
             self.animated_zoom.snap();
             goes_on |= !step.did_finish;
         }
+        if let Some(flight) = self.padding_flight {
+            let progress = ((now - flight.start_time) / flight.duration).clamp(0.0, 1.0);
+            self.camera_padding = flight.start.interpolated(&flight.target, map_camera::flight::ease_in_out_cubic(progress));
+            if progress >= 1.0 {
+                self.camera_padding = flight.target;
+                self.padding_flight = None;
+            } else {
+                goes_on = true;
+            }
+        }
         goes_on |= self.advance_pulls(now);
         goes_on
     }
@@ -1377,6 +1444,8 @@ impl MapEngine {
 
     /// Stops the camera's animations where they are: a gesture takes the camera.
     pub fn cancel_animations(&mut self) {
+        // The padding stays where its flight left it.
+        self.padding_flight = None;
         self.path_follow.cancel();
         self.flight.cancel();
         self.flight_landing = None;
@@ -1508,9 +1577,14 @@ impl MapEngine {
         Ok(self.draw_frame()?.0)
     }
 
+    /// Where the camera's padding puts the point it looks at from the middle of the drawable.
+    fn center_offset_ndc(&self) -> [f64; 2] {
+        map_camera::CameraFrame::center_offset_ndc(self.camera_padding.center_offset(), self.width as f64, self.height as f64, self.pixels_per_point)
+    }
+
     /// Draws a frame, and says whether the window took it.
     fn draw_frame(&mut self) -> Result<(FrameStats, bool), EngineError> {
-        let input = ViewInput { camera_state: self.camera.camera_state(), planning_zoom: self.camera.planning_zoom(), draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights: None };
+        let input = ViewInput { camera_state: self.camera.camera_state(), planning_zoom: self.camera.planning_zoom(), draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights: None, center_offset_ndc: self.center_offset_ndc() };
         let Some(view) = self.view.resolve(&self.settings, &input) else { return Ok((FrameStats::default(), true)) };
         let mut stats = FrameStats { tiles: view.content.targets.len(), target_zoom: view.target_zoom, coverage_version: view.content.coverage_version, spherical: view.presentation.surface_mode == map_camera::SurfaceMode::Spherical, ..FrameStats::default() };
         // The GPU's far plane is far past the CPU's, which the coverage is cut by.

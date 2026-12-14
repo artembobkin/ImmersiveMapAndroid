@@ -1796,3 +1796,52 @@ fn the_tile_grid_takes_its_font_from_the_host_of_a_map_without_the_baked_atlases
     let stats = validated_frame(&mut engine);
     assert!(stats.grid_tiles > 0 && stats.grid_glyphs == 0 && !engine.tile_grid_wants_font() && !engine.is_loading(), "{stats:?}");
 }
+
+#[test]
+fn a_camera_padding_draws_the_centre_off_the_middle() {
+    use map_renderer::settings::CameraPadding;
+    let Some(mut engine) = engine() else { return };
+    engine.set_camera_position(55.75, 37.62, 12.0, 0.3, 0.5).expect("the city");
+    let centred = validated_frame(&mut engine).coverage_version;
+    let middle = engine.point_for(55.75, 37.62).expect("the centre");
+    assert!((middle[0] - 540.0).abs() < 0.5 && (middle[1] - 960.0).abs() < 0.5, "{middle:?}");
+    // A sheet over the bottom 400 points: the centre rises 200.
+    engine.set_camera_padding(CameraPadding::new(0.0, 0.0, 400.0, 0.0));
+    // The camera stands where it stood, and the tiles are planned for what the shift brought into view.
+    assert_ne!(validated_frame(&mut engine).coverage_version, centred);
+    let raised = engine.point_for(55.75, 37.62).expect("the centre");
+    assert!((raised[0] - 540.0).abs() < 0.5 && (raised[1] - 760.0).abs() < 0.5, "{raised:?}");
+    assert_eq!(engine.camera_snapshot().padding, CameraPadding::new(0.0, 0.0, 400.0, 0.0));
+    // The place under a point and the point of a place answer each other, off centre too.
+    let place = engine.coordinate_at(300.0, 500.0).expect("a place");
+    let back = engine.point_for(place[0], place[1]).expect("its point");
+    assert!((back[0] - 300.0).abs() < 0.5 && (back[1] - 500.0).abs() < 0.5, "{back:?}");
+    // A pinch about the padded centre leaves the camera over its place.
+    let before = engine.camera_position();
+    engine.zoom_about(2.0, 540.0, 760.0);
+    let after = engine.camera_position();
+    assert!((after[0] - before[0]).abs() < 1e-9 && (after[1] - before[1]).abs() < 1e-9 && after[2] > before[2]);
+    // The padding flies on the flight's curve, and ends where it was sent.
+    assert!(engine.fly_camera_padding(CameraPadding::default(), 2.0, 100.0));
+    assert!(engine.is_flying() && engine.advance_animations(101.0));
+    assert_eq!(engine.camera_padding(), CameraPadding::new(0.0, 0.0, 200.0, 0.0), "half the way at half the time");
+    assert!(!engine.advance_animations(102.5) && !engine.is_flying());
+    assert_eq!(engine.camera_padding(), CameraPadding::default());
+    // A tilted map with its centre lowered shows more of its sky, the horizon where the ground ends.
+    engine.set_camera_position(55.752, 37.618, 15.0, 0.4, 1.2).expect("the city");
+    engine.set_camera_padding(CameraPadding::default());
+    frame_with_tiles(&mut engine);
+    keep_frame(&engine.read_pixels().expect("offscreen"), 1080, 1920, "padding-tilted-none");
+    engine.set_camera_padding(CameraPadding::new(700.0, 0.0, 0.0, 0.0));
+    frame_with_tiles(&mut engine);
+    validated_frame(&mut engine);
+    keep_frame(&engine.read_pixels().expect("offscreen"), 1080, 1920, "padding-tilted");
+    // On the globe the planet's centre moves with it, and the frame is valid.
+    engine.set_camera_position(20.0, 30.0, 2.0, 0.0, 0.0).expect("the globe");
+    engine.set_camera_padding(CameraPadding::new(600.0, 0.0, 0.0, 0.0));
+    frame_with_tiles(&mut engine);
+    validated_frame(&mut engine);
+    let lowered = engine.point_for(20.0, 30.0).expect("the centre");
+    assert!((lowered[1] - 1260.0).abs() < 0.5, "{lowered:?}");
+    keep_frame(&engine.read_pixels().expect("offscreen"), 1080, 1920, "padding-globe");
+}

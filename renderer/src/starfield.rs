@@ -315,6 +315,9 @@ impl RenderSubsystem for StarfieldSubsystem {
         let starfield = &self.settings.starfield;
         let aspect = f64::from(context.draw_width) / f64::from(context.draw_height.max(1));
         let projection = matrix::perspective(std::f64::consts::FRAC_PI_4, aspect, starfield.near, starfield.far);
+        // The stars have a projection of their own: a camera padding shifts it as it shifts the planet's.
+        let offset = context.view.camera.center_offset_ndc;
+        let projection = if offset == [0.0, 0.0] { projection } else { matrix::multiply(&map_camera::CameraFrame::center_shift(offset), &projection) };
         let stars_matrix = matrix::multiply(&projection, &context.view.camera.view);
         let globe = &context.view.presentation.globe;
         let rotation = rotation_matrix(globe.pan_y * map_geo::projection::max_mercator_latitude(), globe.pan_x * std::f64::consts::PI);
