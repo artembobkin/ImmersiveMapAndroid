@@ -596,6 +596,82 @@ mod tests {
         assert_eq!(read(&[change("pins.shape", picture)]).shape.kind, PinShapeKind::Picture);
     }
 
+    /// The settings the Kotlin modifiers write, each with a value of its kind: the file holds every one of them.
+    #[test]
+    fn the_file_holds_every_setting_a_modifier_writes() {
+        let curve = r#"{"3":0.5,"9":1}"#;
+        let rgb = r#"{"3":[0.1,0.2,0.3]}"#;
+        let rgba = r#"{"3":[0.1,0.2,0.3,1]}"#;
+        let paths: &[(&str, &str)] = &[
+            ("camera.highZoomPitchExtension", "0.2"),
+            ("camera.highZoomPitchExtensionStartZoom", "14"),
+            ("camera.highZoomPitchExtensionEndZoom", "16"),
+            ("camera.extraHighZoomPitchExtension", "0.1"),
+            ("camera.extraHighZoomPitchExtensionStartZoom", "17"),
+            ("camera.extraHighZoomPitchExtensionEndZoom", "18"),
+            ("camera.gesturePanTranslationScale", "1.5"),
+            ("camera.worldPanSensitivity", "1.5"),
+            ("camera.worldPanSpeed", "1.5"),
+            ("camera.pinchZoomFactor", "1.5"),
+            ("camera.pinchZoomVelocityFactor", "0.5"),
+            ("camera.pinchZoomVelocityLimit", "3"),
+            ("camera.globePanInertiaEnabled", "false"),
+            ("camera.globePanInertiaHalfLife", "0.4"),
+            ("camera.globePanInertiaActivationVelocity", "90"),
+            ("camera.globePanInertiaStopVelocity", "9"),
+            ("camera.globePanInertiaMaxInitialVelocity", "900"),
+            ("presentation.automaticTransitionStartZoom", "5"),
+            ("presentation.automaticTransitionSpan", "1.5"),
+            ("presentation.globeRadiusScale", "1.2"),
+            ("labels.base.gridCellSizePoints", "48"),
+            ("labels.base.fadeInSeconds", "0.3"),
+            ("labels.base.fadeOutSeconds", "0.2"),
+            ("labels.base.collisionSpacingPoints", "3"),
+            ("labels.base.perspectiveMinimumScale", "0.6"),
+            ("labels.base.localDetailMaximumDistanceMeters", "900"),
+            ("labels.road.maxGlyphTurnRadians", "0.5"),
+            ("labels.road.hidesBehindBuildingsFromZoom", "16"),
+            ("scene.space.clearColor", rgba),
+            ("scene.starfield.starCount", "500"),
+            ("scene.starfield.sizeMin", "1"),
+            ("scene.starfield.sizeMax", "3"),
+            ("scene.starfield.brightnessMin", "0.2"),
+            ("scene.starfield.brightnessMax", "0.9"),
+            ("scene.starfield.near", "2"),
+            ("scene.starfield.far", "9"),
+            ("scene.starfield.radiusScale", "3"),
+            ("scene.light.direction", "[0.3,0.4,0.8]"),
+            ("scene.atmosphere.color", rgb),
+            ("scene.atmosphere.intensity", curve),
+            ("scene.atmosphere.thickness", curve),
+            ("scene.atmosphere.sunInfluence", curve),
+            ("scene.fog.skyColor", rgb),
+            ("scene.fog.horizonColor", rgb),
+            ("scene.groundFog.densityPerKilometer", curve),
+            ("scene.groundFog.heightMeters", curve),
+            ("scene.groundFog.startDistanceMeters", curve),
+            ("scene.groundFog.startSoftnessMeters", curve),
+            ("scene.groundFog.color", rgb),
+            ("scene.groundFog.maximumOpacity", curve),
+            ("scene.groundFog.heightsFromSeaLevel", "true"),
+            ("scene.groundFog.baseAltitudeMeters", "120"),
+            ("scene.globeLight.strength", curve),
+            ("scene.globeLight.terminatorSoftness", curve),
+            ("scene.globeLight.nightColor", rgb),
+        ];
+        let day = map_style_file::presets::DAY_FILE;
+        for (path, value) in paths {
+            let file = style_file_with(day, &[change(path, value)]).unwrap_or_else(|error| panic!("{path}: {error}"));
+            MapSettings::from_style_file(&file, "en").unwrap_or_else(|error| panic!("{path} read back: {error}"));
+        }
+        let all: Vec<_> = paths.iter().map(|(path, value)| change(path, value)).collect();
+        let settings = MapSettings::from_style_file(&style_file_with(day, &all).expect("all at once"), "en").expect("read back");
+        assert_eq!(settings.scene.starfield.star_count, 500);
+        assert_eq!(settings.scene.light.direction, [0.3, 0.4, 0.8]);
+        assert_eq!(settings.label_base.fade_in_seconds, 0.3);
+        assert!(settings.scene.ground_fog.heights_from_sea_level);
+    }
+
     #[test]
     fn a_change_the_file_cannot_hold_is_refused() {
         let day = map_style_file::presets::DAY_FILE;

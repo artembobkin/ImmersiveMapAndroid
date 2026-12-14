@@ -26,6 +26,7 @@ This is the start of the port. What works:
 - The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
 - The camera from the app's code, as the Swift engine's `ImmersiveMapCameraController`: `jump`, `fly` along the great circle or the plane's line, straight or up over the Earth first, with a completion that says whether it landed, `cancelFlight`, where the camera stands now and a callback when it moves or the user takes it, and the coordinate under a point of the view and the point of a coordinate, on the plane, the globe and the unroll between them.
 - The selection, as the Swift engine's `ImmersiveMapSelectionController`: a tap on a pin selects it, a tap on the bare map lets go of it and is told to the app (`onMapBackgroundTap`), and the app selects and clears from code.
+- The style file's settings from code, as the Swift engine's modifiers patch them: the rest of the camera's (`cameraSettings`), how the globe gives way to the plane (`presentationSettings`), the labels' layout (`labelLayout`), the space and its stars (`spaceColor`, `starfield`), the light's direction (`sceneLight`), the atmosphere, the sky, the ground fog and the globe's night, each with its curves by the zoom.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 
 What is not there yet: the relief and its shadows, everything else the other ports draw.

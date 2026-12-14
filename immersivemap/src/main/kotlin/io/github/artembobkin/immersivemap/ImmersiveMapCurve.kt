@@ -49,6 +49,17 @@ class ImmersiveMapRGBCurve private constructor(internal val json: String) {
         this(curveJson(stops.map { (zoom, color) -> zoom to JSONArray(listOf(color.red, color.green, color.blue)) }, interpolation))
 }
 
+/** A colour with its opacity: red, green, blue and alpha, 0 to 1 each. */
+data class ImmersiveMapRGBA(val red: Double, val green: Double, val blue: Double, val alpha: Double = 1.0)
+
+/** A colour with its opacity by the camera's zoom (the Swift `ImmersiveMapRGBACurve`). */
+class ImmersiveMapRGBACurve private constructor(internal val json: String) {
+    constructor(value: ImmersiveMapRGBA) : this(0.0 to value)
+
+    constructor(vararg stops: Pair<Double, ImmersiveMapRGBA>, interpolation: ImmersiveMapCurveInterpolation = ImmersiveMapCurveInterpolation.Smooth) :
+        this(curveJson(stops.map { (zoom, color) -> zoom to JSONArray(listOf(color.red, color.green, color.blue, color.alpha)) }, interpolation))
+}
+
 /** A curve as the style file's settings write it: its values by their zooms, and how it runs where that is not smoothly. */
 private fun curveJson(stops: List<Pair<Double, Any>>, interpolation: ImmersiveMapCurveInterpolation): String {
     require(stops.isNotEmpty()) { "a curve has a stop" }

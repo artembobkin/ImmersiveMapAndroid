@@ -120,6 +120,54 @@ class ImmersiveMapSettings private constructor(
     /** How far the camera turns for a two-finger turn. */
     fun rotationGestureSensitivity(sensitivity: Float) = changed("camera.rotationGestureSensitivity" to sensitivity.json())
 
+    /**
+     * The rest of the camera's settings, as the style file's `camera`
+     * states them. Past [highZoomPitchExtensionStartZoom] the camera may
+     * tilt further than the pitch range, by up to [highZoomPitchExtension]
+     * radians at [highZoomPitchExtensionEndZoom], and so again by the
+     * extra extension. The pan and pinch factors scale what a gesture does,
+     * and the inertia is the globe's turn on after a fling: its half life
+     * in seconds, and the speeds, points a second, it starts from, stops at
+     * and never passes.
+     */
+    fun cameraSettings(
+        highZoomPitchExtension: Float? = null,
+        highZoomPitchExtensionStartZoom: Double? = null,
+        highZoomPitchExtensionEndZoom: Double? = null,
+        extraHighZoomPitchExtension: Float? = null,
+        extraHighZoomPitchExtensionStartZoom: Double? = null,
+        extraHighZoomPitchExtensionEndZoom: Double? = null,
+        gesturePanTranslationScale: Double? = null,
+        worldPanSensitivity: Double? = null,
+        worldPanSpeed: Double? = null,
+        pinchZoomFactor: Double? = null,
+        pinchZoomVelocityFactor: Double? = null,
+        pinchZoomVelocityLimit: Double? = null,
+        globePanInertiaEnabled: Boolean? = null,
+        globePanInertiaHalfLife: Double? = null,
+        globePanInertiaActivationVelocity: Double? = null,
+        globePanInertiaStopVelocity: Double? = null,
+        globePanInertiaMaxInitialVelocity: Double? = null,
+    ) = changed(
+        "camera.highZoomPitchExtension" to highZoomPitchExtension?.json(),
+        "camera.highZoomPitchExtensionStartZoom" to highZoomPitchExtensionStartZoom?.json(),
+        "camera.highZoomPitchExtensionEndZoom" to highZoomPitchExtensionEndZoom?.json(),
+        "camera.extraHighZoomPitchExtension" to extraHighZoomPitchExtension?.json(),
+        "camera.extraHighZoomPitchExtensionStartZoom" to extraHighZoomPitchExtensionStartZoom?.json(),
+        "camera.extraHighZoomPitchExtensionEndZoom" to extraHighZoomPitchExtensionEndZoom?.json(),
+        "camera.gesturePanTranslationScale" to gesturePanTranslationScale?.json(),
+        "camera.worldPanSensitivity" to worldPanSensitivity?.json(),
+        "camera.worldPanSpeed" to worldPanSpeed?.json(),
+        "camera.pinchZoomFactor" to pinchZoomFactor?.json(),
+        "camera.pinchZoomVelocityFactor" to pinchZoomVelocityFactor?.json(),
+        "camera.pinchZoomVelocityLimit" to pinchZoomVelocityLimit?.json(),
+        "camera.globePanInertiaEnabled" to globePanInertiaEnabled?.json(),
+        "camera.globePanInertiaHalfLife" to globePanInertiaHalfLife?.json(),
+        "camera.globePanInertiaActivationVelocity" to globePanInertiaActivationVelocity?.json(),
+        "camera.globePanInertiaStopVelocity" to globePanInertiaStopVelocity?.json(),
+        "camera.globePanInertiaMaxInitialVelocity" to globePanInertiaMaxInitialVelocity?.json(),
+    )
+
     // The globe.
 
     /**
@@ -129,6 +177,29 @@ class ImmersiveMapSettings private constructor(
      */
     fun globe(isEnabled: Boolean = true, airHandoverStart: Float? = null, airHandoverEnd: Float? = null) = changed(
         "presentation.isGlobeEnabled" to isEnabled.json(),
+        "presentation.airHandoverStart" to airHandoverStart?.json(),
+        "presentation.airHandoverEnd" to airHandoverEnd?.json(),
+    )
+
+    /**
+     * How the globe gives way to the plane (the style file's
+     * `presentation`): the unroll starts at
+     * [automaticTransitionStartZoom] and takes [automaticTransitionSpan]
+     * levels of zoom, and [globeRadiusScale] is the globe's size on the
+     * screen. The rest is [globe]'s.
+     */
+    fun presentationSettings(
+        automaticTransitionStartZoom: Double? = null,
+        automaticTransitionSpan: Double? = null,
+        globeRadiusScale: Double? = null,
+        isGlobeEnabled: Boolean? = null,
+        airHandoverStart: Float? = null,
+        airHandoverEnd: Float? = null,
+    ) = changed(
+        "presentation.automaticTransitionStartZoom" to automaticTransitionStartZoom?.json(),
+        "presentation.automaticTransitionSpan" to automaticTransitionSpan?.json(),
+        "presentation.globeRadiusScale" to globeRadiusScale?.json(),
+        "presentation.isGlobeEnabled" to isGlobeEnabled?.json(),
         "presentation.airHandoverStart" to airHandoverStart?.json(),
         "presentation.airHandoverEnd" to airHandoverEnd?.json(),
     )
@@ -179,26 +250,157 @@ class ImmersiveMapSettings private constructor(
         "labels.fallbackPolicy" to fallbackPolicy?.key?.json(),
     )
 
+    /**
+     * How the labels are laid out and shown (the style file's
+     * `labels.base` and `labels.road`): the cell of the grid they collide
+     * in and the room kept between them, in points, the seconds one fades
+     * in and out in, how small a far label of a tilted map gets, and how
+     * far from the camera the local detail is kept, metres. A road's name
+     * is not written along a bend sharper than [maxGlyphTurnRadians] from
+     * letter to letter, and from [hidesBehindBuildingsFromZoom] the
+     * buildings hide the names behind them.
+     */
+    fun labelLayout(
+        gridCellSizePoints: Float? = null,
+        fadeInSeconds: Double? = null,
+        fadeOutSeconds: Double? = null,
+        collisionSpacingPoints: Float? = null,
+        perspectiveMinimumScale: Float? = null,
+        localDetailMaximumDistanceMeters: Float? = null,
+        maxGlyphTurnRadians: Float? = null,
+        hidesBehindBuildingsFromZoom: Double? = null,
+    ) = changed(
+        "labels.base.gridCellSizePoints" to gridCellSizePoints?.json(),
+        "labels.base.fadeInSeconds" to fadeInSeconds?.json(),
+        "labels.base.fadeOutSeconds" to fadeOutSeconds?.json(),
+        "labels.base.collisionSpacingPoints" to collisionSpacingPoints?.json(),
+        "labels.base.perspectiveMinimumScale" to perspectiveMinimumScale?.json(),
+        "labels.base.localDetailMaximumDistanceMeters" to localDetailMaximumDistanceMeters?.json(),
+        "labels.road.maxGlyphTurnRadians" to maxGlyphTurnRadians?.json(),
+        "labels.road.hidesBehindBuildingsFromZoom" to hidesBehindBuildingsFromZoom?.json(),
+    )
+
     // The scene.
+
+    /** The colour of the space behind the map, by the zoom. */
+    fun spaceColor(clearColor: ImmersiveMapRGBACurve) = changed("scene.space.clearColor" to clearColor.json)
+
+    /**
+     * The stars behind the globe: how many, their sizes in pixels and how
+     * bright they are, from the dimmest to the brightest, and the shell
+     * they stand in round the planet.
+     */
+    fun starfield(
+        starCount: Int? = null,
+        sizeMin: Float? = null,
+        sizeMax: Float? = null,
+        brightnessMin: Float? = null,
+        brightnessMax: Float? = null,
+        near: Float? = null,
+        far: Float? = null,
+        radiusScale: Float? = null,
+    ) = changed(
+        "scene.starfield.starCount" to starCount?.coerceAtLeast(0)?.json(),
+        "scene.starfield.sizeMin" to sizeMin?.json(),
+        "scene.starfield.sizeMax" to sizeMax?.json(),
+        "scene.starfield.brightnessMin" to brightnessMin?.json(),
+        "scene.starfield.brightnessMax" to brightnessMax?.json(),
+        "scene.starfield.near" to near?.json(),
+        "scene.starfield.far" to far?.json(),
+        "scene.starfield.radiusScale" to radiusScale?.json(),
+    )
+
+    /**
+     * Where the light of the plane comes from: the direction to the sun,
+     * x east, y north and z up. The buildings are shaded by it and cast
+     * their shadows away from it.
+     */
+    fun sceneLight(x: Float, y: Float, z: Float) = changed("scene.light.direction" to "[$x,$y,$z]")
 
     /** The globe's atmosphere: the halo around the planet and the glow on the surface toward the limb. */
     fun atmosphere(isEnabled: Boolean = true) = changed("scene.atmosphere.isEnabled" to isEnabled.json())
 
+    /**
+     * The atmosphere's look: its colour, how bright and how thick it is,
+     * and how much the sun's side of the planet has of it, each by the zoom.
+     */
+    fun atmosphereSettings(
+        isEnabled: Boolean? = null,
+        color: ImmersiveMapRGBCurve? = null,
+        intensity: ImmersiveMapZoomCurve? = null,
+        thickness: ImmersiveMapZoomCurve? = null,
+        sunInfluence: ImmersiveMapZoomCurve? = null,
+    ) = changed(
+        "scene.atmosphere.isEnabled" to isEnabled?.json(),
+        "scene.atmosphere.color" to color?.json,
+        "scene.atmosphere.intensity" to intensity?.json,
+        "scene.atmosphere.thickness" to thickness?.json,
+        "scene.atmosphere.sunInfluence" to sunInfluence?.json,
+    )
+
     /** The flat map's sky on or off. Off leaves the sky the clear colour. */
     fun fog(isEnabled: Boolean = true) = changed("scene.fog.isEnabled" to isEnabled.json())
 
-    /** The fog on the ground of the flat map. */
-    fun groundFog(isEnabled: Boolean = true, veilsBuildings: Boolean? = null, takesSkyColor: Boolean? = null) = changed(
-        "scene.groundFog.isEnabled" to isEnabled.json(),
-        "scene.groundFog.veilsBuildings" to veilsBuildings?.json(),
-        "scene.groundFog.takesSkyColor" to takesSkyColor?.json(),
+    /** The flat map's sky: its colour overhead and at the horizon, by the zoom. */
+    fun fogSettings(isEnabled: Boolean? = null, skyColor: ImmersiveMapRGBCurve? = null, horizonColor: ImmersiveMapRGBCurve? = null) = changed(
+        "scene.fog.isEnabled" to isEnabled?.json(),
+        "scene.fog.skyColor" to skyColor?.json,
+        "scene.fog.horizonColor" to horizonColor?.json,
     )
 
-    /** The sun on the globe on or off, and the place on the Earth it stands over. */
-    fun globeLight(isEnabled: Boolean = true, subsolarLatitudeDegrees: Float? = null, subsolarLongitudeDegrees: Float? = null) = changed(
+    /**
+     * The fog on the ground of the flat map: how dense it is a kilometre,
+     * how high it stands, how far from the camera it starts and over what
+     * distance it comes in, metres, and the most it hides, each by the
+     * zoom. Its colour is the sky's with [takesSkyColor], or [color].
+     * With [heightsFromSeaLevel] the heights are from sea level, the
+     * density stated at [baseAltitudeMeters].
+     */
+    fun groundFog(
+        isEnabled: Boolean = true,
+        densityPerKilometer: ImmersiveMapZoomCurve? = null,
+        heightMeters: ImmersiveMapZoomCurve? = null,
+        startDistanceMeters: ImmersiveMapZoomCurve? = null,
+        startSoftnessMeters: ImmersiveMapZoomCurve? = null,
+        color: ImmersiveMapRGBCurve? = null,
+        maximumOpacity: ImmersiveMapZoomCurve? = null,
+        veilsBuildings: Boolean? = null,
+        takesSkyColor: Boolean? = null,
+        heightsFromSeaLevel: Boolean? = null,
+        baseAltitudeMeters: Float? = null,
+    ) = changed(
+        "scene.groundFog.isEnabled" to isEnabled.json(),
+        "scene.groundFog.densityPerKilometer" to densityPerKilometer?.json,
+        "scene.groundFog.heightMeters" to heightMeters?.json,
+        "scene.groundFog.startDistanceMeters" to startDistanceMeters?.json,
+        "scene.groundFog.startSoftnessMeters" to startSoftnessMeters?.json,
+        "scene.groundFog.color" to color?.json,
+        "scene.groundFog.maximumOpacity" to maximumOpacity?.json,
+        "scene.groundFog.veilsBuildings" to veilsBuildings?.json(),
+        "scene.groundFog.takesSkyColor" to takesSkyColor?.json(),
+        "scene.groundFog.heightsFromSeaLevel" to heightsFromSeaLevel?.json(),
+        "scene.groundFog.baseAltitudeMeters" to baseAltitudeMeters?.json(),
+    )
+
+    /**
+     * The sun on the globe on or off, the place on the Earth it stands
+     * over, how dark the night side is, how soft the line between day and
+     * night, and the colour of the night, each by the zoom.
+     */
+    fun globeLight(
+        isEnabled: Boolean = true,
+        subsolarLatitudeDegrees: Float? = null,
+        subsolarLongitudeDegrees: Float? = null,
+        strength: ImmersiveMapZoomCurve? = null,
+        terminatorSoftness: ImmersiveMapZoomCurve? = null,
+        nightColor: ImmersiveMapRGBCurve? = null,
+    ) = changed(
         "scene.globeLight.isEnabled" to isEnabled.json(),
         "scene.globeLight.subsolarLatitudeDegrees" to subsolarLatitudeDegrees?.json(),
         "scene.globeLight.subsolarLongitudeDegrees" to subsolarLongitudeDegrees?.json(),
+        "scene.globeLight.strength" to strength?.json,
+        "scene.globeLight.terminatorSoftness" to terminatorSoftness?.json,
+        "scene.globeLight.nightColor" to nightColor?.json,
     )
 
     /**
