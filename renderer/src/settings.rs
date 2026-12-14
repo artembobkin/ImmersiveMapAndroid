@@ -230,6 +230,8 @@ pub struct MapSettings {
     pub tile_loading: TileLoadingSettings,
     /// The pins the app puts on the map: their size, shape and how they make room for each other.
     pub pins: PinSettings,
+    /// The grid of tiles an app's user picks tiles on (`tileGrid`), drawn when the app attaches one.
+    pub tile_grid: TileGridSettings,
 }
 
 /// How the far rings' ground, drawn from pictures of its tiles, reads them
@@ -347,6 +349,122 @@ pub struct PinSettings {
     pub spreads_apart: bool,
 }
 
+/// What a tile of the grid is labelled with (`tileGrid.labelFormat`), when the app gives no text of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TileGridLabelFormat {
+    /// `z/x/y`.
+    Zxy,
+    /// `x/y/z`.
+    Xyz,
+    Hidden,
+}
+
+/// The gesture that picks a tile of the grid (`tileGrid.selectionGesture`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TileGridSelectionGesture {
+    Tap,
+    /// The double tap, which then does not zoom the map.
+    DoubleTap,
+    /// The long press of a touch screen.
+    SecondaryTap,
+}
+
+/// How many tiles a tap leaves selected (`tileGrid.selectionMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TileGridSelectionMode {
+    Multiple,
+    /// A tap on another tile moves the selection to it.
+    Single,
+}
+
+/// The file's `tileGrid` (`TileGridSettings`). Sizes are points.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TileGridSettings {
+    /// The zooms whose tiles the grid shows, the first and the last.
+    pub zoom_range: (i32, i32),
+    /// The grid hides while a tile is narrower on screen than this.
+    pub minimum_tile_screen_points: f64,
+    /// The texts hide while a tile is narrower on screen than this.
+    pub label_minimum_tile_screen_points: f64,
+    /// The most tiles drawn in a frame, the nearest to where the camera looks first.
+    pub maximum_drawn_tiles: usize,
+    pub line_color: [f32; 4],
+    pub line_width_points: f32,
+    pub label_color: [f32; 4],
+    pub label_halo_color: [f32; 4],
+    pub label_halo_width_points: f32,
+    pub selected_fill_color: [f32; 4],
+    pub label_format: TileGridLabelFormat,
+    /// The widest and the tallest a text may be, as shares of its tile.
+    pub label_maximum_width_share: f32,
+    pub label_maximum_height_share: f32,
+    pub is_tap_selection_enabled: bool,
+    pub selection_gesture: TileGridSelectionGesture,
+    pub selection_mode: TileGridSelectionMode,
+    /// The most tiles a user's taps select, `None` for any number.
+    pub selection_limit: Option<u32>,
+    /// The bounds a tile has to overlap for a tap to select it: south, west, north, east, degrees.
+    pub selectable_bounds: Option<[f64; 4]>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TileGridBoundsRepr {
+    south_west: GeoCoordinateRepr,
+    north_east: GeoCoordinateRepr,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TileGridRepr {
+    zoom_range: [f64; 2],
+    minimum_tile_screen_points: f64,
+    label_minimum_tile_screen_points: f64,
+    maximum_drawn_tiles: f64,
+    line_color: [f32; 4],
+    line_width_points: f32,
+    label_color: [f32; 4],
+    label_halo_color: [f32; 4],
+    label_halo_width_points: f32,
+    selected_fill_color: [f32; 4],
+    label_format: TileGridLabelFormat,
+    label_maximum_width_share: f32,
+    label_maximum_height_share: f32,
+    is_tap_selection_enabled: bool,
+    selection_gesture: TileGridSelectionGesture,
+    selection_mode: TileGridSelectionMode,
+    selection_limit: Option<f64>,
+    selectable_bounds: Option<TileGridBoundsRepr>,
+}
+
+impl From<TileGridRepr> for TileGridSettings {
+    fn from(repr: TileGridRepr) -> TileGridSettings {
+        TileGridSettings {
+            zoom_range: (repr.zoom_range[0] as i32, repr.zoom_range[1] as i32),
+            minimum_tile_screen_points: repr.minimum_tile_screen_points,
+            label_minimum_tile_screen_points: repr.label_minimum_tile_screen_points,
+            maximum_drawn_tiles: repr.maximum_drawn_tiles.max(0.0) as usize,
+            line_color: repr.line_color,
+            line_width_points: repr.line_width_points,
+            label_color: repr.label_color,
+            label_halo_color: repr.label_halo_color,
+            label_halo_width_points: repr.label_halo_width_points,
+            selected_fill_color: repr.selected_fill_color,
+            label_format: repr.label_format,
+            label_maximum_width_share: repr.label_maximum_width_share,
+            label_maximum_height_share: repr.label_maximum_height_share,
+            is_tap_selection_enabled: repr.is_tap_selection_enabled,
+            selection_gesture: repr.selection_gesture,
+            selection_mode: repr.selection_mode,
+            selection_limit: repr.selection_limit.map(|limit| limit.max(0.0) as u32),
+            selectable_bounds: repr.selectable_bounds.map(|bounds| [bounds.south_west.latitude, bounds.south_west.longitude, bounds.north_east.latitude, bounds.north_east.longitude]),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SettingsRepr {
@@ -359,6 +477,7 @@ struct SettingsRepr {
     labels: LabelsRepr,
     scene: SceneSettings,
     pins: PinSettings,
+    tile_grid: TileGridRepr,
     attribution: AttributionRepr,
     controls: ControlsRepr,
 }
@@ -800,6 +919,7 @@ impl MapSettings {
                 disk_bytes: repr.tiles.cache.prepared_disk_cache_size_in_bytes,
             },
             pins: repr.pins,
+            tile_grid: repr.tile_grid.into(),
         })
     }
 
@@ -951,6 +1071,28 @@ mod tests {
         assert_eq!(read(&[change("pins.shape", picture)]).shape.kind, PinShapeKind::Picture);
     }
 
+    #[test]
+    fn the_tile_grid_takes_what_a_modifier_sets() {
+        let day = map_style_file::presets::DAY_FILE;
+        let read = |changes: &[(String, String)]| MapSettings::from_style_file(&style_file_with(day, changes).expect("the day's file with another grid"), "en").expect("read back").tile_grid;
+        let grid = read(&[]);
+        assert_eq!((grid.zoom_range, grid.maximum_drawn_tiles, grid.label_format), ((0, 24), 512, TileGridLabelFormat::Zxy));
+        assert_eq!((grid.is_tap_selection_enabled, grid.selection_gesture, grid.selection_mode, grid.selection_limit, grid.selectable_bounds), (true, TileGridSelectionGesture::Tap, TileGridSelectionMode::Multiple, None, None));
+        let bounds = r#"{"southWest":{"latitude":55.5,"longitude":37.3},"northEast":{"latitude":55.9,"longitude":37.9}}"#;
+        let grid = read(&[
+            change("tileGrid.zoomRange", "[14,15]"),
+            change("tileGrid.lineColor", "[1,0,0,0.5]"),
+            change("tileGrid.labelFormat", r#""xyz""#),
+            change("tileGrid.selectionGesture", r#""secondaryTap""#),
+            change("tileGrid.selectionMode", r#""single""#),
+            change("tileGrid.selectionLimit", "3"),
+            change("tileGrid.selectableBounds", bounds),
+        ]);
+        assert_eq!((grid.zoom_range, grid.line_color, grid.label_format), ((14, 15), [1.0, 0.0, 0.0, 0.5], TileGridLabelFormat::Xyz));
+        assert_eq!((grid.selection_gesture, grid.selection_mode, grid.selection_limit), (TileGridSelectionGesture::SecondaryTap, TileGridSelectionMode::Single, Some(3)));
+        assert_eq!(grid.selectable_bounds, Some([55.5, 37.3, 55.9, 37.9]));
+    }
+
     /// The settings the Kotlin modifiers write, each with a value of its kind: the file holds every one of them.
     #[test]
     fn the_file_holds_every_setting_a_modifier_writes() {
@@ -959,6 +1101,26 @@ mod tests {
         let rgba = r#"{"3":[0.1,0.2,0.3,1]}"#;
         let paths: &[(&str, &str)] = &[
             ("postProcessing.fxaaEnabled", "true"),
+            ("tileGrid.zoomRange", "[3,18]"),
+            ("tileGrid.minimumTileScreenPoints", "32"),
+            ("tileGrid.labelMinimumTileScreenPoints", "64"),
+            ("tileGrid.maximumDrawnTiles", "256"),
+            ("tileGrid.lineColor", "[0.1,0.2,0.3,0.5]"),
+            ("tileGrid.lineWidthPoints", "2"),
+            ("tileGrid.labelColor", "[0.1,0.2,0.3,0.5]"),
+            ("tileGrid.labelHaloColor", "[0.1,0.2,0.3,0.5]"),
+            ("tileGrid.labelHaloWidthPoints", "2"),
+            ("tileGrid.selectedFillColor", "[0.1,0.2,0.3,0.5]"),
+            ("tileGrid.labelFormat", r#""hidden""#),
+            ("tileGrid.labelMaximumWidthShare", "0.5"),
+            ("tileGrid.labelMaximumHeightShare", "0.2"),
+            ("tileGrid.isTapSelectionEnabled", "false"),
+            ("tileGrid.selectionGesture", r#""doubleTap""#),
+            ("tileGrid.selectionMode", r#""single""#),
+            ("tileGrid.selectionLimit", "8"),
+            ("tileGrid.selectionLimit", "null"),
+            ("tileGrid.selectableBounds", r#"{"southWest":{"latitude":55.5,"longitude":37.3},"northEast":{"latitude":55.9,"longitude":37.9}}"#),
+            ("tileGrid.selectableBounds", "null"),
             ("controls.isHidden", "true"),
             ("tiles.overview.source", r#"{"kind":"url","url":"https://example.org/overview.pmtiles"}"#),
             ("tiles.groundFlattening.isEnabled", "true"),

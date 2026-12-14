@@ -34,7 +34,10 @@ pub struct Frame {
 }
 
 impl Frame {
-    pub(super) fn slot(&self) -> usize {
+    /// Which of the `FRAMES` copies of a `per_frame` buffer the frame
+    /// writes and reads. A subsystem that writes its buffer only when the
+    /// contents change keeps, by this, what each copy holds.
+    pub fn slot(&self) -> usize {
         self.slot
     }
 

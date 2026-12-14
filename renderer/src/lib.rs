@@ -29,7 +29,8 @@ pub mod settings;
 pub mod shadow_pass;
 pub mod shadows;
 pub mod starfield;
-mod tile_grid;
+mod coverage_grid;
+pub mod tile_grid;
 pub mod tiles;
 pub mod vulkan;
 

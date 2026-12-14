@@ -10,7 +10,7 @@
 //! layers in their pass. What it draws so far is the vector tiles on the
 //! plane (`tiles`), loaded from a PMTiles archive in the background, and,
 //! when asked for, the coverage itself as squares coloured by their zoom
-//! (`tile_grid`). The map is the plane at every zoom until the globe's draw
+//! (`coverage_grid`). The map is the plane at every zoom until the globe's draw
 //! is ported.
 //!
 //! The map is drawn in the built-in style, with a theme of its own when the
@@ -66,6 +66,7 @@ use crate::settings::{AttributionSettings, GestureSettings, LabelGlyphs, MapSett
 use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
 use crate::screen::{ProjectionBasis, ScreenProjection};
+use crate::coverage_grid::CoverageGridSubsystem;
 use crate::tile_grid::TileGridSubsystem;
 use map_style::style::{Attribution, AttributionCredit, BaseColors};
 
@@ -336,6 +337,9 @@ pub struct FrameStats {
     pub labels_on_roofs: usize,
     /// The app's pins the frame draws.
     pub pins_shown: usize,
+    /// The tiles of the tile grid the frame draws, and the glyphs of their texts.
+    pub grid_tiles: usize,
+    pub grid_glyphs: usize,
 }
 
 pub struct MapEngine {
@@ -355,8 +359,13 @@ pub struct MapEngine {
     style: ProtomapsBasemapMapStyle,
     /// The style's palette, resolved for each frame.
     palette: map_style::style::Palette,
-    tile_grid: TileGridSubsystem,
-    show_tile_grid: bool,
+    coverage_grid: CoverageGridSubsystem,
+    show_coverage_grid: bool,
+    /// The grid of tiles the app's user picks on, while the app has one attached, and the settings it is drawn by.
+    tile_grid: Option<TileGridSubsystem>,
+    tile_grid_settings: crate::settings::TileGridSettings,
+    /// The labels' bold atlas, where the map draws its names from the baked atlases: the grid's texts are drawn from it too.
+    tile_grid_atlas: Option<crate::vulkan::Image>,
     /// The app's pins, made when the map first has one.
     pins: Option<PinsSubsystem>,
     /// What draws the pins' pictures, and the settings they are drawn by:
@@ -559,15 +568,17 @@ impl MapEngine {
         let building_rise = crate::tiles::buildings::SharedBuildingRise::default();
         let shadow_targets = ShadowTargets::new(&device)?;
         // Beside one another: with no file of pipelines yet, making them is the long part of the first launch.
-        let (tile_grid, starfield, horizon, screen_labels, flat_tiles) = std::thread::scope(|scope| {
-            let tile_grid = scope.spawn(|| TileGridSubsystem::new(&device, pass));
+        let (coverage_grid, starfield, horizon, screen_labels, flat_tiles) = std::thread::scope(|scope| {
+            let coverage_grid = scope.spawn(|| CoverageGridSubsystem::new(&device, pass));
             let starfield = scope.spawn(|| StarfieldSubsystem::new(&device, pass, &scene));
             let horizon = scope.spawn(|| HorizonSubsystem::new(&device, pass, &scene, settings.presentation));
             let labels = label_atlases.clone().map(|atlases| scope.spawn(|| ScreenLabelSubsystem::new(&device, pass, atlases, sources.clone(), building_rise.clone(), settings.label_base)));
             let flat_tiles = FlatTilesSubsystem::new(&device, pass, &shadow_targets, layouts, loader, tiles.tree_model.as_deref(), settings);
-            (made(tile_grid), made(starfield), made(horizon), labels.map(made), flat_tiles)
+            (made(coverage_grid), made(starfield), made(horizon), labels.map(made), flat_tiles)
         });
-        let (tile_grid, starfield, horizon, mut screen_labels, mut flat_tiles) = (tile_grid?, starfield?, horizon?, screen_labels.transpose()?, flat_tiles?);
+        let (coverage_grid, starfield, horizon, mut screen_labels, mut flat_tiles) = (coverage_grid?, starfield?, horizon?, screen_labels.transpose()?, flat_tiles?);
+        // The grid's shader reads all four channels of the field: the system's glyphs have one.
+        let tile_grid_atlas = label_atlases.as_ref().filter(|atlases| atlases.field.channels == 4).map(|atlases| atlases.text.clone());
         let mut surface_labels = None;
         if let Some(atlases) = label_atlases {
             flat_tiles.share_label_sources(sources.clone());
@@ -599,8 +610,11 @@ impl MapEngine {
             surface_labels,
             style: settings.style.clone(),
             palette: crate::tiles::subsystem::style_palette(&settings.style),
-            tile_grid,
-            show_tile_grid: false,
+            coverage_grid,
+            show_coverage_grid: false,
+            tile_grid: None,
+            tile_grid_settings: settings.tile_grid.clone(),
+            tile_grid_atlas,
             pins: None,
             pin_images: None,
             pin_settings: pin_settings(settings),
@@ -797,6 +811,92 @@ impl MapEngine {
         {
             log::error!("the pins did not take the new settings: {error}");
         }
+        self.tile_grid_settings = settings.tile_grid.clone();
+        if let Some(grid) = &mut self.tile_grid {
+            grid.set_settings(&self.tile_grid_settings);
+        }
+    }
+
+    /// Attaches the grid of tiles the app's user picks on, or takes it
+    /// away with everything it holds. A new grid has no tile selected and
+    /// writes the texts of the settings' format.
+    pub fn set_tile_grid_enabled(&mut self, enabled: bool) {
+        if !enabled {
+            self.tile_grid = None;
+        } else if self.tile_grid.is_none() {
+            self.tile_grid = Some(TileGridSubsystem::new(&self.device, self.output.pass(), self.flat_tiles.frame_uniforms(), self.tile_grid_atlas.clone(), &self.tile_grid_settings));
+        }
+    }
+
+    pub fn has_tile_grid(&self) -> bool {
+        self.tile_grid.is_some()
+    }
+
+    /// The grid's settings, the file's `tileGrid`: what a tap on a tile is answered by is among them.
+    pub fn tile_grid_settings(&self) -> &crate::settings::TileGridSettings {
+        &self.tile_grid_settings
+    }
+
+    /// Replaces the grid's selected tiles: three ints each, zoom, x and y.
+    pub fn set_tile_grid_selection(&mut self, tiles: &[i32]) {
+        if let Some(grid) = &mut self.tile_grid {
+            grid.set_selection(tiles);
+        }
+    }
+
+    /// Whether the app gives the tiles' texts (`set_tile_grid_labels`), in place of the settings' format.
+    pub fn set_tile_grid_host_labels(&mut self, host_labels: bool) {
+        if let Some(grid) = &mut self.tile_grid {
+            grid.set_host_labels(host_labels);
+        }
+    }
+
+    /// The tiles in view whose text the app has not been asked for:
+    /// zoom, x and y. Empty unless the app gives the texts
+    /// (`set_tile_grid_host_labels`). A tile is named once, and has no
+    /// text until `set_tile_grid_labels` says one.
+    pub fn tile_grid_label_misses(&mut self) -> Vec<[i32; 3]> {
+        self.tile_grid.as_mut().map_or_else(Vec::new, |grid| grid.take_label_misses().as_chunks::<3>().0.to_vec())
+    }
+
+    /// The app's texts of `tiles`, three ints each, a text a tile: an empty one for a tile without.
+    pub fn set_tile_grid_labels(&mut self, tiles: &[i32], texts: &[String]) {
+        if let Some(grid) = &mut self.tile_grid {
+            grid.set_labels(tiles, texts);
+        }
+    }
+
+    /// Forgets the tiles' texts: those in view are asked for again, or written again by the format.
+    pub fn clear_tile_grid_labels(&mut self) {
+        if let Some(grid) = &mut self.tile_grid {
+            grid.clear_labels();
+        }
+    }
+
+    /// The tile of the grid under a point of the view, in points from its
+    /// top left, with the coordinate there, latitude and longitude: what a
+    /// tap picks, by the frame last drawn. `None` where the point is not on
+    /// the map, while the grid shows no zoom, and when the settings turn
+    /// the taps off.
+    pub fn tile_grid_tile_at(&self, x: f64, y: f64) -> Option<([i32; 3], [f64; 2])> {
+        let zoom = self.tile_grid.as_ref().filter(|_| self.tile_grid_settings.is_tap_selection_enabled)?.shown_zoom()?;
+        let place = self.projection.as_ref()?.place_at(x * self.pixels_per_point, y * self.pixels_per_point)?;
+        Some((crate::tile_grid::tile_containing(place.world, zoom), crate::screen::coordinate_of(place.world)))
+    }
+
+    /// Whether the grid has texts in view and no picture of its font: a
+    /// map that draws its names with the system's glyphs has not loaded
+    /// the bold atlas, and the host hands its file over (`set_tile_grid_font`).
+    pub fn tile_grid_wants_font(&self) -> bool {
+        self.tile_grid.as_ref().is_some_and(TileGridSubsystem::wants_font)
+    }
+
+    /// The bold text atlas's file (`map_assets::TEXT_ATLAS`), or `None`
+    /// from a host that ships none: the grid then draws no texts.
+    pub fn set_tile_grid_font(&mut self, file: Option<Arc<[u8]>>) {
+        if let Some(grid) = &mut self.tile_grid {
+            grid.set_font(file);
+        }
     }
 
     /// What draws the pictures of the app's pins. Without it the map draws no pin.
@@ -929,8 +1029,8 @@ impl MapEngine {
     }
 
     /// Draws the coverage over the map, each tile a square coloured by its zoom: the debug view of the tiles.
-    pub fn set_tile_grid_visible(&mut self, visible: bool) {
-        self.show_tile_grid = visible;
+    pub fn set_coverage_grid_visible(&mut self, visible: bool) {
+        self.show_coverage_grid = visible;
     }
 
     /// Paints the ground no tile covers in a colour of its own, the clear's,
@@ -957,7 +1057,7 @@ impl MapEngine {
 
     /// Whether tiles are on their way: the host draws again until they land.
     pub fn is_loading(&self) -> bool {
-        self.flat_tiles.is_loading()
+        self.flat_tiles.is_loading() || self.tile_grid.as_ref().is_some_and(TileGridSubsystem::is_loading)
     }
 
     /// How many tiles the map asked for that are not in yet.
@@ -1475,17 +1575,22 @@ impl MapEngine {
         if labels_enabled && let Some(labels) = &mut self.surface_labels {
             subsystems.push(labels);
         }
-        if self.show_tile_grid {
-            subsystems.push(&mut self.tile_grid);
+        // Over the world and the names, under the pins.
+        if let Some(grid) = &mut self.tile_grid {
+            subsystems.push(grid);
         }
         // Over the labels and the grid.
         if let Some(pins) = self.pins.as_mut().filter(|pins| pins.has_pins()) {
             subsystems.push(pins);
         }
+        if self.show_coverage_grid {
+            subsystems.push(&mut self.coverage_grid);
+        }
         let is_shown = self.output.draw(availability(view.presentation.surface_mode), clear_color, &self.shadow_targets, &context, &mut subsystems)?;
         stats.tile_stats = self.flat_tiles.stats();
         self.projection = Some(projection);
         stats.pins_shown = self.pins.as_ref().map_or(0, |pins| pins.drawn_count() as usize);
+        (stats.grid_tiles, stats.grid_glyphs) = self.tile_grid.as_ref().map_or((0, 0), |grid| (grid.drawn_tiles(), grid.drawn_glyphs()));
         if labels_enabled {
             stats.labels_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::shown_count);
             stats.road_names_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::road_names_shown);

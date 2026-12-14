@@ -216,6 +216,30 @@ pub struct Gestures {
     pub are_controls_hidden: bool,
 }
 
+/// A tile of the grid under a point, with the place on the map there, degrees.
+#[derive(uniffi::Record)]
+pub struct TileGridHit {
+    pub zoom: i32,
+    pub x: i32,
+    pub y: i32,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+/// How a tap picks a tile of the grid (`tileGrid`).
+#[derive(uniffi::Record)]
+pub struct TileGridSelection {
+    pub is_tap_selection_enabled: bool,
+    /// The gesture that picks: 0 the tap, 1 the double tap, 2 the long press.
+    pub gesture: u8,
+    /// Whether a tap on another tile moves the selection to it.
+    pub is_single: bool,
+    /// The most tiles the taps select, nothing for any number.
+    pub limit: Option<u32>,
+    /// The bounds a tile has to overlap to be selected: south, west, north, east, degrees.
+    pub bounds: Option<Vec<f64>>,
+}
+
 /// The camera as a frame draws it (`ImmersiveMapCameraSnapshot`).
 #[derive(uniffi::Record)]
 pub struct CameraSnapshot {
@@ -389,6 +413,10 @@ pub fn style_file_space_is_transparent(style_file: Vec<u8>) -> bool {
 #[derive(uniffi::Object)]
 pub struct ImmersiveMapEngine {
     drawing: Mutex<Drawing>,
+    /// The app's label images, kept for the tile grid's font: a map that
+    /// draws its names in the system's fonts reads the bold atlas only when
+    /// a grid first has a text in view.
+    labels: Arc<dyn EngineLabelImages>,
 }
 
 #[uniffi::export]
@@ -440,7 +468,7 @@ impl ImmersiveMapEngine {
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: window }) }))
+        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: window }), labels }))
     }
 
     pub fn resize(&self, width: i32, height: i32) {
@@ -449,12 +477,81 @@ impl ImmersiveMapEngine {
 
     /// Draws a frame. The number of tiles drawn, -1 for a frame that failed.
     pub fn render(&self) -> i32 {
-        match self.engine().render() {
-            Ok(stats) => stats.tiles as i32,
-            Err(why) => {
-                log::error!("the frame was not drawn: {why}");
-                -1
-            }
+        let (tiles, wants_font) = {
+            let mut engine = self.engine();
+            let tiles = match engine.render() {
+                Ok(stats) => stats.tiles as i32,
+                Err(why) => {
+                    log::error!("the frame was not drawn: {why}");
+                    -1
+                }
+            };
+            (tiles, engine.tile_grid_wants_font())
+        };
+        // Once for a grid, and never for a map without one: the app reads the file with the engine let go.
+        if wants_font {
+            let file = self.labels.text_atlas().map(Arc::<[u8]>::from);
+            self.engine().set_tile_grid_font(file);
+        }
+        tiles
+    }
+
+    /// Attaches the grid of tiles the app's user picks on, or takes it
+    /// away. A new grid has no tile selected and writes its own texts.
+    pub fn set_tile_grid_enabled(&self, enabled: bool) {
+        self.engine().set_tile_grid_enabled(enabled);
+    }
+
+    /// Replaces the grid's selected tiles: three numbers each, zoom, x and y.
+    pub fn set_tile_grid_selection(&self, tiles: Vec<i32>) {
+        self.engine().set_tile_grid_selection(&tiles);
+    }
+
+    /// Whether the app gives the tiles' texts (`set_tile_grid_labels`), in place of the style file's format.
+    pub fn set_tile_grid_host_labels(&self, host_labels: bool) {
+        self.engine().set_tile_grid_host_labels(host_labels);
+    }
+
+    /// The tiles in view whose text the app has not been asked for, three
+    /// numbers each: zoom, x and y. A tile is named once. Empty unless the
+    /// app gives the texts.
+    pub fn tile_grid_label_misses(&self) -> Vec<i32> {
+        self.engine().tile_grid_label_misses().into_flattened()
+    }
+
+    /// The app's texts of `tiles`, three numbers each, a text a tile: an empty one for a tile without.
+    pub fn set_tile_grid_labels(&self, tiles: Vec<i32>, texts: Vec<String>) {
+        self.engine().set_tile_grid_labels(&tiles, &texts);
+    }
+
+    /// Forgets the tiles' texts: those in view are asked for again.
+    pub fn clear_tile_grid_labels(&self) {
+        self.engine().clear_tile_grid_labels();
+    }
+
+    /// The tile of the grid under a point of the view, in points from its
+    /// top left, by the frame last drawn. Nothing where the point is not
+    /// on the map, while the grid shows no zoom, and when the style file
+    /// turns the taps off.
+    pub fn tile_grid_tile_at(&self, x: f64, y: f64) -> Option<TileGridHit> {
+        self.engine().tile_grid_tile_at(x, y).map(|([zoom, x, y], [latitude, longitude])| TileGridHit { zoom, x, y, latitude, longitude })
+    }
+
+    /// How a tap picks a tile of the grid, as the style file states it.
+    pub fn tile_grid_selection(&self) -> TileGridSelection {
+        use map_renderer::settings::{TileGridSelectionGesture as Gesture, TileGridSelectionMode as Mode};
+        let engine = self.engine();
+        let settings = engine.tile_grid_settings();
+        TileGridSelection {
+            is_tap_selection_enabled: settings.is_tap_selection_enabled,
+            gesture: match settings.selection_gesture {
+                Gesture::Tap => 0,
+                Gesture::DoubleTap => 1,
+                Gesture::SecondaryTap => 2,
+            },
+            is_single: settings.selection_mode == Mode::Single,
+            limit: settings.selection_limit,
+            bounds: settings.selectable_bounds.map(Vec::from),
         }
     }
 

@@ -1635,3 +1635,164 @@ fn annotations_stand_where_the_frame_draws_their_places() {
     engine.annotation_points(&mut points);
     assert!(points.is_empty());
 }
+
+/// The tile of a zoom a coordinate is in, worked out apart from the engine.
+fn tile_of(latitude: f64, longitude: f64, zoom: i32) -> [i32; 3] {
+    let side = f64::from(1 << zoom);
+    let y = (1.0 - latitude.to_radians().tan().asinh() / std::f64::consts::PI) / 2.0;
+    [zoom, ((longitude + 180.0) / 360.0 * side).floor() as i32, (y * side).floor() as i32]
+}
+
+#[test]
+fn the_tile_grid_draws_its_tiles_on_the_plane_the_globe_and_the_unroll() {
+    let Some(mut engine) = engine() else { return };
+    let (latitude, longitude) = (55.7539, 37.6208);
+    engine.set_camera_position(latitude, longitude, 14.2, 0.0, 0.0).expect("Moscow");
+    assert_eq!(frame_with_tiles(&mut engine).grid_tiles, 0, "a map without a grid draws none");
+    let bare = engine.read_pixels().expect("an offscreen frame");
+    assert_eq!(engine.tile_grid_tile_at(540.0, 960.0), None, "no grid, no tile under a tap");
+
+    engine.set_tile_grid_enabled(true);
+    let stats = validated_frame(&mut engine);
+    assert!(stats.grid_tiles > 0, "the grid's tiles are in view: {stats:?}");
+    assert_eq!(stats.grid_glyphs, 0, "a map without the labels' images writes no texts");
+    let plain = engine.read_pixels().expect("an offscreen frame");
+    assert!(differing_pixels(&bare, &plain) > 2000, "the borders are drawn over the map");
+    // The same grid is drawn from what the buffers hold, both frames on their way.
+    for _ in 0..2 {
+        assert_eq!(validated_frame(&mut engine).grid_tiles, stats.grid_tiles);
+        assert_eq!(differing_pixels(&plain, &engine.read_pixels().expect("an offscreen frame")), 0);
+    }
+
+    // The tile under the view's middle is the one the camera looks at.
+    let (tile, coordinate) = engine.tile_grid_tile_at(540.0, 960.0).expect("the grid shows a zoom");
+    assert_eq!(tile, tile_of(latitude, longitude, tile[0]));
+    assert!((coordinate[0] - latitude).abs() < 1e-3 && (coordinate[1] - longitude).abs() < 1e-3, "{coordinate:?}");
+    engine.set_tile_grid_selection(&tile);
+    assert_eq!(validated_frame(&mut engine).grid_tiles, stats.grid_tiles);
+    let selected = engine.read_pixels().expect("an offscreen frame");
+    assert!(differing_pixels(&plain, &selected) > 2000, "the selected tile is filled");
+    let (before, after) = (pixel_at(&plain, 540, 960), pixel_at(&selected, 540, 960));
+    assert!(i32::from(after[2]) - i32::from(after[0]) > i32::from(before[2]) - i32::from(before[0]), "the fill is blue: {before:?} {after:?}");
+    keep_frame(&selected, 1080, 1920, "grid-selected");
+    // A tile of another zoom is filled under the grid, and counts among the drawn.
+    engine.set_tile_grid_selection(&[tile, [tile[0] - 2, tile[1] / 4, tile[2] / 4]].concat());
+    assert_eq!(validated_frame(&mut engine).grid_tiles, stats.grid_tiles + 1);
+    // The settings apply to the grid that is there. Taps turned off find no tile.
+    let mut settings = day();
+    settings.tile_grid.is_tap_selection_enabled = false;
+    engine.set_settings(&settings);
+    assert_eq!(validated_frame(&mut engine).grid_tiles, stats.grid_tiles + 1);
+    assert_eq!(engine.tile_grid_tile_at(540.0, 960.0), None);
+    // Only the tiles of a zoom too deep to tell apart here: the grid hides, the selected tiles with it.
+    settings = day();
+    settings.tile_grid.zoom_range = (20, 20);
+    engine.set_settings(&settings);
+    assert_eq!(validated_frame(&mut engine).grid_tiles, 0);
+    assert_eq!(engine.tile_grid_tile_at(540.0, 960.0), None, "the grid shows no zoom");
+    engine.set_settings(&day());
+
+    // On the globe and half way through the unroll, a tile selected in each.
+    for (zoom, spherical) in [(1.0, true), (6.5, true), (12.0, false)] {
+        engine.set_camera_position(48.0, 10.0, zoom, 0.2, 0.3).expect("a camera");
+        engine.set_tile_grid_selection(&[]);
+        let stats = validated_frame(&mut engine);
+        assert_eq!(stats.spherical, spherical, "zoom {zoom}");
+        assert!(stats.grid_tiles > 0, "zoom {zoom}: {stats:?}");
+        let (tile, _) = engine.tile_grid_tile_at(540.0, 960.0).expect("the view's middle is on the map");
+        assert_eq!(tile, tile_of(48.0, 10.0, tile[0]), "zoom {zoom}");
+        engine.set_tile_grid_selection(&tile);
+        assert_eq!(validated_frame(&mut engine).grid_tiles, stats.grid_tiles, "zoom {zoom}");
+    }
+    assert_eq!(engine.tile_grid_tile_at(2.0, 2.0).map(|(tile, _)| tile[0]), engine.tile_grid_tile_at(540.0, 960.0).map(|(tile, _)| tile[0]), "one zoom across the view");
+    engine.set_camera_position(48.0, 10.0, 1.0, 0.0, 0.0).expect("the globe");
+    validated_frame(&mut engine);
+    assert_eq!(engine.tile_grid_tile_at(2.0, 2.0), None, "off the globe's disc there is no tile");
+
+    engine.set_tile_grid_enabled(false);
+    assert_eq!(validated_frame(&mut engine).grid_tiles, 0);
+    assert_eq!(engine.tile_grid_tile_at(540.0, 960.0), None);
+}
+
+#[test]
+fn the_tile_grid_writes_its_tiles_numbers_and_the_apps_texts() {
+    let Some(mut engine) = engine_with(&tile_settings().with_labels(label_images())) else { return };
+    engine.set_camera_position(55.7539, 37.6208, 14.2, 0.0, 0.0).expect("Moscow");
+    engine.set_tile_grid_enabled(true);
+    let stats = validated_frame(&mut engine);
+    // Each tile's zoom, x and y: no fewer than seven characters a tile that shows its text.
+    assert!(stats.grid_tiles > 0 && stats.grid_glyphs >= 7, "{stats:?}");
+    assert!(!engine.tile_grid_wants_font(), "the labels' bold atlas is the grid's font");
+    assert!(engine.tile_grid_label_misses().is_empty(), "the app is asked nothing while the format writes the texts");
+    let (tile, _) = engine.tile_grid_tile_at(540.0, 960.0).expect("the grid shows a zoom");
+    engine.set_tile_grid_selection(&tile);
+    frame_with_tiles(&mut engine);
+    keep_frame(&engine.read_pixels().expect("an offscreen frame"), 1080, 1920, "grid-flat");
+
+    // The app's own texts: asked for once a tile, and drawn when it answers.
+    engine.set_tile_grid_host_labels(true);
+    assert_eq!(validated_frame(&mut engine).grid_glyphs, 0, "no text until the app says one");
+    let misses = engine.tile_grid_label_misses();
+    assert!(misses.contains(&tile), "{misses:?}");
+    assert!(engine.tile_grid_label_misses().is_empty(), "a tile is asked for once");
+    validated_frame(&mut engine);
+    assert!(engine.tile_grid_label_misses().is_empty());
+    let texts: Vec<String> = misses.iter().map(|&asked| if asked == tile { "Home".to_owned() } else { String::new() }).collect();
+    engine.set_tile_grid_labels(misses.as_flattened(), &texts);
+    assert_eq!(validated_frame(&mut engine).grid_glyphs, 4, "one tile has a text of four letters");
+    // The app's texts changed: every tile in view is asked for again.
+    engine.clear_tile_grid_labels();
+    assert_eq!(validated_frame(&mut engine).grid_glyphs, 0);
+    assert_eq!(engine.tile_grid_label_misses().len(), misses.len());
+    // Back to the format, another one.
+    engine.set_tile_grid_host_labels(false);
+    let mut settings = day();
+    settings.tile_grid.label_format = map_renderer::settings::TileGridLabelFormat::Xyz;
+    engine.set_settings(&settings);
+    assert_eq!(validated_frame(&mut engine).grid_glyphs, stats.grid_glyphs, "the same characters in another order");
+    settings.tile_grid.label_format = map_renderer::settings::TileGridLabelFormat::Hidden;
+    engine.set_settings(&settings);
+    assert_eq!(validated_frame(&mut engine).grid_glyphs, 0);
+    engine.set_settings(&day());
+
+    // The texts lie on the globe with their tiles.
+    engine.set_camera_position(48.0, 10.0, 1.5, 0.0, 0.0).expect("the globe");
+    engine.set_tile_grid_selection(&[]);
+    validated_frame(&mut engine);
+    let (tile, _) = engine.tile_grid_tile_at(540.0, 960.0).expect("the view's middle is on the globe");
+    engine.set_tile_grid_selection(&tile);
+    let stats = frame_with_tiles(&mut engine);
+    assert!(stats.spherical && stats.grid_tiles > 0 && stats.grid_glyphs > 0, "{stats:?}");
+    keep_frame(&engine.read_pixels().expect("an offscreen frame"), 1080, 1920, "grid-globe");
+}
+
+#[test]
+fn the_tile_grid_takes_its_font_from_the_host_of_a_map_without_the_baked_atlases() {
+    let Some(mut engine) = engine() else { return };
+    engine.set_tile_grid_enabled(true);
+    assert!(!engine.tile_grid_wants_font(), "nothing is asked for before a text is in view");
+    assert_eq!(validated_frame(&mut engine).grid_glyphs, 0);
+    assert!(engine.tile_grid_wants_font());
+    engine.set_tile_grid_font(Some(std::sync::Arc::from(map_assets::TEXT_ATLAS.bytes)));
+    assert!(!engine.tile_grid_wants_font(), "the file is asked for once");
+    let started = Instant::now();
+    let stats = loop {
+        let stats = validated_frame(&mut engine);
+        if stats.grid_glyphs > 0 {
+            break stats;
+        }
+        assert!(engine.is_loading(), "the host draws again until the font is in");
+        assert!(started.elapsed() < Duration::from_secs(30), "the font did not decode");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(stats.grid_glyphs >= 7, "{stats:?}");
+    validated_frame(&mut engine);
+    // A host without the file: the borders are drawn, and it is not asked again.
+    engine.set_tile_grid_enabled(false);
+    engine.set_tile_grid_enabled(true);
+    validated_frame(&mut engine);
+    assert!(engine.tile_grid_wants_font());
+    engine.set_tile_grid_font(None);
+    let stats = validated_frame(&mut engine);
+    assert!(stats.grid_tiles > 0 && stats.grid_glyphs == 0 && !engine.tile_grid_wants_font() && !engine.is_loading(), "{stats:?}");
+}

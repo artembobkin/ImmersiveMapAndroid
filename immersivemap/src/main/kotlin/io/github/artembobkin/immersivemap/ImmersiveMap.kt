@@ -145,7 +145,9 @@ data class ImmersiveMapRenderedFrame(
  * from straight down, and null is the camera's own ceiling.
  * [annotations] are composables of the app's own kept over places of the
  * map, moved with every frame ([ImmersiveMapAnnotations]): remember them,
- * so the same list is not handed to the engine again.
+ * so the same list is not handed to the engine again. [tileGrid] shows
+ * the grid of tiles the app's user picks tiles on, and holds the ones
+ * picked ([ImmersiveMapTileGridController]).
  * [ImmersiveMapSettings.controlsHidden] hides the controls, and the drag zones,
  * for a clean frame. [onFrameRendered] is called on the main thread once
  * for every frame drawn, with what the frame still waits for: keep it to
@@ -164,6 +166,7 @@ fun ImmersiveMap(
     cameraControls: Boolean = false,
     cameraControlsMaximumPitch: Float? = null,
     annotations: ImmersiveMapAnnotations<*>? = null,
+    tileGrid: ImmersiveMapTileGridController? = null,
     onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
@@ -199,12 +202,14 @@ fun ImmersiveMap(
                 view.pins = pins
                 view.cameraController = camera
                 view.selection = selection
+                view.tileGrid = tileGrid
                 view.settings = settings
             },
             onRelease = { view ->
                 state.detach()
                 view.cameraController = null
                 view.selection = null
+                view.tileGrid = null
             },
         )
         // Under the credits and the controls, over the map.
@@ -228,9 +233,10 @@ fun ImmersiveMap(
     cameraControls: Boolean = false,
     cameraControlsMaximumPitch: Float? = null,
     annotations: ImmersiveMapAnnotations<*>? = null,
+    tileGrid: ImmersiveMapTileGridController? = null,
     onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) = ImmersiveMap(
     remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, camera, selection,
-    cameraPosition, cameraControls, cameraControlsMaximumPitch, annotations, onFrameRendered, onFrame,
+    cameraPosition, cameraControls, cameraControlsMaximumPitch, annotations, tileGrid, onFrameRendered, onFrame,
 )

@@ -145,22 +145,24 @@ internal class SelectionHandler(private val features: List<SelectableMapFeature>
     }
 
     /**
-     * A tap at a point of the view, with the object the last frame drew
-     * there, if any. The feature's tap event first, then the selection, as
-     * two consumers: a tap on an object already selected still delivers its
-     * event. A tap nothing takes is one on the bare map: it ends the
-     * selection.
+     * A tap on an object the last frame drew at a point of the view. The
+     * feature's tap event first, then the selection, as two consumers: a
+     * tap on an object already selected still delivers its event. False
+     * when nothing takes the tap: the object is not interactive at all,
+     * and what is under it still gets its chance.
      */
-    fun tap(hit: ImmersiveMapSelection?, x: Float, y: Float) {
-        val feature = hit?.let { feature(it.kind) }
-        if (hit != null && feature != null) {
-            var consumed = feature.deliverTap(hit.objectId, x, y)
-            if (controller != null && feature.contains(hit.objectId)) {
-                select(hit, ImmersiveMapSelectionSource.TAP, x, y)
-                consumed = true
-            }
-            if (consumed) return
+    fun tapObject(hit: ImmersiveMapSelection, x: Float, y: Float): Boolean {
+        val feature = feature(hit.kind) ?: return false
+        var consumed = feature.deliverTap(hit.objectId, x, y)
+        if (controller != null && feature.contains(hit.objectId)) {
+            select(hit, ImmersiveMapSelectionSource.TAP, x, y)
+            consumed = true
         }
+        return consumed
+    }
+
+    /** A tap nothing took is one on the bare map: it ends the selection. */
+    fun tapBackground(x: Float, y: Float) {
         controller?.onMapBackgroundTap?.invoke(x, y)
         clear(ImmersiveMapSelectionSource.TAP, x, y)
     }

@@ -837,6 +837,76 @@ class ImmersiveMapSettings private constructor(
         "pins.spreadsApart" to spreadsApart?.json(),
     )
 
+    // The tile grid.
+
+    /**
+     * How the tile grid looks and what its taps do
+     * ([ImmersiveMapTileGridController]). The grid shows the tiles of the
+     * zooms in [zoomRange], the one the camera's zoom is at, and hides
+     * while a tile is narrower on screen than [minimumTileScreenPoints],
+     * its texts while one is narrower than [labelMinimumTileScreenPoints].
+     * No more than [maximumDrawnTiles] are drawn in a frame, the nearest
+     * to where the camera looks first. A text is the tile's numbers in
+     * [labelFormat], unless the controller gives one, and takes no more of
+     * its tile than [labelMaximumWidthShare] and [labelMaximumHeightShare],
+     * each from zero to one. The widths and sizes are dp.
+     * [isTapSelectionEnabled] off leaves the selection to the app's code,
+     * [selectionGesture] is the gesture that picks a tile, and
+     * [selectionMode] whether the taps keep many tiles selected or one.
+     */
+    fun tileGridSettings(
+        zoomRange: IntRange? = null,
+        minimumTileScreenPoints: Float? = null,
+        labelMinimumTileScreenPoints: Float? = null,
+        maximumDrawnTiles: Int? = null,
+        @ColorInt lineColor: Int? = null,
+        lineWidthPoints: Float? = null,
+        @ColorInt labelColor: Int? = null,
+        @ColorInt labelHaloColor: Int? = null,
+        labelHaloWidthPoints: Float? = null,
+        @ColorInt selectedFillColor: Int? = null,
+        labelFormat: ImmersiveMapTileGridLabelFormat? = null,
+        labelMaximumWidthShare: Float? = null,
+        labelMaximumHeightShare: Float? = null,
+        isTapSelectionEnabled: Boolean? = null,
+        selectionGesture: ImmersiveMapTileGridSelectionGesture? = null,
+        selectionMode: ImmersiveMapTileGridSelectionMode? = null,
+    ) = changed(
+        "tileGrid.zoomRange" to zoomRange?.let { range ->
+            // Within the zooms a tile is named at, the last no lower than the first.
+            val first = range.first.coerceIn(0, ImmersiveMapTileID.MAXIMUM_ZOOM)
+            "[$first,${range.last.coerceIn(first, ImmersiveMapTileID.MAXIMUM_ZOOM)}]"
+        },
+        "tileGrid.minimumTileScreenPoints" to minimumTileScreenPoints?.coerceAtLeast(1f)?.json(),
+        "tileGrid.labelMinimumTileScreenPoints" to labelMinimumTileScreenPoints?.coerceAtLeast(1f)?.json(),
+        "tileGrid.maximumDrawnTiles" to maximumDrawnTiles?.coerceAtLeast(0)?.json(),
+        "tileGrid.lineColor" to lineColor?.colorJson(),
+        "tileGrid.lineWidthPoints" to lineWidthPoints?.coerceAtLeast(0f)?.json(),
+        "tileGrid.labelColor" to labelColor?.colorJson(),
+        "tileGrid.labelHaloColor" to labelHaloColor?.colorJson(),
+        "tileGrid.labelHaloWidthPoints" to labelHaloWidthPoints?.coerceAtLeast(0f)?.json(),
+        "tileGrid.selectedFillColor" to selectedFillColor?.colorJson(),
+        "tileGrid.labelFormat" to labelFormat?.key?.json(),
+        "tileGrid.labelMaximumWidthShare" to labelMaximumWidthShare?.coerceIn(0f, 1f)?.json(),
+        "tileGrid.labelMaximumHeightShare" to labelMaximumHeightShare?.coerceIn(0f, 1f)?.json(),
+        "tileGrid.isTapSelectionEnabled" to isTapSelectionEnabled?.json(),
+        "tileGrid.selectionGesture" to selectionGesture?.key?.json(),
+        "tileGrid.selectionMode" to selectionMode?.key?.json(),
+    )
+
+    /**
+     * What the taps on the tile grid may select: no more than [limit]
+     * tiles at once, and only tiles that overlap [selectableBounds]. Both
+     * are set as given: null is a value here, no limit and the whole map.
+     * A tap past either is told to
+     * [ImmersiveMapTileGridController.onTapRejected], and the app's own
+     * code selects what it likes.
+     */
+    fun tileGridSelection(limit: Int?, selectableBounds: ImmersiveMapGeoBounds?) = changed(
+        "tileGrid.selectionLimit" to (limit?.coerceAtLeast(0)?.json() ?: NULL),
+        "tileGrid.selectableBounds" to (selectableBounds?.let { JSONObject().put("southWest", it.southWest.json()).put("northEast", it.northEast.json()).toString() } ?: NULL),
+    )
+
     // The picture.
 
     /**

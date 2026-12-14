@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! The coverage drawn as it is, each tile a square coloured by its zoom,
-//! in the overlay's tile grid layer, where the web draws its tile grid: the
-//! bands the map is drawn in, until the tiles' contents are.
+//! in the overlay's debug layer, over everything: the bands the map is
+//! drawn in, to look at. The grid of tiles an app's user picks on is `tile_grid`.
 
 use std::sync::Arc;
 
@@ -16,7 +16,7 @@ use crate::vulkan::pipeline::{Color, Cull, DepthTest, VertexBuffer};
 use crate::vulkan::shader::Shader;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Pass, Pipeline, PipelineDescription, Resource, VulkanError};
 
-const SHADER: &str = include_str!("tile_grid.wgsl");
+const SHADER: &str = include_str!("coverage_grid.wgsl");
 /// Floats per tile instance: the origin's x and y, the size, then the colour.
 const INSTANCE_FLOATS: usize = 7;
 
@@ -30,7 +30,7 @@ fn zoom_color(zoom: i32) -> [f32; 4] {
     [channel(5.0), channel(3.0), channel(1.0), 1.0]
 }
 
-pub struct TileGridSubsystem {
+pub struct CoverageGridSubsystem {
     device: Arc<Device>,
     pipeline: Pipeline,
     frame_buffer: Buffer,
@@ -41,15 +41,15 @@ pub struct TileGridSubsystem {
     tiles: usize,
 }
 
-impl TileGridSubsystem {
-    pub fn new(device: &Arc<Device>, pass: &FramePass) -> Result<TileGridSubsystem, VulkanError> {
-        let shader = Shader::new("tile grid", SHADER)?;
-        let layout = GroupLayout::new(device, "tile grid", &[Binding::Uniform])?;
+impl CoverageGridSubsystem {
+    pub fn new(device: &Arc<Device>, pass: &FramePass) -> Result<CoverageGridSubsystem, VulkanError> {
+        let shader = Shader::new("coverage grid", SHADER)?;
+        let layout = GroupLayout::new(device, "coverage grid", &[Binding::Uniform])?;
         let pipeline = Pipeline::new(
             device,
             pass,
             &PipelineDescription {
-                name: "tile grid",
+                name: "coverage grid",
                 shader: &shader,
                 constants: &[],
                 vertex: "vertex",
@@ -65,24 +65,24 @@ impl TileGridSubsystem {
                 subpass: Subpass::Overlay,
             },
         )?;
-        let frame_buffer = Buffer::per_frame(device, "tile grid frame", vk::BufferUsageFlags::UNIFORM_BUFFER, 64)?;
-        let group = Group::new(&layout, "tile grid frame", &[Resource::Buffer(&frame_buffer)])?;
+        let frame_buffer = Buffer::per_frame(device, "coverage grid frame", vk::BufferUsageFlags::UNIFORM_BUFFER, 64)?;
+        let group = Group::new(&layout, "coverage grid frame", &[Resource::Buffer(&frame_buffer)])?;
         let instance_buffer = Self::make_instance_buffer(device, 256)?;
-        Ok(TileGridSubsystem { device: device.clone(), pipeline, frame_buffer, group, instance_buffer, instances: Vec::new(), tiles: 0 })
+        Ok(CoverageGridSubsystem { device: device.clone(), pipeline, frame_buffer, group, instance_buffer, instances: Vec::new(), tiles: 0 })
     }
 
     fn make_instance_buffer(device: &Arc<Device>, capacity: usize) -> Result<Buffer, VulkanError> {
-        Buffer::per_frame(device, "tile grid tiles", vk::BufferUsageFlags::VERTEX_BUFFER, (capacity * INSTANCE_FLOATS * 4) as u64)
+        Buffer::per_frame(device, "coverage grid tiles", vk::BufferUsageFlags::VERTEX_BUFFER, (capacity * INSTANCE_FLOATS * 4) as u64)
     }
 }
 
-impl RenderSubsystem for TileGridSubsystem {
+impl RenderSubsystem for CoverageGridSubsystem {
     fn name(&self) -> &'static str {
-        "tile grid"
+        "coverage grid"
     }
 
     fn layers(&self) -> &'static [RenderLayer] {
-        &[RenderLayer::TileGrid]
+        &[RenderLayer::DebugOverlay]
     }
 
     fn update(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
@@ -113,7 +113,7 @@ impl RenderSubsystem for TileGridSubsystem {
     }
 
     fn contribute_availability(&self, availability: &mut RenderPassAvailability) {
-        availability.tile_grid_enabled = self.tiles > 0;
+        availability.debug_overlay_enabled = self.tiles > 0;
     }
 
     fn encode(&self, _layer: RenderLayer, pass: &mut Pass<'_>, _context: &FrameContext) {

@@ -33,6 +33,7 @@ import io.github.artembobkin.immersivemap.engine.CameraSnapshot
 import io.github.artembobkin.immersivemap.engine.MapEngineException
 import io.github.artembobkin.immersivemap.engine.PathFollowBearing
 import io.github.artembobkin.immersivemap.engine.PathFollowOptions
+import io.github.artembobkin.immersivemap.engine.TileGridSelection
 import io.github.artembobkin.immersivemap.engine.styleFileSpaceIsTransparent
 import java.io.IOException
 import java.util.Locale
@@ -169,6 +170,25 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             render.post {
                 shownPins = value
                 givePins(newController = true)
+            }
+            requestFrame()
+        }
+
+    /**
+     * The grid of tiles the app's user picks tiles on, shown while a
+     * controller is here and gone with null: the app reads and changes the
+     * selected tiles through the controller. Main thread.
+     */
+    @Volatile
+    var tileGrid: ImmersiveMapTileGridController? = null
+        set(value) {
+            if (field === value) return
+            field?.detach(gridListener)
+            field = value
+            value?.attach(gridListener)
+            render.post {
+                shownGrid = value
+                giveGrid()
             }
             requestFrame()
         }
@@ -416,6 +436,84 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         engine.setPins(controller?.snapshot().orEmpty())
     }
 
+    /** The controller whose grid the engine shows. Render thread only. */
+    private var shownGrid: ImmersiveMapTileGridController? = null
+
+    /** Whether the grid's texts are the app's: only then is the engine asked, after a frame, which tiles want one. Render thread only. */
+    private var gridAsksLabels = false
+
+    /** Whether the selected tiles changed since the engine took them: many changes in a row are taken once. */
+    private val gridAwaited = AtomicBoolean(false)
+
+    /** How a tap picks a tile, as the style file the engine draws by states it (`tileGrid`), null with no engine yet. */
+    @Volatile
+    private var gridRules: TileGridSelection? = null
+
+    /** The controller's tiles and texts changed, on any thread. */
+    private val gridListener = object : ImmersiveMapTileGridController.Listener {
+        override fun selectionChanged() {
+            if (gridAwaited.compareAndSet(false, true)) {
+                render.post {
+                    gridAwaited.set(false)
+                    shownGrid?.let { engine?.setTileGridSelection(it.selectionNumbers()) }
+                }
+                requestFrame()
+            }
+        }
+
+        override fun labelsChanged() {
+            render.post { giveGridLabels() }
+            requestFrame()
+        }
+    }
+
+    /** Shows the engine the grid as it is now, or takes the grid away from it. Render thread. */
+    private fun giveGrid() {
+        val engine = engine ?: return
+        val grid = shownGrid
+        engine.setTileGridEnabled(grid != null)
+        if (grid == null) {
+            gridAsksLabels = false
+            return
+        }
+        engine.setTileGridSelection(grid.selectionNumbers())
+        giveGridLabels()
+    }
+
+    /** Has every tile in view take its text anew: from the app when the controller has a provider, else as the style file says. Render thread. */
+    private fun giveGridLabels() {
+        val engine = engine ?: return
+        val grid = shownGrid ?: return
+        gridAsksLabels = grid.labelProvider != null
+        engine.setTileGridHostLabels(gridAsksLabels)
+        engine.clearTileGridLabels()
+    }
+
+    /**
+     * Asks the app for the texts of the tiles that came into view, on the
+     * main thread, and hands the engine its answers. An answer the app
+     * gave before its texts changed is dropped: the engine asks again.
+     * Render thread.
+     */
+    private fun askGridLabels(engine: ImmersiveMapEngine) {
+        val grid = shownGrid ?: return
+        val tiles = engine.tileGridLabelMisses()
+        if (tiles.isEmpty()) return
+        val revision = grid.labelRevision
+        main.post {
+            val provider = grid.labelProvider ?: return@post
+            // No text is an empty one to the engine.
+            val texts = List(tiles.size / 3) { provider(ImmersiveMapTileID(tiles[it * 3], tiles[it * 3 + 1], tiles[it * 3 + 2])).orEmpty() }
+            render.post {
+                if (shownGrid === grid && grid.labelRevision == revision) this.engine?.setTileGridLabels(tiles, texts)
+            }
+            requestFrame()
+        }
+    }
+
+    /** The gesture the grid picks its tiles by now, as the engine numbers them, null while it takes none. */
+    private fun gridGesture(): Int? = if (tileGrid == null) null else gridRules?.takeIf { it.isTapSelectionEnabled }?.gesture?.toInt()
+
     /** Which credits were last handed to [onCredits], a bit for each (`visibleCreditsMask`), and null before the first. Render thread only. */
     private var credits: ULong? = null
 
@@ -436,6 +534,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             frameIndex += 1
             reportCamera(engine)
             reportAnnotations(engine)
+            if (gridAsksLabels) askGridLabels(engine)
             onFrame?.let { listener -> main.post { listener(tiles) } }
             // A frame that changes no credit reads no words.
             val shown = engine.visibleCreditsMask()
@@ -611,6 +710,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         zoomZoneEnabled = gestures.isZoomZoneEnabled && !gestures.areControlsHidden
         val hidden = gestures.areControlsHidden
         main.post { onControlsHidden?.invoke(hidden) }
+        gridRules = engine.tileGridSelection()
         val loop = engine.renderLoop()
         forcesFrames = loop.forceContinuousRendering
         fadeFrameDelayMillis = (MILLIS_PER_SECOND / loop.labelFadeFramesPerSecond.toInt().coerceAtLeast(1) - FADE_FRAME_MARGIN_MILLIS).coerceAtLeast(0L)
@@ -651,6 +751,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         // A new engine has the file's labels: it takes what the app's code set over them.
         if (labelsEnabled != null || labelLanguage != null) made.setLabels(labelsEnabled, labelLanguage)
         givePins(newController = true)
+        giveGrid()
         // The engine made anew has none of the annotations' places.
         shownAnnotations?.let(made::setAnnotations)
         reportedAnnotations = null
@@ -824,6 +925,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
         // A controller that outlives the view has nothing to tell it.
         pins?.removeListener(pinsChanged)
+        tileGrid?.detach(gridListener)
         renderThread.quitSafely()
     }
 
@@ -836,34 +938,82 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             return true
         }
 
+        /** Whether a double tap does anything: it zooms, or the tile grid picks by it. With neither a tap waits for no second one. */
+        private fun waitsForSecondTap() = doubleTapZooms || gridGesture() == GRID_DOUBLE_TAP
+
         /** With no double tap to wait for, a tap is one as the finger lifts. */
         override fun onSingleTapUp(event: MotionEvent): Boolean {
-            if (!doubleTapZooms) tapped(event)
+            if (!waitsForSecondTap()) tapped(event, GRID_TAP)
             return true
         }
 
         /** A tap that no second tap followed. */
         override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
-            if (doubleTapZooms) tapped(event)
+            if (waitsForSecondTap()) tapped(event, GRID_TAP)
             return true
         }
 
-        /** A tap: on a pin it is the app's ([onPinTap], [selection]), and on the bare map it ends the selection. */
-        private fun tapped(event: MotionEvent) {
+        /** A long press picks for the tile grid, when its settings say so, as the press is recognized. */
+        override fun onLongPress(event: MotionEvent) {
+            if (gridGesture() == GRID_LONG_PRESS) tapped(event, GRID_LONG_PRESS)
+        }
+
+        /**
+         * A tap, or the gesture the tile grid picks by. A single tap on a
+         * pin is the app's ([onPinTap], [selection]). Then the grid is
+         * asked, when the gesture is its own: a tile selected, deselected
+         * or refused spends the tap and ends the map's selection. A single
+         * tap nothing took is one on the bare map.
+         */
+        private fun tapped(event: MotionEvent, gesture: Int) {
             val (x, y) = event.x to event.y
+            val grid = tileGrid?.takeIf { gridGesture() == gesture }
+            val now = System.nanoTime() / NANOS_PER_SECOND
             // The frame on screen says what was tapped: the answer follows the frames in the render thread's queue.
             render.post {
-                val pin = engine?.pinAt(x / density.toDouble(), y / density.toDouble())
-                main.post { selectionHandler.tap(pin?.let { ImmersiveMapSelection(ImmersiveMapSelection.Kind.pin, it.toLong()) }, x, y) }
+                val engine = engine
+                val (pointX, pointY) = x / density.toDouble() to y / density.toDouble()
+                val pin = if (gesture == GRID_TAP) engine?.pinAt(pointX, pointY) else null
+                val tile = if (grid != null) engine?.tileGridTileAt(pointX, pointY) else null
+                val rules = gridRules
+                if (gesture == GRID_DOUBLE_TAP && tile == null) {
+                    // The grid shows no tile there: the double tap is the map's own again.
+                    if (doubleTapZooms && engine != null) {
+                        engine.doubleTapZoom(pointX, pointY, now)
+                        requestFrame()
+                    }
+                    return@post
+                }
+                main.post {
+                    if (pin != null && selectionHandler.tapObject(ImmersiveMapSelection(ImmersiveMapSelection.Kind.pin, pin.toLong()), x, y)) return@post
+                    if (grid != null && tile != null && rules != null && grid === tileGrid) {
+                        val bounds = rules.bounds?.let { ImmersiveMapGeoBounds(GeoCoordinate(it[0], it[1]), GeoCoordinate(it[2], it[3])) }
+                        val outcome = grid.applyTap(ImmersiveMapTileID(tile.zoom, tile.x, tile.y), rules.isSingle, rules.limit?.toInt(), bounds, GeoCoordinate(tile.latitude, tile.longitude), x, y)
+                        if (outcome != ImmersiveMapTileGridController.TapOutcome.PASSED) {
+                            // A tile is not the map's selection: picking one lets go of what was selected.
+                            selectionHandler.clear(ImmersiveMapSelectionSource.TAP, x, y)
+                            return@post
+                        }
+                    }
+                    if (gesture == GRID_TAP) selectionHandler.tapBackground(x, y)
+                }
             }
         }
 
-        /** The second tap's release flies one level in toward it, as on the web, unless the finger dragged. */
+        /**
+         * The second tap's release flies one level in toward it, as on the
+         * web, unless the finger dragged. While the tile grid picks by the
+         * double tap it is the grid's, and the map does not zoom.
+         */
         override fun onDoubleTapEvent(event: MotionEvent): Boolean {
-            if (event.actionMasked == MotionEvent.ACTION_UP && !scrolledSinceDown && doubleTapZooms) {
-                val (x, y) = event.x / density.toDouble() to event.y / density.toDouble()
-                val now = System.nanoTime() / NANOS_PER_SECOND
-                command { it.doubleTapZoom(x, y, now) }
+            if (event.actionMasked == MotionEvent.ACTION_UP && !scrolledSinceDown) {
+                if (gridGesture() == GRID_DOUBLE_TAP) {
+                    tapped(event, GRID_DOUBLE_TAP)
+                } else if (doubleTapZooms) {
+                    val (x, y) = event.x / density.toDouble() to event.y / density.toDouble()
+                    val now = System.nanoTime() / NANOS_PER_SECOND
+                    command { it.doubleTapZoom(x, y, now) }
+                }
             }
             return true
         }
@@ -1111,6 +1261,11 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
         /** How far two fingers turn together before the map turns with them, radians. */
         const val ROTATION_SLOP = 0.06
+
+        /** The gestures the tile grid may pick by, as the engine numbers them (`TileGridSelection.gesture`). */
+        const val GRID_TAP = 0
+        const val GRID_DOUBLE_TAP = 1
+        const val GRID_LONG_PRESS = 2
 
         const val NANOS_PER_SECOND = 1.0e9
 

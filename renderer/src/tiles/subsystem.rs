@@ -597,6 +597,11 @@ impl FlatTilesSubsystem {
         (self.pipelines.layouts.frame.clone(), self.shared_frame_group.clone())
     }
 
+    /// The frame's camera and globe uniforms, written each frame: what the tile grid is drawn by, on the ground as the tiles are.
+    pub fn frame_uniforms(&self) -> (Buffer, Buffer) {
+        (self.camera_buffer.clone(), self.globe_buffer.clone())
+    }
+
     /// The frame's `Shadow`, written each frame: what the ground's shadow mask is drawn by.
     pub fn shadow_uniform(&self) -> Buffer {
         self.shadow_buffer.clone()
