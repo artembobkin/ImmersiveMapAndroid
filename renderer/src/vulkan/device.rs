@@ -249,7 +249,8 @@ impl Device {
             // A Mac's Vulkan makes Metal shaders that do not compile of the clip distances naga writes.
             let is_portability = offered.iter().any(|extension| extension.extension_name_as_c_str() == Ok(khr::portability_subset::NAME));
             let clip_distances = has.shader_clip_distance == vk::TRUE && !is_portability;
-            let features = vk::PhysicalDeviceFeatures::default().shader_clip_distance(clip_distances);
+            // A shader that reads past the end of a buffer gets a value of it or zero, and the GPU goes on.
+            let features = vk::PhysicalDeviceFeatures::default().shader_clip_distance(clip_distances).robust_buffer_access(true);
             let queues = [vk::DeviceQueueCreateInfo::default().queue_family_index(queue_family).queue_priorities(&[1.0])];
             let raw = instance
                 .create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&extensions).enabled_features(&features), None)
