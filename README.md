@@ -19,7 +19,7 @@ This is the start of the port. What works:
 - The buildings on the plane, from zoom 14: they rise out of the ground as their tiles arrive, in the day's or the night's colours. From zoom 16 they hide the street names behind them, and the name of a building stands on its roof.
 - The trees of the woods and the parks among them, from zoom 14, drawn with a lighter model below zoom 16.5, rising with their tiles in the day's or the night's colours. The tree model is ImmersiveMapCore's (`map-assets`).
 - Smooth edges when the app asks (the `msaa()` modifier), as the other engines' `msaa`: the world is drawn with four samples a pixel, which never leave the GPU's tile memory. Off by default: the GPU works about a half more for it.
-- The settings set in code over a style file, by modifiers as the Swift engine's: `ImmersiveMapSettings.day.msaa().zoomRange(maximum = 18.0)`. There are modifiers for the camera's ranges, bounds and gestures, the globe, the tiles' source and depth, the overview, the labels, the sky, the fog, the sun, the buildings and the trees.
+- The settings set in code over a style file, by modifiers as the Swift engine's: `ImmersiveMapSettings(ImmersiveMapStyleFile.day).msaa().zoomRange(maximum = 18.0)`. There are modifiers for the camera's ranges, bounds and gestures, the globe, the tiles' source and depth, the overview, the labels, the sky, the fog, the sun, the buildings and the trees.
 - The camera of the shared core: drag, pinch about a point, two-finger turn and tilt, the double tap's flight, the zoom and pitch ranges.
 - Rendering on demand: a frame is drawn at the next vsync after something asks for one, and nothing is drawn while nothing moves.
 
@@ -76,15 +76,15 @@ Then run the app on a device and use the map.
 
 ```kotlin
 val map = rememberImmersiveMapState()
-ImmersiveMap(ImmersiveMapSettings.day, Modifier.fillMaxSize(), map)
+ImmersiveMap(ImmersiveMapStyleFile.day, Modifier.fillMaxSize(), map)
 // Latitude and longitude in degrees, the bearing and the pitch in radians.
 map.setCameraPosition(40.7128, -74.0060, zoom = 14.0, bearing = 0.4, pitch = 1.0)
 ```
 
-The map is drawn by a style file: `ImmersiveMapSettings.day` and `ImmersiveMapSettings.night` are of the two the library ships, and `ImmersiveMapSettings(ImmersiveMapStyleFile(bytes))` is of a file made in the studio. A modifier sets a value over the file and gives new settings:
+The map is drawn by a style file, the one source of its look: `ImmersiveMapStyleFile.day` and `ImmersiveMapStyleFile.night` are the two the library ships, and `ImmersiveMapStyleFile(bytes)` is a file made in the studio. `ImmersiveMapSettings` are always made of a file, and a modifier sets a value over it and gives new settings:
 
 ```kotlin
-val settings = ImmersiveMapSettings.night
+val settings = ImmersiveMapSettings(ImmersiveMapStyleFile.night)
     .msaa()
     .zoomRange(minimum = 3.0, maximum = 18.0)
     .labelSettings(language = "ru")

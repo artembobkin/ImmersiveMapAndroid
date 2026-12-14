@@ -47,11 +47,12 @@ enum class ImmersiveMapLabelFallbackPolicy(internal val key: String) {
 
 /**
  * The map's settings: a style file and what an app's code sets over it, as
- * the Swift engine's `ImmersiveMapSettings` and its modifiers. Every value
- * is the file's until a modifier names another, and each modifier gives new
+ * the Swift engine's `ImmersiveMapSettings` and its modifiers. Settings are
+ * always made of a file, the one source of the map's look: every value is
+ * the file's until a modifier names another, and each modifier gives new
  * settings and leaves these as they were:
  *
- *     ImmersiveMap(ImmersiveMapSettings.day.msaa().zoomRange(maximum = 18.0))
+ *     ImmersiveMap(ImmersiveMapSettings(ImmersiveMapStyleFile.day).msaa().zoomRange(maximum = 18.0))
  *
  * A modifier's argument left null stays as the file states it. What the
  * file may not hold (a zoom out of its range) shows in the map's place, as
@@ -230,12 +231,6 @@ class ImmersiveMapSettings private constructor(
     override fun hashCode(): Int = 31 * styleFile.hashCode() + changes.hashCode()
 
     companion object {
-        /** The settings of the day's style the library ships. */
-        val day = ImmersiveMapSettings(ImmersiveMapStyleFile.day)
-
-        /** The settings of the night's style the library ships. */
-        val night = ImmersiveMapSettings(ImmersiveMapStyleFile.night)
-
         /** The value of a setting the file states as none. */
         private const val NULL = "null"
 

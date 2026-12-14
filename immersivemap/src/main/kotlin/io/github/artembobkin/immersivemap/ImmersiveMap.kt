@@ -120,8 +120,8 @@ private const val CREDIT_SEPARATOR = " · "
  * The map, drawn by [settings], with its data's credits in the bottom
  * right corner, which open the tiles' licence when tapped. Every setting of
  * the map is a style file's, with what the app's code sets over it by the
- * modifiers of [ImmersiveMapSettings]: [ImmersiveMapSettings.day] and
- * [ImmersiveMapSettings.night] are of the two files the library ships.
+ * modifiers of [ImmersiveMapSettings]. [ImmersiveMapStyleFile.day] and
+ * [ImmersiveMapStyleFile.night] are the two files the library ships.
  * Other settings given later are taken with the map kept on screen.
  * Settings that cannot be read show why in the map's place.
  *

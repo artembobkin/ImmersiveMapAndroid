@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.dp
 import io.github.artembobkin.immersivemap.ImmersiveMap
 import io.github.artembobkin.immersivemap.ImmersiveMapNotices
 import io.github.artembobkin.immersivemap.ImmersiveMapSettings
+import io.github.artembobkin.immersivemap.ImmersiveMapStyleFile
 import io.github.artembobkin.immersivemap.rememberImmersiveMapState
 
 /**
@@ -58,7 +59,7 @@ class MainActivity : ComponentActivity() {
             Box(Modifier.fillMaxSize()) {
                 // The map is drawn by a style file, the day's or the night's the library ships,
                 // with what the buttons set over it.
-                val settings = remember(night, smooth) { (if (night) ImmersiveMapSettings.night else ImmersiveMapSettings.day).msaa(smooth) }
+                val settings = remember(night, smooth) { ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).msaa(smooth) }
                 ImmersiveMap(settings, Modifier.fillMaxSize(), map, onFrame = { tiles = it })
                 Row(
                     Modifier

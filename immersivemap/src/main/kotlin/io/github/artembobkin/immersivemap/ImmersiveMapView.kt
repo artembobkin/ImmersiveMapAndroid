@@ -65,7 +65,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /**
      * The settings the map is drawn by: a style file
-     * ([ImmersiveMapSettings.day], [ImmersiveMapSettings.night] or a file
+     * ([ImmersiveMapStyleFile.day], [ImmersiveMapStyleFile.night] or a file
      * of the app's own) and what the app's code sets over it. Other
      * settings are taken with the map kept on screen while its tiles are
      * made again, but for what an engine reads as it is made (the glyphs,
