@@ -15,7 +15,7 @@
 //! and a far zoom's trees are among a near zoom's.
 //!
 //! The soft shadow discs under the crowns are drawn only while the shadow
-//! gate is open, which comes with the shadows.
+//! gate is open (`tree_shadow_pipeline`).
 
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ use map_style::support::RgbCurve;
 
 use super::buildings::{STANDING_DEPTH, STANDING_STENCIL};
 use crate::vulkan::passes::{FramePass, Subpass};
-use crate::vulkan::pipeline::{Color, Cull, VertexBuffer};
+use crate::vulkan::pipeline::{Blend, Color, Cull, DepthTest, VertexBuffer};
 use crate::vulkan::shader::Shader;
 use crate::vulkan::{Buffer, Device, GroupLayout, Pipeline, PipelineDescription, VulkanError};
 
@@ -245,6 +245,34 @@ pub fn tree_pipeline(device: &Arc<Device>, pass: &FramePass, standing_frame: &Gr
             depth: STANDING_DEPTH,
             stencil: Some(STANDING_STENCIL),
             color: Color::Replaced,
+            subpass: Subpass::World,
+        },
+    )
+}
+
+/// The trees' shadows: a soft disc on the ground under each crown, drawn
+/// over the roads and multiplied into them with the shadows' darkening
+/// and tint (`treeShadowVertex`). A tree is no caster of the light's
+/// windows: its disc is two triangles of its instance.
+pub fn tree_shadow_pipeline(device: &Arc<Device>, pass: &FramePass, standing_frame: &GroupLayout, tile: &GroupLayout) -> Result<Pipeline, VulkanError> {
+    let shader = Shader::new("trees", &map_shaders::module("tile/shaders/trees.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
+    Pipeline::new(
+        device,
+        pass,
+        &PipelineDescription {
+            name: "tree shadows",
+            shader: &shader,
+            constants: &[],
+            vertex: "treeShadowVertex",
+            fragment: "treeShadowFragment",
+            groups: &[standing_frame, tile],
+            buffers: &[VertexBuffer { stride: TREE_INSTANCE_STRIDE as u32, is_per_instance: true, attributes: &[(3, vk::Format::R32G32_SFLOAT, 0), (4, vk::Format::R32_SFLOAT, 8)] }],
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: Cull::None,
+            // On the ground, under what stands on it.
+            depth: DepthTest { compare: vk::CompareOp::LESS, writes: false },
+            stencil: None,
+            color: Color::Blended(Blend::MULTIPLIED),
             subpass: Subpass::World,
         },
     )

@@ -12,6 +12,7 @@ use ash::vk;
 
 use crate::frame::{self, FrameContext, Picture, RenderSubsystem};
 use crate::render_layer::RenderPassAvailability;
+use crate::shadow_pass::ShadowTargets;
 use crate::vulkan::passes::{FramePass, Targets};
 use crate::vulkan::ring::Ring;
 #[cfg(target_os = "android")]
@@ -129,9 +130,9 @@ impl Output {
     /// The picture is asked for last, once the frame's CPU work is done: the
     /// screen may keep the frame waiting for one, and what the frame waits
     /// with is then already resolved, not the next frame's work.
-    pub fn draw(&mut self, base: RenderPassAvailability, clear_color: [f32; 4], context: &FrameContext, subsystems: &mut [&mut dyn RenderSubsystem]) -> Result<bool, VulkanError> {
+    pub fn draw(&mut self, base: RenderPassAvailability, clear_color: [f32; 4], shadows: &ShadowTargets, context: &FrameContext, subsystems: &mut [&mut dyn RenderSubsystem]) -> Result<bool, VulkanError> {
         let frame = self.ring.begin()?;
-        let (world, overlay) = frame::update(base, context, &frame, subsystems)?;
+        let layers = frame::update(base, context, &frame, subsystems)?;
         self.ring.record(&frame)?;
         let index = match &self.target {
             #[cfg(target_os = "android")]
@@ -143,8 +144,8 @@ impl Output {
             self.ring.submit(frame, None)?;
             return Ok(false);
         };
-        let picture = Picture { pass: &self.pass, targets: &self.targets, index, clear_color };
-        frame::draw(&self.device, &frame, &picture, (&world, &overlay), context, subsystems);
+        let picture = Picture { pass: &self.pass, targets: &self.targets, index, clear_color, shadows };
+        frame::draw(&self.device, &frame, &picture, &layers, context, subsystems);
         match &self.target {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => {

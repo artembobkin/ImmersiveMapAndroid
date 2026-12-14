@@ -50,6 +50,8 @@ struct Inner {
     raw: vk::RenderPass,
     color: vk::Format,
     world_samples: vk::SampleCountFlags,
+    /// Whether it draws a colour: a pass of depths alone has none.
+    has_color: bool,
 }
 
 impl Drop for Inner {
@@ -132,7 +134,7 @@ impl FramePass {
             FramePass::smooth(device, color, left_in, &dependencies)
         };
         let raw = made.map_err(VulkanError::at("the frame's pass"))?;
-        Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color, world_samples })))
+        Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color, world_samples, has_color: true })))
     }
 
     /// The same pass with the world drawn in samples. They never leave the
@@ -193,6 +195,47 @@ impl FramePass {
         unsafe { device.raw().create_render_pass2(&vk::RenderPassCreateInfo2::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }
     }
 
+    /// A pass beside the frame's, drawn before it into one image of
+    /// `format`, depths or a colour, which the frame's shaders then read:
+    /// the shadow map's and the ground's shadow mask's. It is one half
+    /// (`Subpass::World`), and finds the image as the shaders read it and
+    /// leaves it so.
+    pub fn side(device: &Arc<Device>, name: &str, format: vk::Format) -> Result<FramePass, VulkanError> {
+        use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+        let has_color = format != super::image::SHADOW_MAP_FORMAT;
+        let attachments = [vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(Layout::SHADER_READ_ONLY_OPTIMAL)
+            .final_layout(Layout::SHADER_READ_ONLY_OPTIMAL)];
+        let (layout, stages, written) = if has_color {
+            (Layout::COLOR_ATTACHMENT_OPTIMAL, Stage::COLOR_ATTACHMENT_OUTPUT, Access::COLOR_ATTACHMENT_WRITE)
+        } else {
+            (Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL, Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS, Access::DEPTH_STENCIL_ATTACHMENT_READ | Access::DEPTH_STENCIL_ATTACHMENT_WRITE)
+        };
+        let reference = vk::AttachmentReference { attachment: 0, layout };
+        let references = [reference];
+        let subpass = vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS);
+        let subpasses = [if has_color { subpass.color_attachments(&references) } else { subpass.depth_stencil_attachment(&reference) }];
+        // The frame before read the image, and this one's reads it after the pass.
+        let dependencies = [
+            vk::SubpassDependency::default().src_subpass(vk::SUBPASS_EXTERNAL).dst_subpass(0).src_stage_mask(Stage::FRAGMENT_SHADER | stages).src_access_mask(Access::SHADER_READ | written).dst_stage_mask(stages).dst_access_mask(written),
+            vk::SubpassDependency::default().src_subpass(0).dst_subpass(vk::SUBPASS_EXTERNAL).src_stage_mask(stages).src_access_mask(written).dst_stage_mask(Stage::FRAGMENT_SHADER).dst_access_mask(Access::SHADER_READ),
+        ];
+        // Safety: the description lives through the call.
+        let raw = unsafe { device.raw().create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }.map_err(VulkanError::at(name))?;
+        Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color: format, world_samples: vk::SampleCountFlags::TYPE_1, has_color })))
+    }
+
+    /// Whether the pass draws a colour.
+    pub fn has_color(&self) -> bool {
+        self.0.has_color
+    }
+
     /// How many samples a pixel of `subpass` is drawn with.
     pub fn samples(&self, subpass: Subpass) -> vk::SampleCountFlags {
         if subpass == Subpass::World { self.0.world_samples } else { vk::SampleCountFlags::TYPE_1 }
@@ -247,6 +290,49 @@ impl Targets {
 }
 
 impl Drop for Targets {
+    fn drop(&mut self) {
+        for framebuffer in self.framebuffers.drain(..) {
+            self.device.discard(Garbage::Framebuffer(framebuffer));
+        }
+    }
+}
+
+/// What a pass beside the frame's (`FramePass::side`) draws into: an image,
+/// or each layer of one.
+pub struct SideTargets {
+    device: Arc<Device>,
+    pub width: u32,
+    pub height: u32,
+    /// Kept as long as its framebuffers.
+    image: Image,
+    framebuffers: Vec<vk::Framebuffer>,
+}
+
+impl SideTargets {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, image: &Image) -> Result<SideTargets, VulkanError> {
+        let (width, height) = (image.width(), image.height());
+        let whole = [image.view()];
+        let views = if image.layer_views().is_empty() { &whole[..] } else { image.layer_views() };
+        let mut targets = SideTargets { device: device.clone(), width, height, image: image.clone(), framebuffers: Vec::with_capacity(views.len()) };
+        for view in views {
+            // Safety: the view is live, and what is made goes before it.
+            let framebuffer = unsafe { device.raw().create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(pass.raw()).attachments(std::slice::from_ref(view)).width(width).height(height).layers(1), None) }.map_err(VulkanError::at("a framebuffer"))?;
+            targets.framebuffers.push(framebuffer);
+        }
+        Ok(targets)
+    }
+
+    /// The image the pass draws, as the shaders read it after.
+    pub fn image(&self) -> &Image {
+        &self.image
+    }
+
+    pub(super) fn framebuffer(&self, layer: usize) -> vk::Framebuffer {
+        self.framebuffers[layer]
+    }
+}
+
+impl Drop for SideTargets {
     fn drop(&mut self) {
         for framebuffer in self.framebuffers.drain(..) {
             self.device.discard(Garbage::Framebuffer(framebuffer));

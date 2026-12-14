@@ -57,6 +57,8 @@ use crate::labels::system_glyphs::{GlyphChoice, SystemFonts, SystemGlyphAtlas};
 use crate::labels::screen::{ScreenLabelSubsystem, SharedLabelSources};
 use crate::labels::surface::SurfaceLabelSubsystem;
 use crate::scene::{SceneSettings, frame_clear_color};
+use crate::shadow_pass::{GroundShadowMaskSubsystem, ShadowTargets};
+use crate::shadows::{ShadowInput, ShadowWindows};
 use crate::settings::{GestureSettings, LabelGlyphs, MapSettings};
 use crate::starfield::StarfieldSubsystem;
 use crate::tile_grid::TileGridSubsystem;
@@ -292,6 +294,11 @@ pub struct MapEngine {
     device: Arc<Device>,
     /// Goes before the subsystems: it waits for the GPU to be done with theirs.
     output: Output,
+    /// The shadows' passes with what they draw into, and the ground's mask among them.
+    shadow_targets: ShadowTargets,
+    /// The light's windows, kept while the camera stays inside them.
+    shadow_windows: ShadowWindows,
+    ground_shadow_mask: GroundShadowMaskSubsystem,
     flat_tiles: FlatTilesSubsystem,
     /// The screen labels, when the host shipped their images and they decoded.
     screen_labels: Option<ScreenLabelSubsystem>,
@@ -372,7 +379,7 @@ fn availability(surface: map_camera::SurfaceMode) -> RenderPassAvailability {
         map_camera::SurfaceMode::Flat => RenderSurfaceMode::Flat,
         map_camera::SurfaceMode::Spherical => RenderSurfaceMode::Spherical,
     };
-    RenderPassAvailability { render_surface_mode, labels_enabled: false, pins_enabled: false, debug_overlay_enabled: false, starfield_enabled: false, scene_models_enabled: false, app_layers_enabled: false, tile_grid_enabled: false }
+    RenderPassAvailability { render_surface_mode, labels_enabled: false, pins_enabled: false, debug_overlay_enabled: false, starfield_enabled: false, scene_models_enabled: false, app_layers_enabled: false, tile_grid_enabled: false, shadow_casters: false, shadow_windows: [false; 2] }
 }
 
 /// What a frame's view is resolved by: the file's presentation and the
@@ -425,13 +432,14 @@ impl MapEngine {
         let scene = settings.scene.clone();
         let sources = SharedLabelSources::default();
         let building_rise = crate::tiles::buildings::SharedBuildingRise::default();
+        let shadow_targets = ShadowTargets::new(&device)?;
         // Beside one another: with no file of pipelines yet, making them is the long part of the first launch.
         let (tile_grid, starfield, horizon, screen_labels, flat_tiles) = std::thread::scope(|scope| {
             let tile_grid = scope.spawn(|| TileGridSubsystem::new(&device, pass));
             let starfield = scope.spawn(|| StarfieldSubsystem::new(&device, pass, &scene));
             let horizon = scope.spawn(|| HorizonSubsystem::new(&device, pass, &scene, settings.presentation));
             let labels = label_atlases.clone().map(|atlases| scope.spawn(|| ScreenLabelSubsystem::new(&device, pass, atlases, sources.clone(), building_rise.clone(), settings.label_base)));
-            let flat_tiles = FlatTilesSubsystem::new(&device, pass, layouts, loader, tiles.tree_model.as_deref(), settings);
+            let flat_tiles = FlatTilesSubsystem::new(&device, pass, &shadow_targets, layouts, loader, tiles.tree_model.as_deref(), settings);
             (made(tile_grid), made(starfield), made(horizon), labels.map(made), flat_tiles)
         });
         let (tile_grid, starfield, horizon, mut screen_labels, mut flat_tiles) = (tile_grid?, starfield?, horizon?, screen_labels.transpose()?, flat_tiles?);
@@ -448,6 +456,7 @@ impl MapEngine {
                 labels.set_label_opacity(opacity);
             }
         }
+        let ground_shadow_mask = GroundShadowMaskSubsystem::new(&device, &shadow_targets, flat_tiles.shadow_uniform())?;
         // Every pipeline is made by now: the next launch takes them from the file.
         device.save_pipelines();
         let mut camera = CameraStateController::new(settings.camera);
@@ -457,6 +466,9 @@ impl MapEngine {
         Ok(MapEngine {
             device,
             output,
+            shadow_targets,
+            shadow_windows: ShadowWindows::default(),
+            ground_shadow_mask,
             flat_tiles,
             screen_labels,
             surface_labels,
@@ -885,9 +897,26 @@ impl MapEngine {
             && self.screen_labels.as_ref().and_then(ScreenLabelSubsystem::hides_road_names_from_zoom).is_some_and(|zoom| self.camera.planning_zoom() >= zoom);
         // A handle of its own, beside the output the frame is drawn with.
         let scene_depth = self.output.world_depth().clone();
-        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, scene_depth: &scene_depth, hides_road_names };
+        // The light's windows, before the subsystems say what casts into them.
+        let shadows = self.shadow_windows.resolve(&ShadowInput {
+            shadows: &self.scene.shadows,
+            light_direction: self.scene.light.direction,
+            surface: view.presentation.surface_mode,
+            projection_view: view.camera.projection_view,
+            eye: view.camera.eye,
+            center_world_mercator: view.presentation.camera_state.center_world_mercator,
+            flat_render_pan: view.presentation.flat.pan,
+            render_map_size: view.presentation.flat.render_map_size,
+            // The zoom the eye sees, so a zoom gesture plays the strength and the coverages.
+            zoom: view.presentation.camera_state.zoom,
+        });
+        if let Some(shadows) = &shadows {
+            self.shadow_targets.prepare(shadows.map_resolution, (self.width, self.height))?;
+        }
+        let (shadow_map, shadow_mask) = (self.shadow_targets.map().clone(), self.shadow_targets.mask().clone());
+        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask };
         let clear_color = frame_clear_color(globe_handover, &self.scene.space, self.camera.planning_zoom(), self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))).map(|value| value as f32);
-        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.flat_tiles, &mut self.horizon];
+        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.flat_tiles, &mut self.ground_shadow_mask, &mut self.horizon];
         // After the tiles, which hand it the frame's label sources as they plan.
         if labels_enabled && let Some(labels) = &mut self.screen_labels {
             subsystems.push(labels);
@@ -899,7 +928,7 @@ impl MapEngine {
         if self.show_tile_grid {
             subsystems.push(&mut self.tile_grid);
         }
-        let is_shown = self.output.draw(availability(view.presentation.surface_mode), clear_color, &context, &mut subsystems)?;
+        let is_shown = self.output.draw(availability(view.presentation.surface_mode), clear_color, &self.shadow_targets, &context, &mut subsystems)?;
         stats.tile_stats = self.flat_tiles.stats();
         if labels_enabled {
             stats.labels_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::shown_count);

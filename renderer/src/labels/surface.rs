@@ -22,6 +22,7 @@ use super::tile_labels::{LABEL_VERTEX_BYTES, TileLabels};
 use crate::frame::{FrameContext, RenderSubsystem};
 use crate::globe;
 use crate::render_layer::RenderLayer;
+use crate::tiles::subsystem::SharedGroup;
 use crate::vulkan::passes::{FramePass, Subpass};
 use crate::vulkan::pipeline::{Blend, Color, Cull, DepthTest, VertexBuffer};
 use crate::vulkan::shader::Shader;
@@ -115,7 +116,8 @@ pub struct SurfaceLabelSubsystem {
     em_texels: [f64; 2],
     /// In `Surface`'s order.
     pipelines: Vec<Pipeline>,
-    frame_group: Group,
+    /// The world's frame group, the tiles', as it is in this frame.
+    frame_group: SharedGroup,
     draw_layout: GroupLayout,
     draw_buffer: Buffer,
     draw_group: Group,
@@ -136,7 +138,7 @@ fn draws_of(device: &Arc<Device>, layout: &GroupLayout, size: u64) -> Result<(Bu
 impl SurfaceLabelSubsystem {
     /// The names over the world's frame group (`frame`, the tiles'), the
     /// text atlases of `atlases` and the frame's label `sources`.
-    pub fn new(device: &Arc<Device>, pass: &FramePass, frame: (GroupLayout, Group), atlases: &LabelAtlases, sources: SharedLabelSources) -> Result<SurfaceLabelSubsystem, VulkanError> {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, frame: (GroupLayout, SharedGroup), atlases: &LabelAtlases, sources: SharedLabelSources) -> Result<SurfaceLabelSubsystem, VulkanError> {
         let (frame_layout, frame_group) = frame;
         let shader = Shader::new("surface labels", &crate::tiles::pipelines::globe_shader("labels/shaders/surface-label.wgsl", device.capabilities.clip_distances))?;
         let draw_layout = GroupLayout::new(device, "surface label draws", &[Binding::Storage])?;
@@ -284,7 +286,9 @@ impl RenderSubsystem for SurfaceLabelSubsystem {
             return;
         }
         pass.set_pipeline(&self.pipelines[self.surface as usize]);
-        pass.set_group(0, &self.frame_group);
+        // The tiles keep it through the frame.
+        let frame_group = self.frame_group.lock().expect("the frame group").clone();
+        pass.set_group(0, &frame_group);
         pass.set_group(1, &self.draw_group);
         let mut bound_atlas = None;
         for (instance, draw) in self.draws.iter().enumerate() {

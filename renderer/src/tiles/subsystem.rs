@@ -40,7 +40,8 @@
 //! bound at strength zero), and the sphere.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -65,6 +66,7 @@ use crate::frame::{FrameContext, RenderSubsystem};
 use crate::labels::cache::label_sources;
 use crate::labels::screen::SharedLabelSources;
 use crate::render_layer::RenderLayer;
+use crate::shadow_pass::ShadowTargets;
 use crate::vulkan::passes::FramePass;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pass, Pipeline, Resource, Sampler, VulkanError};
 
@@ -229,6 +231,26 @@ struct Source {
     draws_lines: bool,
 }
 
+/// A group that is made again, as those that read it find it each frame.
+/// What a window's map was drawn of: the name of the window's fit
+/// (`ShadowFrame::fits`) and a hash of what cast into it, each tile's
+/// quarters at their height. The sun and the buildings stand still, so a
+/// map of the same contents is the same map.
+type CasterMapContents = (u64, u64);
+
+pub type SharedGroup = Arc<Mutex<Group>>;
+
+/// A tile's buildings as they may cast: its place and height in the world, and the quarters it draws.
+#[derive(Debug, Clone, Copy)]
+struct CasterSource {
+    tile: TileKey,
+    /// The tile's origin and side, in render world units.
+    square: [f64; 3],
+    z_scale: f64,
+    quarters: u8,
+    by_quarters: bool,
+}
+
 /// One tile's buildings this frame: the quarters in view, its draw record, its stencil reference.
 #[derive(Debug, Clone, Copy)]
 struct BuildingDraw {
@@ -330,6 +352,23 @@ pub struct FlatTilesSubsystem {
     /// the fog they draw in, the relief's empty lifts.
     building_pipeline: Pipeline,
     standing_group: Group,
+    standing_layout: GroupLayout,
+    /// The frame's `Shadow` (shadow.wgsl), and the windows and the mask the groups read now.
+    shadow_buffer: Buffer,
+    shadow_images: (Image, Image),
+    samplers: (Sampler, Sampler),
+    /// The buildings into the light's windows: what may cast this frame,
+    /// and each window's draws of it (the tile, its quarters, its record).
+    caster_pipeline: Pipeline,
+    caster_sources: Vec<CasterSource>,
+    caster_draws: [Vec<(TileKey, u8, u32)>; 2],
+    /// What each window's map would hold after this frame, when that is
+    /// not what it holds: the window's pass runs. `None` for a map read as it is.
+    caster_passes: [Option<CasterMapContents>; 2],
+    /// What each window's map holds, written where its pass is recorded.
+    caster_maps: [Mutex<Option<CasterMapContents>>; 2],
+    /// The frame group as the names painted on the map read it too.
+    shared_frame_group: SharedGroup,
     building_fog_buffer: Buffer,
     empty_lifts: Group,
     extrusion: ExtrusionSettings,
@@ -339,6 +378,7 @@ pub struct FlatTilesSubsystem {
     /// or it does not read), their frame, the tiles' uniform slots, their
     /// settings, the sun they are lit by and their own rise.
     tree_pipeline: Pipeline,
+    tree_shadow_pipeline: Pipeline,
     tree_tile_layout: GroupLayout,
     tree_model: Option<TreeModelMesh>,
     tree_frame_buffer: Buffer,
@@ -500,52 +540,94 @@ impl FlatTilesSubsystem {
     /// The world's frame group with its layout: the camera, the ground fog
     /// and the globe, which what lies on the ground (the names painted on
     /// the map) is drawn with as the ground is.
-    pub fn frame_bindings(&self) -> (GroupLayout, Group) {
-        (self.pipelines.layouts.frame.clone(), self.frame_group.clone())
+    pub fn frame_bindings(&self) -> (GroupLayout, SharedGroup) {
+        (self.pipelines.layouts.frame.clone(), self.shared_frame_group.clone())
+    }
+
+    /// The frame's `Shadow`, written each frame: what the ground's shadow mask is drawn by.
+    pub fn shadow_uniform(&self) -> Buffer {
+        self.shadow_buffer.clone()
+    }
+
+    /// The world's frame group and the standing frame, over the light's windows and the ground's mask.
+    fn frame_groups(&self, map: &Image, mask: &Image) -> Result<(Group, Group), VulkanError> {
+        let frame = Group::new(
+            &self.pipelines.layouts.frame,
+            "tile frame",
+            &[
+                Resource::Buffer(&self.camera_buffer),
+                Resource::Buffer(&self.overview_fade_buffer),
+                Resource::Buffer(&self.fog_buffer),
+                Resource::Buffer(&self.globe_buffer),
+                Resource::Buffer(&self.shadow_buffer),
+                Resource::Image(mask),
+                Resource::Sampler(&self.samplers.0),
+                Resource::Image(map),
+                Resource::Sampler(&self.samplers.1),
+                Resource::Buffer(&self.palette_buffer),
+            ],
+        )?;
+        // The buildings' frame: the tiles' camera and ground fog, a fog of
+        // their own, the shadows as the ground has them, the trees' frame.
+        let standing = Group::new(
+            &self.standing_layout,
+            "standing frame",
+            &[
+                Resource::Buffer(&self.camera_buffer),
+                Resource::Buffer(&self.building_fog_buffer),
+                Resource::Buffer(&self.shadow_buffer),
+                Resource::Image(map),
+                Resource::Sampler(&self.samplers.1),
+                Resource::Buffer(&self.fog_buffer),
+                Resource::Buffer(&self.tree_frame_buffer),
+                Resource::Buffer(&self.palette_buffer),
+            ],
+        )?;
+        Ok((frame, standing))
+    }
+
+    /// Has the groups read the frame's windows and mask, made again when the images are others.
+    fn take_shadow_images(&mut self, context: &FrameContext) -> Result<(), VulkanError> {
+        if self.shadow_images.0.raw() == context.shadow_map.raw() && self.shadow_images.1.raw() == context.shadow_mask.raw() {
+            return Ok(());
+        }
+        let (frame, standing) = self.frame_groups(context.shadow_map, context.shadow_mask)?;
+        if self.shadow_images.0.raw() != context.shadow_map.raw() {
+            // A new map holds nothing.
+            self.caster_maps = [Mutex::new(None), Mutex::new(None)];
+        }
+        self.shadow_images = (context.shadow_map.clone(), context.shadow_mask.clone());
+        *self.shared_frame_group.lock().expect("the frame group") = frame.clone();
+        (self.frame_group, self.standing_group) = (frame, standing);
+        Ok(())
     }
 
     /// The tiles of `loader`, which makes them by `layouts`, drawn in
     /// `pass`, the trees standing in them with `tree_model`
     /// (`map_assets::TREE_MODEL` as the host ships it; none without, or with
     /// a model that does not read).
-    pub fn new(device: &Arc<Device>, pass: &FramePass, layouts: FlatTilesLayouts, loader: TileLoader, tree_model: Option<&[u8]>, settings: &crate::settings::MapSettings) -> Result<FlatTilesSubsystem, VulkanError> {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, shadows: &ShadowTargets, layouts: FlatTilesLayouts, loader: TileLoader, tree_model: Option<&[u8]>, settings: &crate::settings::MapSettings) -> Result<FlatTilesSubsystem, VulkanError> {
         let tree_tile_layout = GroupLayout::new(device, "tree tile", &[Binding::MovingUniform])?;
         // Beside the tiles' own, as the engine makes its parts.
-        let (pipelines, building_pipeline, tree_pipeline) = std::thread::scope(|scope| {
+        let (pipelines, building_pipeline, tree_pipeline, caster_pipeline, tree_shadow_pipeline) = std::thread::scope(|scope| {
+            let tree_shadow = scope.spawn(|| trees::tree_shadow_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout));
             let building = scope.spawn(|| buildings::building_pipeline(device, pass, &layouts.buildings, &layouts.tiles.draws));
+            let caster = scope.spawn(|| buildings::caster_pipeline(device, shadows.caster_pass(), &layouts.buildings, &layouts.tiles.draws));
             let tree = scope.spawn(|| trees::tree_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout));
             let tiles = FlatTilePipelines::new(device, pass, layouts.tiles.clone());
-            (tiles, building.join().expect("the buildings' pipeline"), tree.join().expect("the trees' pipeline"))
+            (tiles, building.join().expect("the buildings' pipeline"), tree.join().expect("the trees' pipeline"), caster.join().expect("the casters' pipeline"), tree_shadow.join().expect("the trees' shadows' pipeline"))
         });
-        let (pipelines, building_pipeline, tree_pipeline) = (pipelines?, building_pipeline?, tree_pipeline?);
+        let (pipelines, building_pipeline, tree_pipeline, caster_pipeline, tree_shadow_pipeline) = (pipelines?, building_pipeline?, tree_pipeline?, caster_pipeline?, tree_shadow_pipeline?);
         let camera_buffer = frame_uniform(device, "tile camera", pipelines::CAMERA_BYTES)?;
         let overview_fade_buffer = frame_uniform(device, "tile overview fade", pipelines::OVERVIEW_FADE_BYTES)?;
         let globe_buffer = frame_uniform(device, "globe", globe::GLOBE_FRAME_BYTES)?;
         let fog_buffer = frame_uniform(device, "ground fog", pipelines::GROUND_FOG_BYTES)?;
-        // The shadows at strength zero until they are ported.
-        let no_shadows = zero_uniform(device, "no shadows", pipelines::SHADOW_BYTES)?;
-        let no_shadow_mask = texel(device, "no shadow mask", [255; 4])?;
-        let no_shadow_map = Image::no_shadow_map(device)?;
-        let linear = Sampler::linear(device)?;
-        let comparison = Sampler::comparison(device)?;
+        // The frame's shadows, none until a frame has them (`update`).
+        let shadow_buffer = frame_uniform(device, "shadow", pipelines::SHADOW_BYTES)?;
+        let samplers = (Sampler::linear(device)?, Sampler::comparison(device)?);
+        let linear = samplers.0.clone();
         // The frame's palette, written each frame in `update`.
         let palette_buffer = Buffer::per_frame(device, "tile palette", vk::BufferUsageFlags::STORAGE_BUFFER, pipelines::PALETTE_CAPACITY as u64 * pipelines::PALETTE_COLOR_BYTES)?;
-        let frame_group = Group::new(
-            &pipelines.layouts.frame,
-            "tile frame",
-            &[
-                Resource::Buffer(&camera_buffer),
-                Resource::Buffer(&overview_fade_buffer),
-                Resource::Buffer(&fog_buffer),
-                Resource::Buffer(&globe_buffer),
-                Resource::Buffer(&no_shadows),
-                Resource::Image(&no_shadow_mask),
-                Resource::Sampler(&linear),
-                Resource::Image(&no_shadow_map),
-                Resource::Sampler(&comparison),
-                Resource::Buffer(&palette_buffer),
-            ],
-        )?;
         // The relief's empty group (`GroundReliefGpu.bindEmpty`): every class's layout carries it.
         let no_relief = zero_uniform(device, "no ground relief", pipelines::GROUND_RELIEF_BYTES)?;
         let no_heights = texel(device, "no heights", [0; 4])?;
@@ -557,29 +639,15 @@ impl FlatTilesSubsystem {
         };
         let caps = [cap(true)?, cap(false)?];
         let (draws_buffer, draws_group) = draws_of(device, &pipelines.layouts.draws, 1024)?;
-        // The buildings' frame: the tiles' camera and ground fog, a fog of
-        // their own, the shadows as the ground has them, the trees' frame.
         let building_fog_buffer = frame_uniform(device, "building fog", pipelines::GROUND_FOG_BYTES)?;
         let tree_frame_buffer = frame_uniform(device, "tree frame", buildings::TREE_FRAME_BYTES)?;
-        let standing_group = Group::new(
-            &layouts.buildings.standing_frame,
-            "standing frame",
-            &[
-                Resource::Buffer(&camera_buffer),
-                Resource::Buffer(&building_fog_buffer),
-                Resource::Buffer(&no_shadows),
-                Resource::Image(&no_shadow_map),
-                Resource::Sampler(&comparison),
-                Resource::Buffer(&fog_buffer),
-                Resource::Buffer(&tree_frame_buffer),
-                Resource::Buffer(&palette_buffer),
-            ],
-        )?;
         let no_lifts = Buffer::with_contents(device, "no building lifts", vk::BufferUsageFlags::STORAGE_BUFFER, &[0; 4])?;
         let no_lift = zero_uniform(device, "no building lift", buildings::BUILDING_LIFT_UNIFORM_BYTES)?;
         let empty_lifts = Group::new(&layouts.buildings.lifts, "no building lifts", &[Resource::Buffer(&no_lifts), Resource::Buffer(&no_lift)])?;
         let tree_model = tree_model.and_then(|bytes| TreeModelMesh::new(device, bytes).map_err(|why| log::warn!("no trees: the tree model is malformed: {why}")).ok());
         let (tree_tiles, tree_tiles_group) = tree_tiles(device, &tree_tile_layout, 16)?;
+        // The frame's groups come with the shadows' images, below.
+        let nothing = Group::new(&GroupLayout::new(device, "nothing", &[])?, "nothing", &[])?;
         let mut subsystem = FlatTilesSubsystem {
             device: device.clone(),
             label_sources: None,
@@ -606,7 +674,7 @@ impl FlatTilesSubsystem {
             morph: false,
             sphere_marks: Vec::new(),
             sphere_draws: Vec::new(),
-            frame_group,
+            frame_group: nothing.clone(),
             relief_group,
             draws_buffer,
             draws_group,
@@ -614,13 +682,24 @@ impl FlatTilesSubsystem {
             placement_draws: Vec::new(),
             draws: Vec::new(),
             building_pipeline,
-            standing_group,
+            standing_group: nothing.clone(),
+            standing_layout: layouts.buildings.standing_frame.clone(),
+            shadow_buffer,
+            shadow_images: (shadows.map().clone(), shadows.mask().clone()),
+            samplers,
+            caster_pipeline,
+            caster_sources: Vec::new(),
+            caster_draws: [Vec::new(), Vec::new()],
+            caster_passes: [None; 2],
+            caster_maps: [Mutex::new(None), Mutex::new(None)],
+            shared_frame_group: Arc::new(Mutex::new(nothing)),
             building_fog_buffer,
             empty_lifts,
             extrusion: settings.scene.extrusion,
             rise: ExtrusionRise::new(),
             building_draws: Vec::new(),
             tree_pipeline,
+            tree_shadow_pipeline,
             tree_tile_layout,
             tree_model,
             tree_frame_buffer,
@@ -636,6 +715,9 @@ impl FlatTilesSubsystem {
             roads_start: 0,
             stats: TileStats::default(),
         };
+        let (frame, standing) = subsystem.frame_groups(shadows.map(), shadows.mask())?;
+        *subsystem.shared_frame_group.lock().expect("the frame group") = frame.clone();
+        (subsystem.frame_group, subsystem.standing_group) = (frame, standing);
         // The tiles stand trees once there is a model to draw them with.
         subsystem.set_trees(settings.scene.trees);
         Ok(subsystem)
@@ -977,6 +1059,7 @@ impl FlatTilesSubsystem {
     /// buildings' zoom, and the rise forgets them.
     fn record_buildings(&mut self, context: &FrameContext, placements: &[Placement]) {
         self.building_draws.clear();
+        self.caster_sources.clear();
         let is_raised = !self.sphere && context.planning_zoom >= self.extrusion.buildings_minimum_zoom;
         let deepest = self.loader.max_zoom().map_or(buildings::PROVISIONAL_DEEPEST_ZOOM, i32::from);
         let floor = buildings::minimum_draw_zoom(self.extrusion.buildings_minimum_zoom, deepest);
@@ -1014,6 +1097,8 @@ impl FlatTilesSubsystem {
             let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, ceiling, placement.quarters, extruded.by_quarters());
             // Kept off zero while the tile draws: the roofs' normals come out of the scaled matrix.
             let height_scale = self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds).max(0.001);
+            // Out of view it may still cast into it.
+            self.caster_sources.push(CasterSource { tile: key(placement.tile), square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, quarters: placement.quarters, by_quarters: extruded.by_quarters() });
             if quarters == 0 {
                 continue;
             }
@@ -1133,6 +1218,89 @@ impl FlatTilesSubsystem {
             pass.set_vertex_buffer(1, &gpu.buffer, geometry.byte_offset);
             for &(start, end) in &draw.ranges {
                 pass.draw_indexed(0..level.index_count, 0, start..end);
+            }
+        }
+    }
+
+    /// The trees' shadow discs on the ground, after the roads, in a frame with shadows.
+    fn encode_tree_shadows(&self, pass: &mut Pass<'_>) {
+        if self.tree_model.is_none() || self.tree_draws.is_empty() || !self.casts_shadows() {
+            return;
+        }
+        pass.set_pipeline(&self.tree_shadow_pipeline);
+        pass.set_group(0, &self.standing_group);
+        for draw in &self.tree_draws {
+            let Some((gpu, geometry)) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.trees.as_ref().map(|trees| (gpu, trees))) else { continue };
+            pass.set_group_at(1, &self.tree_tiles_group, draw.slot * trees::TREE_TILE_SLOT_BYTES as u32);
+            pass.set_vertex_buffer(0, &gpu.buffer, geometry.byte_offset);
+            for &(start, end) in &draw.ranges {
+                pass.draw(0..6, start..end);
+            }
+        }
+    }
+
+    /// The buildings into the light's windows (`BuildingExtrusionSubsystem.drawCasters`):
+    /// each window's draws of what stands in its square, by a record whose
+    /// matrix is the light's times the tile's, composed in doubles. With
+    /// nothing that casts the frame has no shadows.
+    fn record_casters(&mut self, context: &FrameContext) {
+        self.caster_draws.iter_mut().for_each(Vec::clear);
+        self.caster_passes = [None; 2];
+        let Some(shadows) = context.shadows else { return };
+        let ceiling = buildings::standing_ceiling(context.view.presentation.flat.render_map_size);
+        for (slot, (window, draws)) in [Some(&shadows.near), shadows.far.as_ref()].into_iter().zip(&mut self.caster_draws).enumerate() {
+            let Some(window) = window else { continue };
+            let mut contents = std::collections::hash_map::DefaultHasher::new();
+            for source in &self.caster_sources {
+                let [ox, oy, size] = source.square;
+                // What lies outside the window's square in the light's view casts outside it too.
+                let quarters = buildings::visible_quarters(&window.light_projection_view, ox, oy, size, ceiling, source.quarters, source.by_quarters);
+                if quarters == 0 {
+                    continue;
+                }
+                let scale = size / 4096.0;
+                let model = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, source.z_scale, 0.0, ox, oy, 0.0, 1.0];
+                let composed = matrix::multiply(&window.light_projection_view, &model);
+                let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
+                // The plain model's z scale after the matrix: a lift in world units rises by it.
+                for value in composed.iter().copied().chain([0.0, source.z_scale, 0.0, 0.0]) {
+                    self.records.extend_from_slice(&(value as f32).to_le_bytes());
+                }
+                draws.push((source.tile, quarters, instance));
+                (source.tile, quarters, source.z_scale.to_bits()).hash(&mut contents);
+            }
+            let contents = (shadows.fits[slot], contents.finish());
+            let held = *self.caster_maps[slot].lock().expect("the window's map");
+            self.caster_passes[slot] = (held != Some(contents)).then_some(contents);
+        }
+    }
+
+    /// Whether the frame has shadows: the light has its windows and something casts.
+    fn casts_shadows(&self) -> bool {
+        self.caster_draws.iter().any(|draws| !draws.is_empty())
+    }
+
+    /// What casts into a window of the light, both faces, one draw a run of quarters.
+    fn encode_casters(&self, pass: &mut Pass<'_>, window: usize) {
+        // Recorded, the pass leaves the map with the frame's casters, were there none.
+        *self.caster_maps[window].lock().expect("the window's map") = self.caster_passes[window];
+        let draws = &self.caster_draws[window];
+        if draws.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.caster_pipeline);
+        pass.set_group(1, &self.draws_group);
+        pass.set_group(3, &self.empty_lifts);
+        for &(tile, quarters, instance) in draws {
+            let Some(gpu) = self.resident.get(&tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
+            let Some(extruded) = &gpu.extruded else { continue };
+            pass.set_vertex_buffer(0, &gpu.buffer, extruded.vertex_offset);
+            pass.set_index_buffer(&gpu.buffer, 0, extruded.index_type);
+            for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), quarters) {
+                let end = end.min(extruded.index_count);
+                if end > start {
+                    pass.draw_indexed(extruded.first_index + start..extruded.first_index + end, 0, instance..instance + 1);
+                }
             }
         }
     }
@@ -1402,7 +1570,21 @@ impl RenderSubsystem for FlatTilesSubsystem {
     }
 
     fn layers(&self) -> &'static [RenderLayer] {
-        &[RenderLayer::PlacementStencil, RenderLayer::BuildingExtrusion, RenderLayer::FlatMapSurface, RenderLayer::FlatMapRoads, RenderLayer::GlobeVectorSurface, RenderLayer::GlobeCap]
+        &[
+            RenderLayer::ShadowCasters,
+            RenderLayer::FarShadowCasters,
+            RenderLayer::PlacementStencil,
+            RenderLayer::BuildingExtrusion,
+            RenderLayer::FlatMapSurface,
+            RenderLayer::FlatMapRoads,
+            RenderLayer::GlobeVectorSurface,
+            RenderLayer::GlobeCap,
+        ]
+    }
+
+    fn contribute_availability(&self, availability: &mut crate::render_layer::RenderPassAvailability) {
+        availability.shadow_casters = self.casts_shadows();
+        availability.shadow_windows = self.caster_passes.map(|pass| pass.is_some());
     }
 
     fn update(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
@@ -1463,6 +1645,9 @@ impl RenderSubsystem for FlatTilesSubsystem {
             self.record_draws(context, &placements);
         }
         self.record_buildings(context, &placements);
+        // Before the casters: a new map holds none of them.
+        self.take_shadow_images(context)?;
+        self.record_casters(context);
         self.record_trees(context, &placements);
         if let Some(shared) = &self.label_sources {
             let sources = label_sources(&placements, |tile| self.resident.get(&key(tile)).and_then(|resident| resident.gpu.as_ref()).map(|gpu| gpu.labels.clone()));
@@ -1482,6 +1667,9 @@ impl RenderSubsystem for FlatTilesSubsystem {
         frame.write(&self.camera_buffer, 0, &camera);
         frame.write(&self.fog_buffer, 0, &context.ground_fog.bytes());
         frame.write(&self.building_fog_buffer, 0, &context.building_fog.bytes());
+        // The shadows as the ground and what stands on it read them: none where nothing casts.
+        let shadow = context.shadows.filter(|_| self.casts_shadows()).map_or_else(crate::shadows::no_shadows, |shadows| shadows.uniform());
+        frame.write(&self.shadow_buffer, 0, &shadow);
         // The globe: its matrices under the camera the GPU draws with, the
         // sun at the camera's own zoom faded by the semantic transition, and
         // the hand-over of its look to the plane's at the geometry's.
@@ -1506,6 +1694,8 @@ impl RenderSubsystem for FlatTilesSubsystem {
 
     fn encode(&self, layer: RenderLayer, pass: &mut Pass<'_>, _context: &FrameContext) {
         match layer {
+            RenderLayer::ShadowCasters => self.encode_casters(pass, 0),
+            RenderLayer::FarShadowCasters => self.encode_casters(pass, 1),
             RenderLayer::PlacementStencil if self.sphere => self.encode_sphere_marks(pass),
             RenderLayer::GlobeVectorSurface => self.encode_sphere_draws(pass),
             RenderLayer::GlobeCap => self.encode_caps(pass),
@@ -1526,7 +1716,10 @@ impl RenderSubsystem for FlatTilesSubsystem {
                 self.encode_trees(pass);
             }
             RenderLayer::FlatMapSurface => self.encode_draws(pass, &self.draws[..self.roads_start]),
-            RenderLayer::FlatMapRoads => self.encode_draws(pass, &self.draws[self.roads_start..]),
+            RenderLayer::FlatMapRoads => {
+                self.encode_draws(pass, &self.draws[self.roads_start..]);
+                self.encode_tree_shadows(pass);
+            }
             _ => {}
         }
     }

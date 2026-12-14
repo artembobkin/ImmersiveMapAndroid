@@ -200,6 +200,39 @@ class ImmersiveMapSettings private constructor(
         "scene.extrusion.riseSeconds" to riseSeconds?.coerceAtLeast(0.0)?.json(),
     )
 
+    /**
+     * The shadows the sun casts on the flat map: the buildings' on the
+     * ground and on each other, and a soft one under each tree. `strength`
+     * is how dark they are, from the zoom they come in at. `nearCoverageMeters`
+     * and `farCoverageMeters` are the ground the sharp near window of the
+     * light and the coarse far one reach, `mapResolution` the side of each
+     * window's map in texels (256 to 4096), `maxCasterHeightMeters` the
+     * tallest thing whose shadow is whole, `normalOffsetTexels` how far along
+     * its normal a surface is read from, `softness` how wide a shadow's edge
+     * is blurred (1 to 2.5) and `tint` the colour a shadow leaves of the light.
+     */
+    fun shadows(
+        isEnabled: Boolean = true,
+        strength: ImmersiveMapZoomCurve? = null,
+        mapResolution: Int? = null,
+        nearCoverageMeters: ImmersiveMapZoomCurve? = null,
+        farCoverageMeters: ImmersiveMapZoomCurve? = null,
+        maxCasterHeightMeters: Double? = null,
+        normalOffsetTexels: Double? = null,
+        softness: ImmersiveMapZoomCurve? = null,
+        tint: ImmersiveMapRGBCurve? = null,
+    ) = changed(
+        "scene.shadows.isEnabled" to isEnabled.json(),
+        "scene.shadows.strength" to strength?.json,
+        "scene.shadows.mapResolution" to mapResolution?.json(),
+        "scene.shadows.nearCoverageMeters" to nearCoverageMeters?.json,
+        "scene.shadows.farCoverageMeters" to farCoverageMeters?.json,
+        "scene.shadows.maxCasterHeightMeters" to maxCasterHeightMeters?.json(),
+        "scene.shadows.normalOffsetTexels" to normalOffsetTexels?.json(),
+        "scene.shadows.softness" to softness?.json,
+        "scene.shadows.tint" to tint?.json,
+    )
+
     /** The trees of the woods and the parks. */
     fun trees(
         isEnabled: Boolean? = null,

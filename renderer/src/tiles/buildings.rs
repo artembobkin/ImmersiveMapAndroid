@@ -357,6 +357,33 @@ pub fn building_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &Build
     )
 }
 
+/// The buildings into a window of the light: their depths alone, both
+/// faces, by the light's matrix in each draw record (`tileExtrudedShadowVertex`).
+/// It reads the draw records and the lifts, and nothing of the frame.
+pub fn caster_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &BuildingLayouts, draws: &GroupLayout) -> Result<Pipeline, VulkanError> {
+    let shader = Shader::new("tile extruded", &map_shaders::module("tile/shaders/tile-extruded.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
+    let nothing = GroupLayout::new(device, "nothing", &[])?;
+    Pipeline::new(
+        device,
+        pass,
+        &PipelineDescription {
+            name: "tile extruded casters",
+            shader: &shader,
+            constants: &[],
+            vertex: "tileExtrudedShadowVertex",
+            fragment: "",
+            groups: &[&nothing, draws, &nothing, &layouts.lifts],
+            buffers: &[VertexBuffer { stride: EXTRUDED_VERTEX_STRIDE as u32, is_per_instance: false, attributes: &[(0, vk::Format::R16G16B16A16_SINT, 0), (4, vk::Format::R16_UINT, 10)] }],
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: Cull::None,
+            depth: STANDING_DEPTH,
+            stencil: None,
+            color: Color::Kept,
+            subpass: Subpass::World,
+        },
+    )
+}
+
 /// How far the buildings drawn over a point of the map have risen this
 /// frame, by the tile and the quarters they draw from (`plan`,
 /// `BuildingPlacement::quarters`): what a label on a roof rises by (the

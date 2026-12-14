@@ -446,6 +446,24 @@ mod tests {
     }
 
     /// A setting the file does not have and a value it may not hold are refused.
+    /// A curve is written as the settings write it: its values by their zooms.
+    #[test]
+    fn a_curve_is_a_setting_of_the_new_file() {
+        let changes = [
+            change("scene.shadows.strength", r#"{"0.0":0.3}"#),
+            change("scene.shadows.nearCoverageMeters", r#"{"14.0":4000.0,"18.0":300.0,"interpolation":"geometric"}"#),
+            change("scene.shadows.tint", r#"{"14.0":[1.0,1.0,1.0],"16.5":[0.5,0.6,0.7]}"#),
+            change("scene.shadows.mapResolution", "2048"),
+        ];
+        let file = style_file_with(map_style_file::presets::DAY_FILE, &changes).expect("the day's file with other shadows");
+        let shadows = MapSettings::from_style_file(&file, "en").expect("the new file").scene.shadows;
+        assert_eq!(shadows.strength.value_f64(9.0) as f32, 0.3);
+        assert_eq!(shadows.near_coverage_meters.value_f64(18.0), 300.0);
+        assert!((shadows.near_coverage_meters.value_f64(16.0) - (4000.0f64 * 300.0).sqrt()).abs() < 1.0);
+        assert_eq!(shadows.tint.value_f64(17.0).map(|value| (value * 10.0).round()), [5.0, 6.0, 7.0]);
+        assert_eq!(shadows.map_resolution, 2048.0);
+    }
+
     #[test]
     fn a_change_the_file_cannot_hold_is_refused() {
         let day = map_style_file::presets::DAY_FILE;

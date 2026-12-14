@@ -74,6 +74,11 @@ pub struct RenderPassAvailability {
     pub scene_models_enabled: bool,
     pub app_layers_enabled: bool,
     pub tile_grid_enabled: bool,
+    /// Whether something casts a shadow in the frame: with nothing that does, its shadows' passes are not drawn.
+    pub shadow_casters: bool,
+    /// The windows of the light, near and far, whose maps the frame draws:
+    /// the others' are read as they were drawn.
+    pub shadow_windows: [bool; 2],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +164,8 @@ mod tests {
         scene_models_enabled: true,
         app_layers_enabled: true,
         tile_grid_enabled: true,
+        shadow_casters: false,
+        shadow_windows: [false; 2],
     };
 
     fn layers(plan: &[RenderLayerPlanItem]) -> Vec<RenderLayer> {

@@ -157,6 +157,8 @@ pub struct SceneSettings {
     pub extrusion: ExtrusionSettings,
     pub trees: TreeSettings,
     pub light: SceneLightSettings,
+    /// The shadows the light casts on the flat map.
+    pub shadows: crate::shadows::ShadowSettings,
     /// The sun on the globe.
     pub globe_light: GlobeLightSettings,
 }

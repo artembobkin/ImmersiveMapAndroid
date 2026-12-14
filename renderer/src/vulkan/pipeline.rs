@@ -61,6 +61,8 @@ impl Blend {
     pub const OVER: Blend = Blend([vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA]);
     /// The same of a colour multiplied by its alpha already.
     pub const OVER_PREMULTIPLIED: Blend = Blend([vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA, vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA]);
+    /// What is there multiplied by the colour, its alpha kept.
+    pub const MULTIPLIED: Blend = Blend([vk::BlendFactor::DST_COLOR, vk::BlendFactor::ZERO, vk::BlendFactor::ZERO, vk::BlendFactor::ONE]);
     /// Light added to what is there.
     pub const ADDED: Blend = Blend([vk::BlendFactor::SRC_ALPHA, vk::BlendFactor::ONE, vk::BlendFactor::ONE, vk::BlendFactor::ONE]);
 }
@@ -82,6 +84,7 @@ pub struct PipelineDescription<'a> {
     /// The shader's override constants, by name.
     pub constants: &'a [(&'a str, f64)],
     pub vertex: &'a str,
+    /// Empty for a pipeline that writes depths alone.
     pub fragment: &'a str,
     /// The groups in the shader's order, from 0.
     pub groups: &'a [&'a GroupLayout],
@@ -156,7 +159,9 @@ impl Pipeline {
         let entry = |name: &str| CString::new(name).map_err(|_| VulkanError::new(format!("{name:?} is no name of an entry point")));
         let (vertex_entry, fragment_entry) = (entry(description.vertex)?, entry(description.fragment)?);
         let vertex_code = description.shader.spirv(ShaderStage::Vertex, description.vertex, description.constants)?;
-        let fragment_code = description.shader.spirv(ShaderStage::Fragment, description.fragment, description.constants)?;
+        // A pass of depths alone has pipelines with no fragment stage: the name is empty.
+        let has_fragment = !description.fragment.is_empty();
+        let fragment_code = if has_fragment { description.shader.spirv(ShaderStage::Fragment, description.fragment, description.constants)? } else { Vec::new() };
         let raw = device.raw();
         let set_layouts: Vec<_> = description.groups.iter().map(|group| group.raw()).collect();
         let bindings: Vec<_> = description
@@ -204,7 +209,7 @@ impl Pipeline {
             Color::Kept => target.color_write_mask(vk::ColorComponentFlags::empty()),
             Color::Blended(Blend([color_source, color_under, alpha_source, alpha_under])) => target.blend_enable(true).src_color_blend_factor(color_source).dst_color_blend_factor(color_under).src_alpha_blend_factor(alpha_source).dst_alpha_blend_factor(alpha_under),
         }];
-        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&targets);
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(if pass.has_color() { &targets[..] } else { &[] });
         let mut moving = vec![vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         if description.stencil.is_some() {
             moving.push(vk::DynamicState::STENCIL_REFERENCE);
@@ -214,7 +219,7 @@ impl Pipeline {
         unsafe {
             let module = |code: &[u32]| raw.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None).map_err(failed);
             let vertex = module(&vertex_code)?;
-            let fragment = match module(&fragment_code) {
+            let fragment = match if has_fragment { module(&fragment_code) } else { Ok(vk::ShaderModule::null()) } {
                 Ok(fragment) => fragment,
                 Err(error) => {
                     raw.destroy_shader_module(vertex, None);
@@ -228,7 +233,7 @@ impl Pipeline {
                     vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment).name(&fragment_entry),
                 ];
                 let info = vk::GraphicsPipelineCreateInfo::default()
-                    .stages(&stages)
+                    .stages(&stages[..if has_fragment { 2 } else { 1 }])
                     .vertex_input_state(&vertex_input)
                     .input_assembly_state(&assembly)
                     .viewport_state(&viewport)

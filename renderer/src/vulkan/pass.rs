@@ -11,7 +11,8 @@ use ash::vk;
 use super::buffer::Buffer;
 use super::device::Device;
 use super::group::Group;
-use super::passes::{FramePass, Targets};
+use super::passes::{FramePass, SideTargets, Targets};
+use super::turn::Turn;
 use super::pipeline::{Pipeline, TURN_RANGE};
 use super::ring::Frame;
 
@@ -37,22 +38,32 @@ pub struct Pass<'a> {
 impl<'a> Pass<'a> {
     /// Begins the pass into a picture of `targets`, cleared to `clear`.
     pub fn begin(device: &'a Device, frame: &Frame, pass: &FramePass, targets: &Targets, picture: usize, clear: [f32; 4]) -> Pass<'a> {
-        let (width, height) = (targets.width, targets.height);
         let far = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } };
         let color = vk::ClearValue { color: vk::ClearColorValue { float32: clear } };
         // The last two are a smooth world's: its samples and the first of its depth.
-        let values = [color, far, far, color, far];
+        Pass::record(device, frame, pass, targets.framebuffer(picture), (targets.width, targets.height), targets.turn, &[color, far, far, color, far])
+    }
+
+    /// Begins a pass beside the frame's into a layer of `targets`: its
+    /// depths cleared to the farthest, or its colour to `clear`. The
+    /// picture in it is upright whatever the screen's turn.
+    pub fn begin_side(device: &'a Device, frame: &Frame, pass: &FramePass, targets: &SideTargets, layer: usize, clear: [f32; 4]) -> Pass<'a> {
+        let value = if pass.has_color() { vk::ClearValue { color: vk::ClearColorValue { float32: clear } } } else { vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } } };
+        Pass::record(device, frame, pass, targets.framebuffer(layer), (targets.width, targets.height), Turn::None, &[value])
+    }
+
+    fn record(device: &'a Device, frame: &Frame, pass: &FramePass, framebuffer: vk::Framebuffer, (width, height): (u32, u32), turn: Turn, values: &[vk::ClearValue]) -> Pass<'a> {
         let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } };
         let commands = frame.commands();
         let raw = device.raw();
         // Safety: the pass and the targets are live until the frame is done.
         unsafe {
-            raw.cmd_begin_render_pass(commands, &vk::RenderPassBeginInfo::default().render_pass(pass.raw()).framebuffer(targets.framebuffer(picture)).render_area(area).clear_values(&values), vk::SubpassContents::INLINE);
+            raw.cmd_begin_render_pass(commands, &vk::RenderPassBeginInfo::default().render_pass(pass.raw()).framebuffer(framebuffer).render_area(area).clear_values(values), vk::SubpassContents::INLINE);
             // Upside down, for the shaders' y goes up as on the web and in Metal.
             raw.cmd_set_viewport(commands, 0, &[vk::Viewport { x: 0.0, y: height as f32, width: width as f32, height: -(height as f32), min_depth: 0.0, max_depth: 1.0 }]);
             raw.cmd_set_scissor(commands, 0, &[area]);
         }
-        Pass { device, commands, slot: frame.slot(), turn: targets.turn.constants((width, height)), layout: vk::PipelineLayout::null(), group_count: 0, groups: [None; GROUPS], unbound: [false; GROUPS] }
+        Pass { device, commands, slot: frame.slot(), turn: turn.constants((width, height)), layout: vk::PipelineLayout::null(), group_count: 0, groups: [None; GROUPS], unbound: [false; GROUPS] }
     }
 
     /// Goes on to the overlay. What was bound stays the world's: the overlay binds its own.

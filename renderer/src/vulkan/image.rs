@@ -19,6 +19,11 @@ use ash::vk;
 use super::buffer::RawBuffer;
 use super::device::{Device, Garbage, VulkanError};
 
+/// The depths of the shadow map: sixteen bits serve a window's depth, at half the memory of thirty-two.
+pub const SHADOW_MAP_FORMAT: vk::Format = vk::Format::D16_UNORM;
+/// The ground's shadow mask: how much light is left, one value a pixel.
+pub const SHADOW_MASK_FORMAT: vk::Format = vk::Format::R8_UNORM;
+
 /// An image with its memory and views, with nothing that frees them.
 pub(super) struct RawImage {
     raw: vk::Image,
@@ -26,6 +31,8 @@ pub(super) struct RawImage {
     view: vk::ImageView,
     /// The depth alone of an image with a stencil too: what a shader reads.
     depth_view: vk::ImageView,
+    /// Each layer alone of an image with several: what a pass draws into.
+    layer_views: Vec<vk::ImageView>,
 }
 
 impl RawImage {
@@ -33,6 +40,9 @@ impl RawImage {
     pub unsafe fn destroy(self, device: &Device) {
         // Safety: the caller's word. A null handle is let go as nothing.
         unsafe {
+            for view in self.layer_views {
+                device.raw().destroy_image_view(view, None);
+            }
             device.raw().destroy_image_view(self.depth_view, None);
             device.raw().destroy_image_view(self.view, None);
             device.raw().destroy_image(self.raw, None);
@@ -105,7 +115,7 @@ impl std::fmt::Debug for Image {
 
 fn aspects_of(format: vk::Format) -> vk::ImageAspectFlags {
     match format {
-        vk::Format::D32_SFLOAT => vk::ImageAspectFlags::DEPTH,
+        vk::Format::D32_SFLOAT | vk::Format::D16_UNORM => vk::ImageAspectFlags::DEPTH,
         vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT => vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
         _ => vk::ImageAspectFlags::COLOR,
     }
@@ -115,15 +125,21 @@ impl Image {
     /// An image with memory of its own, of the first kind in `wanted` the device has for it.
     #[allow(clippy::too_many_arguments)]
     fn new(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, usage: vk::ImageUsageFlags, view_type: vk::ImageViewType, samples: vk::SampleCountFlags, wanted: &[vk::MemoryPropertyFlags]) -> Result<Image, VulkanError> {
+        Image::layered(device, name, format, (width, height, 1), usage, view_type, samples, wanted)
+    }
+
+    /// The same of `layers` layers, with a view of each beside the view of them all.
+    #[allow(clippy::too_many_arguments)]
+    fn layered(device: &Arc<Device>, name: &str, format: vk::Format, (width, height, layers): (u32, u32, u32), usage: vk::ImageUsageFlags, view_type: vk::ImageViewType, samples: vk::SampleCountFlags, wanted: &[vk::MemoryPropertyFlags]) -> Result<Image, VulkanError> {
         let failed = VulkanError::at(name);
         let aspects = aspects_of(format);
         let extent = vk::Extent3D { width, height, depth: 1 };
-        let info = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(extent).mip_levels(1).array_layers(1).samples(samples).usage(usage);
+        let info = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(extent).mip_levels(1).array_layers(layers).samples(samples).usage(usage);
         let raw = device.raw();
         // Safety: what is made is put in `image` at once, which destroys it, whole or in part.
         unsafe {
             let handle = raw.create_image(&info, None).map_err(failed)?;
-            let mut image = Inner { device: device.clone(), image: Some(RawImage { raw: handle, memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), depth_view: vk::ImageView::null() }), aspects, width, height, memory_flags: vk::MemoryPropertyFlags::empty() };
+            let mut image = Inner { device: device.clone(), image: Some(RawImage { raw: handle, memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), depth_view: vk::ImageView::null(), layer_views: Vec::new() }), aspects, width, height, memory_flags: vk::MemoryPropertyFlags::empty() };
             let parts = image.image.as_mut().expect("made above");
             let requirements = raw.get_image_memory_requirements(handle);
             let properties = device.memory_properties();
@@ -133,13 +149,16 @@ impl Image {
             image.memory_flags = kinds[index].property_flags;
             parts.memory = raw.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(index as u32), None).map_err(failed)?;
             raw.bind_image_memory(handle, parts.memory, 0).map_err(failed)?;
-            let view = |aspects: vk::ImageAspectFlags| {
-                let range = vk::ImageSubresourceRange::default().aspect_mask(aspects).level_count(1).layer_count(1);
-                raw.create_image_view(&vk::ImageViewCreateInfo::default().image(handle).view_type(view_type).format(format).subresource_range(range), None).map_err(failed)
+            let view = |aspects: vk::ImageAspectFlags, kind: vk::ImageViewType, first: u32, count: u32| {
+                let range = vk::ImageSubresourceRange::default().aspect_mask(aspects).level_count(1).base_array_layer(first).layer_count(count);
+                raw.create_image_view(&vk::ImageViewCreateInfo::default().image(handle).view_type(kind).format(format).subresource_range(range), None).map_err(failed)
             };
-            parts.view = view(aspects)?;
+            parts.view = view(aspects, view_type, 0, layers)?;
             if aspects.contains(vk::ImageAspectFlags::STENCIL) {
-                parts.depth_view = view(vk::ImageAspectFlags::DEPTH)?;
+                parts.depth_view = view(vk::ImageAspectFlags::DEPTH, view_type, 0, layers)?;
+            }
+            for layer in 0..if layers > 1 { layers } else { 0 } {
+                parts.layer_views.push(view(aspects, vk::ImageViewType::TYPE_2D, layer, 1)?);
             }
             Ok(Image(Arc::new(image)))
         }
@@ -156,10 +175,20 @@ impl Image {
         Ok(image)
     }
 
-    /// One texel of zero depth, what a shadow map the frame does not have is bound to.
-    pub fn no_shadow_map(device: &Arc<Device>) -> Result<Image, VulkanError> {
-        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let image = Image::new(device, "no shadow map", vk::Format::D32_SFLOAT, 1, 1, usage, vk::ImageViewType::TYPE_2D_ARRAY, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
+    /// The light's two windows (`shadows`): the depths of what casts, `resolution`
+    /// texels a side, a layer a window, which a pass draws and the shaders compare with.
+    pub fn shadow_map(device: &Arc<Device>, resolution: u32) -> Result<Image, VulkanError> {
+        let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let image = Image::layered(device, "the shadow map", SHADOW_MAP_FORMAT, (resolution, resolution, 2), usage, vk::ImageViewType::TYPE_2D_ARRAY, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
+        // Left as the shaders read it, which is how a pass finds it and leaves it.
+        image.clear();
+        Ok(image)
+    }
+
+    /// The light left on the ground a pixel (`shadows`): drawn by a pass, read by the ground.
+    pub fn shadow_mask(device: &Arc<Device>, width: u32, height: u32) -> Result<Image, VulkanError> {
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let image = Image::new(device, "the ground's shadow mask", SHADOW_MASK_FORMAT, width, height, usage, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
         image.clear();
         Ok(image)
     }
@@ -214,6 +243,11 @@ impl Image {
         self.parts().view
     }
 
+    /// The views of its layers, each alone: none of an image of one layer.
+    pub(super) fn layer_views(&self) -> &[vk::ImageView] {
+        &self.parts().layer_views
+    }
+
     /// What a shader reads: the depth alone of an image with a stencil too.
     pub(super) fn read_view(&self) -> vk::ImageView {
         let parts = self.parts();
@@ -266,7 +300,7 @@ pub(super) fn record_uploads(device: &Device, commands: vk::CommandBuffer) {
             images.push((upload.image, upload.aspects, matches!(upload.work, Work::Clear)));
         }
     }
-    let range = |aspects| vk::ImageSubresourceRange::default().aspect_mask(aspects).level_count(1).layer_count(1);
+    let range = |aspects| vk::ImageSubresourceRange::default().aspect_mask(aspects).level_count(1).layer_count(vk::REMAINING_ARRAY_LAYERS);
     let barrier = |image, aspects, from: (vk::ImageLayout, vk::AccessFlags), to: (vk::ImageLayout, vk::AccessFlags)| {
         vk::ImageMemoryBarrier::default()
             .image(image)

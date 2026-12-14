@@ -983,6 +983,51 @@ fn the_buildings_stand_on_the_plane_from_their_zoom() {
 }
 
 #[test]
+fn the_buildings_cast_shadows_on_the_ground_from_their_zoom() {
+    if fixture_archive().is_none() {
+        eprintln!("no fixtures, the shadow test is skipped");
+        return;
+    }
+    let Some(mut engine) = engine() else { return };
+    starless(&mut engine);
+    // Red Square tilted, the Kremlin and Kitay-gorod in view.
+    engine.set_camera_position(55.7539, 37.6208, 15.6, 0.5, 0.9).expect("Moscow");
+    frame_with_tiles(&mut engine);
+    let shaded = engine.read_pixels().expect("offscreen");
+    keep_frame(&shaded, 1080, 1920, "shadows-moscow");
+    // The next frame reads the windows' maps as they were drawn, to the same picture.
+    validated_frame(&mut engine);
+    assert!(shaded == engine.read_pixels().expect("offscreen"), "a kept map is the same map");
+
+    // Off: the same frame, lighter where the shadows lay. The walls that
+    // face the sun are lighter with the shadows, which is the shader's cue.
+    let mut scene = engine.scene_settings();
+    scene.shadows.is_enabled = false;
+    engine.set_scene_settings(scene);
+    validated_frame(&mut engine);
+    let lit = engine.read_pixels().expect("offscreen");
+    let light = |pixel: &[u8]| pixel[..3].iter().map(|&value| u32::from(value)).sum::<u32>();
+    let darker = shaded.chunks(4).zip(lit.chunks(4)).filter(|(shaded, lit)| light(shaded) + 12 < light(lit)).count();
+    eprintln!("pixels in shadow: {darker}");
+    assert!(darker > 100_000, "the shadows lie: {darker}");
+    // The open ground of the square is lit: its middle is the same either way.
+    let middle = |pixels: &[u8]| pixel_at(pixels, 420, 760);
+    assert_eq!(middle(&shaded), middle(&lit));
+
+    // Below the shadows' zoom the buildings stand without them.
+    let mut scene = engine.scene_settings();
+    scene.shadows.is_enabled = true;
+    engine.set_scene_settings(scene.clone());
+    engine.set_camera_position(55.7539, 37.6208, 14.0, 0.5, 0.9).expect("farther");
+    frame_with_tiles(&mut engine);
+    let far = engine.read_pixels().expect("offscreen");
+    scene.shadows.is_enabled = false;
+    engine.set_scene_settings(scene);
+    validated_frame(&mut engine);
+    assert!(far == engine.read_pixels().expect("offscreen"), "no shadows at zoom 14");
+}
+
+#[test]
 fn the_trees_stand_in_the_parks_from_their_zoom() {
     if fixture_archive().is_none() {
         eprintln!("no fixtures, the tree test is skipped");
