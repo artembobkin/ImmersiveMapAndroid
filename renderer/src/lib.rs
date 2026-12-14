@@ -20,6 +20,7 @@ pub mod output;
 pub mod pins;
 pub mod render_layer;
 pub mod scene;
+pub mod screen;
 pub mod settings;
 pub mod shadow_pass;
 pub mod shadows;

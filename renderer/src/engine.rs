@@ -62,6 +62,7 @@ use crate::shadows::{ShadowInput, ShadowWindows};
 use crate::settings::{GestureSettings, LabelGlyphs, MapSettings};
 use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
+use crate::screen::ScreenProjection;
 use crate::tile_grid::TileGridSubsystem;
 use map_style::style::{Attribution, AttributionCredit, BaseColors};
 
@@ -353,6 +354,8 @@ pub struct MapEngine {
     flight: CameraFlightAnimator,
     /// Where a flight the app asked for lands, to the last bit: the flight's own last step is near it.
     flight_landing: Option<CameraState>,
+    /// How the last frame laid the Earth on the screen: what a tap is answered by.
+    projection: Option<ScreenProjection>,
     /// The globe's turn on after a fling (`end_pan_with_velocity`).
     pan_inertia: PanInertia,
     /// The credits of the map's data (`TileSettings::resolved_attribution`).
@@ -519,6 +522,7 @@ impl MapEngine {
             pixels_per_point: pixels_per_point.max(0.1),
             flight: CameraFlightAnimator::default(),
             flight_landing: None,
+            projection: None,
             pan_inertia: PanInertia::new(PanInertiaConfiguration::from_settings(&settings.camera)),
             attribution: tiles.resolved_attribution(&settings.overview),
         })
@@ -655,6 +659,24 @@ impl MapEngine {
     /// The pin the last frame drew at a point, in points from the top left as the gestures are: what a tap there finds.
     pub fn pin_at(&self, x: f64, y: f64) -> Option<u64> {
         self.pins.as_ref()?.pin_at(x * self.pixels_per_point, y * self.pixels_per_point, self.height)
+    }
+
+    /// The coordinate under a point of the view, in points from its top
+    /// left: latitude and longitude, degrees, by the frame last drawn, on
+    /// the plane, the globe and the unroll alike. `None` where the point is
+    /// not on the map (off the globe's disc, above a tilted map's
+    /// horizon), and before the first frame.
+    pub fn coordinate_at(&self, x: f64, y: f64) -> Option<[f64; 2]> {
+        self.projection.as_ref()?.coordinate_at(x * self.pixels_per_point, y * self.pixels_per_point)
+    }
+
+    /// The point of the view a coordinate is drawn at, in points from its
+    /// top left, by the frame last drawn: `None` on the far side of the
+    /// globe and behind the camera. A point outside the view is still a
+    /// point: the place is on the map and off the screen.
+    pub fn point_for(&self, latitude: f64, longitude: f64) -> Option<[f64; 2]> {
+        let [x, y] = self.projection.as_ref()?.point_for(latitude, longitude)?;
+        Some([x / self.pixels_per_point, y / self.pixels_per_point])
     }
 
     /// The frames' clock now, seconds.
@@ -1020,6 +1042,7 @@ impl MapEngine {
         }
         let (shadow_map, shadow_mask) = (self.shadow_targets.map().clone(), self.shadow_targets.mask().clone());
         let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask };
+        let projection = ScreenProjection::new(&context);
         let clear_color = frame_clear_color(globe_handover, &self.scene.space, self.camera.planning_zoom(), self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))).map(|value| value as f32);
         let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.flat_tiles, &mut self.ground_shadow_mask, &mut self.horizon];
         // After the tiles, which hand it the frame's label sources as they plan.
@@ -1039,6 +1062,7 @@ impl MapEngine {
         }
         let is_shown = self.output.draw(availability(view.presentation.surface_mode), clear_color, &self.shadow_targets, &context, &mut subsystems)?;
         stats.tile_stats = self.flat_tiles.stats();
+        self.projection = Some(projection);
         stats.pins_shown = self.pins.as_ref().map_or(0, |pins| pins.drawn_count() as usize);
         if labels_enabled {
             stats.labels_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::shown_count);

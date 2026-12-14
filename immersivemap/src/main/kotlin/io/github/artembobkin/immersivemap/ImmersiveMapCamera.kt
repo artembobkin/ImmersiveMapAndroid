@@ -3,6 +3,7 @@
 
 package io.github.artembobkin.immersivemap
 
+import android.graphics.PointF
 import android.os.Handler
 import android.os.Looper
 import kotlin.time.Duration
@@ -63,6 +64,7 @@ class ImmersiveMapCameraController {
     var onCameraPositionChanged: ((ImmersiveMapCameraPosition) -> Unit)? = null
 
     private val main = Handler(Looper.getMainLooper())
+    @Volatile
     private var view: ImmersiveMapView? = null
     private val pending = ArrayList<(ImmersiveMapView) -> Unit>()
 
@@ -88,6 +90,18 @@ class ImmersiveMapCameraController {
 
     /** Where the camera stood in the last frame, or was last put: null before either. */
     fun currentCameraPosition(): ImmersiveMapCameraPosition? = position
+
+    /**
+     * The coordinate under a point of the map's view, pixels from its top
+     * left: a tap's place, or the view's centre where a reticle stands.
+     * Null where the point is not on the map, with no map, and before the
+     * map's first frame. The answer is by the frame last drawn: a jump
+     * shows in it after the next one.
+     */
+    fun coordinateAt(x: Float, y: Float): GeoCoordinate? = view?.coordinateAt(x, y)
+
+    /** The point of the map's view a coordinate is drawn at, the other way round, with the same limits. */
+    fun pointFor(coordinate: GeoCoordinate): PointF? = view?.pointFor(coordinate)
 
     /** Gives a command to the map on the main thread, or keeps it for the map to come. */
     private fun command(command: (ImmersiveMapView) -> Unit) {

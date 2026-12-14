@@ -6,6 +6,7 @@
 //! a pin whose coordinate changed glides to its new place along the great
 //! circle, and a selected pin breathes.
 
+use crate::screen::ProjectionBasis;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 
@@ -120,28 +121,6 @@ pub mod breath {
         let entry = 0.5 - 0.5 * ((elapsed / ENTRY_DURATION).clamp(0.0, 1.0) * PI).cos();
         let amplitude = (1.0 - MINIMUM_SCALE) * entry;
         [(1.0 - amplitude * horizontal_share) as f32, (1.0 - amplitude * (1.0 - horizontal_share)) as f32]
-    }
-}
-
-/// What the projection reads of a coordinate, worked out once for a pin that stands still.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ProjectionBasis {
-    /// The unit direction from the earth's centre.
-    pub sphere_unit: [f64; 3],
-    /// The longitude across the world, 0 to 1.
-    pub normalized_world_x: f64,
-    /// The Mercator y, -1 at the south edge to 1 at the north.
-    pub mercator_y: f64,
-}
-
-impl ProjectionBasis {
-    pub fn new([latitude, longitude]: [f64; 2]) -> ProjectionBasis {
-        let (latitude, longitude) = (latitude.to_radians(), longitude.to_radians());
-        ProjectionBasis {
-            sphere_unit: [latitude.cos() * longitude.sin(), latitude.sin(), latitude.cos() * longitude.cos()],
-            normalized_world_x: (longitude + PI) / (2.0 * PI),
-            mercator_y: map_geo::projection::y_mercator_normalized(latitude),
-        }
     }
 }
 

@@ -24,17 +24,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use ash::vk;
-use map_camera::SurfaceMode;
 use map_frame::pins::{FLAG_EVENT, FLAG_SELECTED, PIN_INPUT_STRIDE, PinCollisionSolver, PinSolveParameters, math as collision};
-use map_geo::unroll;
 
 use self::atlas::{PinAtlasCells, Slot, badges};
 use self::fades::{ACTIVE_ALPHA_THRESHOLD, PinFades};
-use self::presentation::{PinPresentation, PresentedPin, ProjectionBasis};
+use self::presentation::{PinPresentation, PresentedPin};
 use self::style::{CountBadgeStyle, PinShapeMetrics, PinStyle};
 use crate::frame::{FrameContext, RenderSubsystem};
-use crate::globe::GlobeFrameConstants;
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
+use crate::screen::ScreenProjection;
 use crate::settings::{PinSettings, PinShape, PinShapeKind, PinShapePoint, PinShapeRect};
 use crate::vulkan::passes::{FramePass, Subpass};
 use crate::vulkan::pipeline::{Blend, Color, Cull, DepthTest};
@@ -146,81 +144,6 @@ fn frame_constants(style: &PinStyle, badge: &CountBadgeStyle, beam_color: [f32; 
     put(&mut bytes, 44, &[badge.size_px, badge.size_px]);
     put(&mut bytes, 46, &badge.origin_px);
     bytes
-}
-
-/// `value` wrapped into a world copy of `size` centred on zero.
-fn wrap_centered(value: f64, size: f64) -> f64 {
-    value - size * ((value + size * 0.5) / size).floor()
-}
-
-/// A frame's projection of a coordinate onto the screen (the web's `GeoScreenProjectionMath`).
-struct Projection {
-    is_flat: bool,
-    /// The CPU's projection-view, column-major.
-    matrix: [f64; 16],
-    half_viewport: [f64; 2],
-    flat_map_size: f64,
-    flat_pan: [f64; 2],
-    globe: map_geo::GlobeUniform,
-    constants: GlobeFrameConstants,
-    eye: [f64; 3],
-}
-
-impl Projection {
-    fn new(context: &FrameContext) -> Projection {
-        let view = context.view;
-        let presentation = &view.presentation;
-        Projection {
-            is_flat: presentation.surface_mode == SurfaceMode::Flat,
-            matrix: view.camera.projection_view,
-            half_viewport: [f64::from(context.draw_width) * 0.5, f64::from(context.draw_height) * 0.5],
-            flat_map_size: presentation.flat.render_map_size,
-            flat_pan: presentation.flat.pan,
-            globe: presentation.globe,
-            // The sphere's world matrix does not depend on the camera.
-            constants: GlobeFrameConstants::new(&presentation.globe, &map_geo::matrix::IDENTITY),
-            eye: view.camera.eye,
-        }
-    }
-
-    /// Where a coordinate is on the screen, device pixels from the bottom
-    /// left, and how much of it the globe's horizon leaves: `None` behind
-    /// the camera or the planet.
-    fn project(&self, basis: &ProjectionBasis) -> Option<([f32; 2], f32)> {
-        let (world, alpha) = if self.is_flat {
-            let half = self.flat_map_size * 0.5;
-            let x = wrap_centered(basis.normalized_world_x * self.flat_map_size - half + self.flat_pan[0] * half, self.flat_map_size);
-            ([x, (basis.mercator_y - self.flat_pan[1]) * half, 0.0], None)
-        } else {
-            let (w, unit) = (&self.constants.sphere_world, basis.sphere_unit);
-            let sphere = [0, 1, 2].map(|row| w[row] * unit[0] + w[4 + row] * unit[1] + w[8 + row] * unit[2] + w[12 + row]);
-            let map_geo::GlobeUniform { transition, radius, pan_x, .. } = self.globe;
-            let (mut world, mut clearance) = (sphere, None);
-            if transition > 0.0 {
-                let (map_size, half) = (self.constants.map_size, self.constants.map_size * 0.5);
-                let flat = [wrap_centered(basis.normalized_world_x * map_size - half + pan_x * half, map_size), (basis.mercator_y - self.constants.pan_mercator_y) * half];
-                world = unroll::world_position(sphere, flat, transition, radius);
-                clearance = Some(unroll::cut_clearance(sphere, flat, transition, radius));
-            }
-            // A pin fades over the limb, and where the unroll cuts the sphere open.
-            let mut alpha = unroll::horizon_alpha(world, self.eye, transition, radius);
-            if let Some(clearance) = clearance {
-                alpha *= map_geo::ease::smooth(clearance / 0.05);
-            }
-            (world, Some(alpha))
-        };
-        let (m, [x, y, z]) = (&self.matrix, world);
-        let clip_w = m[3] * x + m[7] * y + m[11] * z + m[15];
-        if clip_w.is_nan() || clip_w <= 0.0 {
-            return None;
-        }
-        let alpha = alpha.unwrap_or(1.0);
-        if alpha.is_nan() || alpha <= 0.0 {
-            return None;
-        }
-        let clip = [m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13]];
-        Some(([((clip[0] / clip_w + 1.0) * self.half_viewport[0]) as f32, ((clip[1] / clip_w + 1.0) * self.half_viewport[1]) as f32], alpha as f32))
-    }
 }
 
 /// A pin of the frame after the projection and the fades.
@@ -551,7 +474,7 @@ impl PinsSubsystem {
     fn project(&mut self, context: &FrameContext) {
         self.presentation.presented(context.time_seconds, &mut self.presented);
         self.projected.clear();
-        let projection = Projection::new(context);
+        let projection = ScreenProjection::new(context);
         let (width, height) = (context.draw_width as f32, context.draw_height as f32);
         // The cull margin: the farthest a pin is pushed plus twice its size (the body, the flower's ring, the cone to its place).
         let cull_margin = (self.look.settings.max_offset_px + self.look.parameters.pin_size_px * 2.0) as f32;

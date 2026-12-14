@@ -7,6 +7,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.PointF
 import android.net.ConnectivityManager
 import android.net.Network
 import android.os.Handler
@@ -121,10 +122,66 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Called on the main thread for a tap on a pin. */
     var onPinTap: ((ImmersiveMapPinTapEvent) -> Unit)? = null
 
+    /** The pins as a feature a tap picks from and the selection marks. */
+    private val pinSelection = object : SelectableMapFeature {
+        override val kind = ImmersiveMapSelection.Kind.pin
+
+        override fun contains(objectId: Long) = pins?.pin(objectId) != null
+
+        override fun setSelected(isSelected: Boolean, objectId: Long) {
+            pins?.update(objectId, isSelected = isSelected)
+        }
+
+        override fun deliverTap(objectId: Long, x: Float, y: Float): Boolean {
+            val listener = onPinTap ?: return false
+            val pin = pins?.pin(objectId) ?: return false
+            listener(ImmersiveMapPinTapEvent(pin, x, y))
+            return true
+        }
+    }
+    private val selectionHandler = SelectionHandler(listOf(pinSelection))
+
+    /**
+     * What the map has selected: a tap on a pin selects it, one on the bare
+     * map lets go of it, and the app selects and clears from code. Main thread.
+     */
+    var selection: ImmersiveMapSelectionController?
+        get() = selectionHandler.controller
+        set(value) {
+            selectionHandler.controller = value
+        }
+
+    /**
+     * The coordinate under a point of the view, pixels from its top left,
+     * by the frame last drawn, on the globe, the plane and the unroll
+     * alike. Null where the point is not on the map (off the globe's disc,
+     * above a tilted map's horizon), and before the first frame. It waits
+     * for a frame being drawn.
+     */
+    fun coordinateAt(x: Float, y: Float): GeoCoordinate? =
+        ask { it.coordinateAt(x / density.toDouble(), y / density.toDouble()) }?.let { GeoCoordinate(it[0], it[1]) }
+
+    /**
+     * The point of the view a coordinate is drawn at, pixels from its top
+     * left, by the frame last drawn. Null where the map does not show it:
+     * the far side of the globe, behind the camera. A point outside the
+     * view is still a point.
+     */
+    fun pointFor(coordinate: GeoCoordinate): PointF? =
+        ask { it.pointFor(coordinate.latitude, coordinate.longitude) }?.let { PointF((it[0] * density).toFloat(), (it[1] * density).toFloat()) }
+
+    /** An answer of the engine's, from any thread: null with no engine, and from one destroyed meanwhile. */
+    private fun <T> ask(question: (ImmersiveMapEngine) -> T?): T? = try {
+        engine?.let(question)
+    } catch (gone: IllegalStateException) {
+        null
+    }
+
     private val renderThread = HandlerThread("ImmersiveMapRender").apply { start() }
     private val render = Handler(renderThread.looper)
 
-    /** The engine, null with no surface. Read and written on the render thread only. */
+    /** The engine, null with no surface. Written on the render thread, which alone commands it: other threads only ask ([ask]). */
+    @Volatile
     private var engine: ImmersiveMapEngine? = null
     private var frameRequested = false
 
@@ -230,6 +287,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /** The controller's pins changed, on any thread. */
     private val pinsChanged: () -> Unit = {
+        // The selected pin may be gone.
+        post { selectionHandler.featureChanged() }
         if (pinsAwaited.compareAndSet(false, true)) {
             render.post {
                 pinsAwaited.set(false)
@@ -545,14 +604,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             return true
         }
 
-        /** A tap that no second tap followed: on a pin it is the app's ([onPinTap]). */
+        /** A tap that no second tap followed: on a pin it is the app's ([onPinTap], [selection]), and on the bare map it ends the selection. */
         override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
-            val listener = onPinTap ?: return false
             val (x, y) = event.x to event.y
+            // The frame on screen says what was tapped: the answer follows the frames in the render thread's queue.
             render.post {
-                val id = engine?.pinAt(x / density.toDouble(), y / density.toDouble()) ?: return@post
-                val pin = shownPins?.pin(id.toLong()) ?: return@post
-                post { listener(ImmersiveMapPinTapEvent(pin, x, y)) }
+                val pin = engine?.pinAt(x / density.toDouble(), y / density.toDouble())
+                post { selectionHandler.tap(pin?.let { ImmersiveMapSelection(ImmersiveMapSelection.Kind.pin, it.toLong()) }, x, y) }
             }
             return true
         }

@@ -133,6 +133,7 @@ private const val CREDIT_SEPARATOR = " · "
  * [pins] are the pins the map shows, changed through their controller, and
  * [onPinTap] is called for a tap on one. [camera] moves the camera from
  * the app's code, flights among its moves, and hears where it stands.
+ * [selection] is what the map has selected: a tap on a pin selects it.
  */
 @Composable
 fun ImmersiveMap(
@@ -142,6 +143,7 @@ fun ImmersiveMap(
     pins: ImmersiveMapPinsController? = null,
     onPinTap: ((ImmersiveMapPinTapEvent) -> Unit)? = null,
     camera: ImmersiveMapCameraController? = null,
+    selection: ImmersiveMapSelectionController? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     val uriHandler = LocalUriHandler.current
@@ -161,11 +163,13 @@ fun ImmersiveMap(
                 view.onPinTap = onPinTap
                 view.pins = pins
                 view.cameraController = camera
+                view.selection = selection
                 view.settings = settings
             },
             onRelease = { view ->
                 state.detach()
                 view.cameraController = null
+                view.selection = null
             },
         )
         if (credits.isNotEmpty()) BasicText(
@@ -190,5 +194,6 @@ fun ImmersiveMap(
     pins: ImmersiveMapPinsController? = null,
     onPinTap: ((ImmersiveMapPinTapEvent) -> Unit)? = null,
     camera: ImmersiveMapCameraController? = null,
+    selection: ImmersiveMapSelectionController? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
-) = ImmersiveMap(remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, camera, onFrame)
+) = ImmersiveMap(remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, camera, selection, onFrame)

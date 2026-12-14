@@ -528,6 +528,20 @@ impl ImmersiveMapEngine {
         self.engine().pin_at(x, y)
     }
 
+    /// The latitude and longitude, degrees, under a point of the view, in
+    /// points from its top left, by the frame last drawn. Nothing where
+    /// the point is not on the map, and before the first frame.
+    pub fn coordinate_at(&self, x: f64, y: f64) -> Option<Vec<f64>> {
+        self.engine().coordinate_at(x, y).map(Vec::from)
+    }
+
+    /// The point of the view a coordinate is drawn at, in points from its
+    /// top left, by the frame last drawn. Nothing on the far side of the
+    /// globe and behind the camera.
+    pub fn point_for(&self, latitude: f64, longitude: f64) -> Option<Vec<f64>> {
+        self.engine().point_for(latitude, longitude).map(Vec::from)
+    }
+
     /// A tilt of the camera by an angle, radians.
     pub fn tilt(&self, delta: f64) {
         self.engine().tilt(delta);

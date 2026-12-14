@@ -129,6 +129,33 @@ fn a_two_finger_drag_down_tilts_and_up_levels() {
 }
 
 #[test]
+fn a_point_of_the_screen_and_its_coordinate_are_each_other() {
+    let Some(mut engine) = engine() else { return };
+    assert_eq!(engine.coordinate_at(10.0, 10.0), None, "nothing is answered before a frame");
+    let (width, height) = (1080.0, 1920.0);
+    // Looking down at the plane, tilted and turned over it, on the globe, and half way through the unroll.
+    for (latitude, longitude, zoom, bearing, pitch) in [(55.75, 37.62, 12.0, 0.0, 0.0), (40.7128, -74.006, 14.0, 0.4, 1.0), (48.0, 10.0, 2.0, 0.0, 0.0), (48.0, 10.0, 6.5, 0.2, 0.3)] {
+        engine.set_camera_position(latitude, longitude, zoom, bearing, pitch).expect("a camera");
+        validated_frame(&mut engine);
+        let [x, y] = engine.point_for(latitude, longitude).expect("the camera looks at it");
+        assert!((x - width / 2.0).abs() < 0.5 && (y - height / 2.0).abs() < 0.5, "zoom {zoom}: {x} {y}");
+        for (x, y) in [(width / 2.0, height / 2.0), (width * 0.2, height * 0.7), (width * 0.9, height * 0.55)] {
+            let [at_latitude, at_longitude] = engine.coordinate_at(x, y).unwrap_or_else(|| panic!("zoom {zoom}: ({x}, {y}) is on the map"));
+            let [back_x, back_y] = engine.point_for(at_latitude, at_longitude).expect("what is under a point is drawn");
+            assert!((back_x - x).abs() < 0.5 && (back_y - y).abs() < 0.5, "zoom {zoom}: ({x}, {y}) came back as ({back_x}, {back_y})");
+        }
+    }
+    // Off the globe's disc there is no place, nor above a tilted map's horizon, nor is the far side of the globe drawn.
+    engine.set_camera_position(48.0, 10.0, 1.0, 0.0, 0.0).expect("the globe");
+    validated_frame(&mut engine);
+    assert_eq!(engine.coordinate_at(2.0, 2.0), None);
+    assert_eq!(engine.point_for(-48.0, -170.0), None);
+    engine.set_camera_position(40.7128, -74.006, 14.0, 0.0, 1.2).expect("tilted");
+    validated_frame(&mut engine);
+    assert_eq!(engine.coordinate_at(width / 2.0, 2.0), None);
+}
+
+#[test]
 fn the_camera_flies_to_a_position_the_app_names() {
     use map_renderer::{FlightAltitude, FlightRoute};
     let Some(mut engine) = engine() else { return };

@@ -46,6 +46,7 @@ import io.github.artembobkin.immersivemap.ImmersiveMapCameraPosition
 import io.github.artembobkin.immersivemap.ImmersiveMapNotices
 import io.github.artembobkin.immersivemap.ImmersiveMapPin
 import io.github.artembobkin.immersivemap.ImmersiveMapPinsController
+import io.github.artembobkin.immersivemap.ImmersiveMapSelectionController
 import io.github.artembobkin.immersivemap.ImmersiveMapSettings
 import io.github.artembobkin.immersivemap.ImmersiveMapStyleFile
 import io.github.artembobkin.immersivemap.rememberImmersiveMapState
@@ -71,14 +72,20 @@ class MainActivity : ComponentActivity() {
             var smooth by remember { mutableStateOf(false) }
             var notices by remember { mutableStateOf(false) }
             val pins = remember { ImmersiveMapPinsController() }
-            val camera = remember { ImmersiveMapCameraController() }
             var pinned by remember { mutableStateOf(false) }
+            val camera = remember { ImmersiveMapCameraController() }
+            val selection = remember { ImmersiveMapSelectionController() }
+            var dropped by remember { mutableIntStateOf(0) }
+            selection.onMapBackgroundTap = { x, y ->
+                val coordinate = camera.coordinateAt(x, y)
+                if (pinned && coordinate != null) pins.add(ImmersiveMapPin(1000L + dropped, coordinate, numberPicture(++dropped)))
+            }
             Box(Modifier.fillMaxSize()) {
                 // The map is drawn by a style file, the day's or the night's the library ships,
                 // with what the buttons set over it.
                 val settings = remember(night, smooth) { ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).msaa(smooth) }
-                // A tap on a pin selects it, or lets it go.
-                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, onPinTap = { tap -> pins.update(tap.pin.id, isSelected = !tap.pin.isSelected) }, camera = camera, onFrame = { tiles = it })
+                // A tap on a pin selects it, and one on the bare map lets it go and, with the pins on, drops a pin there.
+                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, onFrame = { tiles = it })
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)
