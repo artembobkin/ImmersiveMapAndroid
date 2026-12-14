@@ -34,6 +34,11 @@ pub enum Subpass {
 /// subpasses. By its power rails that costs 5 mW of the GPU's 120 at 60
 /// frames a second, and nothing in the phone's memory, against an overlay
 /// with no depth at all.
+///
+/// It is what keeps the map from four samples a pixel: with them the
+/// unmerged subpasses carry every sample out of the tile and back, 240 mW
+/// more of the GPU's and 400 of the memory's, and merged they cost 36 and
+/// nothing. Smooth edges need the halos ordered without this depth first.
 pub const OVERLAY_DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 
 struct Inner {
