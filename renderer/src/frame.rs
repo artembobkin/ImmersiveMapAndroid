@@ -45,6 +45,8 @@ pub struct FrameContext<'a> {
     pub pixels_per_point: f64,
     /// The camera's planning zoom, the one tiles and style fades answer.
     pub planning_zoom: f64,
+    /// The camera's zoom followed over a few frames (`AnimatedZoom`): what the air is dressed by.
+    pub animated_zoom: f64,
     /// The frame's view of the shared core: presentation, render camera, coverage.
     pub view: &'a View<'a>,
     /// The projection-view the GPU draws with, its depth in the GPU's range.

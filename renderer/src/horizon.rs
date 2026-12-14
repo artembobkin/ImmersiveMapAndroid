@@ -400,7 +400,7 @@ impl RenderSubsystem for HorizonSubsystem {
             presentation: &self.presentation,
             map_color: [0, 1, 2].map(|i| f64::from(context.base_colors.map[i])),
             transition: presentation.transition,
-            zoom: presentation.camera_state.zoom,
+            zoom: context.animated_zoom,
             globe: presentation.globe,
             surface: presentation.surface_mode,
             eye: view.camera.eye,

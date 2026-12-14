@@ -413,7 +413,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             }
         }
         when (taken) {
-            true -> report(null)
+            true -> {
+                report(null)
+                doubleTapZooms = current.isDoubleTapZoomEnabled()
+            }
             // The settings ask for what an engine reads as it is made: a new one, where the camera is.
             false -> {
                 pendingCamera = current.cameraPosition().toDoubleArray()
@@ -448,6 +451,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
         val made = engine ?: return
         report(null)
+        doubleTapZooms = made.isDoubleTapZoomEnabled()
         pendingCamera?.let { camera ->
             made.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
             pendingCamera = null
@@ -604,20 +608,31 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             return true
         }
 
-        /** A tap that no second tap followed: on a pin it is the app's ([onPinTap], [selection]), and on the bare map it ends the selection. */
+        /** With no double tap to wait for, a tap is one as the finger lifts. */
+        override fun onSingleTapUp(event: MotionEvent): Boolean {
+            if (!doubleTapZooms) tapped(event)
+            return true
+        }
+
+        /** A tap that no second tap followed. */
         override fun onSingleTapConfirmed(event: MotionEvent): Boolean {
+            if (doubleTapZooms) tapped(event)
+            return true
+        }
+
+        /** A tap: on a pin it is the app's ([onPinTap], [selection]), and on the bare map it ends the selection. */
+        private fun tapped(event: MotionEvent) {
             val (x, y) = event.x to event.y
             // The frame on screen says what was tapped: the answer follows the frames in the render thread's queue.
             render.post {
                 val pin = engine?.pinAt(x / density.toDouble(), y / density.toDouble())
                 post { selectionHandler.tap(pin?.let { ImmersiveMapSelection(ImmersiveMapSelection.Kind.pin, it.toLong()) }, x, y) }
             }
-            return true
         }
 
         /** The second tap's release flies one level in toward it, as on the web, unless the finger dragged. */
         override fun onDoubleTapEvent(event: MotionEvent): Boolean {
-            if (event.actionMasked == MotionEvent.ACTION_UP && !scrolledSinceDown) {
+            if (event.actionMasked == MotionEvent.ACTION_UP && !scrolledSinceDown && doubleTapZooms) {
                 val (x, y) = event.x / density.toDouble() to event.y / density.toDouble()
                 val now = System.nanoTime() / NANOS_PER_SECOND
                 command { it.doubleTapZoom(x, y, now) }
@@ -647,6 +662,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /** Whether the finger down now has dragged the map: its release is no tap. */
     private var scrolledSinceDown = false
+
+    /** Whether a double tap zooms in, as the style file the engine draws by states it (`camera.isDoubleTapZoomEnabled`). */
+    @Volatile
+    private var doubleTapZooms = true
 
     /** The drag's velocity, from the first finger down to the last one up. */
     private var velocity: VelocityTracker? = null
@@ -805,7 +824,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val translationY = tiltTranslationY
         tiltTranslationX = 0.0
         tiltTranslationY = 0.0
-        if (translationY != 0.0) command { it.tiltByDrag(translationY) }
+        val now = System.nanoTime() / NANOS_PER_SECOND
+        if (translationY != 0.0) command { it.tiltByDrag(translationY, now) }
     }
 
     private companion object {

@@ -101,6 +101,12 @@ class ImmersiveMapSettings private constructor(
         return ImmersiveMapSettings(styleFile, all)
     }
 
+    /** These settings with none of the named changes. */
+    private fun without(vararg paths: String): ImmersiveMapSettings {
+        if (paths.none { it in changes }) return this
+        return ImmersiveMapSettings(styleFile, LinkedHashMap(changes).apply { paths.forEach(::remove) })
+    }
+
     // The camera.
 
     /** The zooms the camera may take. */
@@ -121,6 +127,65 @@ class ImmersiveMapSettings private constructor(
     fun rotationGestureSensitivity(sensitivity: Float) = changed("camera.rotationGestureSensitivity" to sensitivity.json())
 
     /**
+     * How far the camera turns from north, radians, either way, on the
+     * plane and the globe. Null, as the engine's style files have it,
+     * leaves the map turning freely.
+     */
+    fun bearingLimit(maximumAbsoluteBearing: Float?) = changed("camera.maximumAbsoluteBearing" to (maximumAbsoluteBearing?.json() ?: NULL))
+
+    /**
+     * Narrows how far a zoomed-out globe turns from north: at zoom 0 at
+     * most [minimum] radians, opening evenly to the [bearingLimit], or the
+     * half turn, at [unlockZoom].
+     */
+    fun globeBearingLimit(minimum: Float, unlockZoom: Double) = changed(
+        "camera.globeBearingLimit" to JSONObject().put("minimumAbsoluteBearing", minimum.toDouble()).put("unlockZoom", unlockZoom).toString(),
+    )
+
+    /** The globe turns as freely as the plane, as in the engine's style files. */
+    fun noGlobeBearingLimit() = changed("camera.globeBearingLimit" to NULL)
+
+    /**
+     * The pull that keeps a zoomed-out globe upright, north up and seen
+     * from straight above. Across [zoomRange] the bearing and the pitch
+     * the camera rests at close in, from the camera's own limits at the
+     * upper zoom to upright at the lower one and under it. A camera
+     * outside that is eased back, halving what is left every [halfLife]
+     * seconds: zooming out straightens the globe on the way, and a turn
+     * past the bearing allowed springs back when the fingers let go.
+     *
+     * With both given the pull is set. With one, the other stays as the
+     * style file has it, and nothing changes where the file has no pull.
+     */
+    fun globeUprightPull(zoomRange: ClosedFloatingPointRange<Double>? = null, halfLife: Double? = null): ImmersiveMapSettings {
+        val range = zoomRange?.let { JSONObject().put("lowerBound", it.start).put("upperBound", it.endInclusive) }
+        if (range != null && halfLife != null) {
+            // Set whole, the pull is not also patched by an earlier modifier's part.
+            return changed("camera.globeUprightPull" to JSONObject().put("zoomRange", range).put("halfLife", halfLife).toString())
+                .without("camera.globeUprightPull?.zoomRange", "camera.globeUprightPull?.halfLife")
+        }
+        return changed("camera.globeUprightPull?.zoomRange" to range?.toString(), "camera.globeUprightPull?.halfLife" to halfLife?.json())
+    }
+
+    /** The globe keeps any bearing and pitch at every zoom. */
+    fun noGlobeUprightPull() = changed("camera.globeUprightPull" to NULL).without("camera.globeUprightPull?.zoomRange", "camera.globeUprightPull?.halfLife")
+
+    /**
+     * Whether a double tap flies the camera one level in. While it is on, a
+     * tap waits for the system's double tap interval before it acts, and
+     * two quick taps on one place are the zoom and not two taps. Off, a tap
+     * acts at once.
+     */
+    fun doubleTapZoom(isEnabled: Boolean) = changed("camera.isDoubleTapZoomEnabled" to isEnabled.json())
+
+    /**
+     * The half life, seconds, by which what dresses the frame by the zoom,
+     * the air, follows the camera's zoom. A camera set outright snaps it.
+     * Zero makes the two one.
+     */
+    fun animatedZoom(halfLife: Double) = changed("camera.animatedZoomHalfLife" to halfLife.coerceAtLeast(0.0).json())
+
+    /**
      * The rest of the camera's settings, as the style file's `camera`
      * states them. Past [highZoomPitchExtensionStartZoom] the camera may
      * tilt further than the pitch range, by up to [highZoomPitchExtension]
@@ -128,7 +193,11 @@ class ImmersiveMapSettings private constructor(
      * extra extension. The pan and pinch factors scale what a gesture does,
      * and the inertia is the globe's turn on after a fling: its half life
      * in seconds, and the speeds, points a second, it starts from, stops at
-     * and never passes.
+     * and never passes. [zoomAnchorFactor] is the share of a pinch that
+     * keeps the map under the fingers, 0 zooming about the centre. A tilt
+     * eases to where the fingers put it by the pitch follow, and a turn a
+     * control asks for by the bearing follow, each halving what is left
+     * every half life, seconds.
      */
     fun cameraSettings(
         highZoomPitchExtension: Float? = null,
@@ -148,7 +217,17 @@ class ImmersiveMapSettings private constructor(
         globePanInertiaActivationVelocity: Double? = null,
         globePanInertiaStopVelocity: Double? = null,
         globePanInertiaMaxInitialVelocity: Double? = null,
+        zoomAnchorFactor: Double? = null,
+        pitchFollowEnabled: Boolean? = null,
+        pitchFollowHalfLife: Double? = null,
+        bearingFollowEnabled: Boolean? = null,
+        bearingFollowHalfLife: Double? = null,
     ) = changed(
+        "camera.zoomAnchorFactor" to zoomAnchorFactor?.json(),
+        "camera.pitchFollowEnabled" to pitchFollowEnabled?.json(),
+        "camera.pitchFollowHalfLife" to pitchFollowHalfLife?.json(),
+        "camera.bearingFollowEnabled" to bearingFollowEnabled?.json(),
+        "camera.bearingFollowHalfLife" to bearingFollowHalfLife?.json(),
         "camera.highZoomPitchExtension" to highZoomPitchExtension?.json(),
         "camera.highZoomPitchExtensionStartZoom" to highZoomPitchExtensionStartZoom?.json(),
         "camera.highZoomPitchExtensionEndZoom" to highZoomPitchExtensionEndZoom?.json(),

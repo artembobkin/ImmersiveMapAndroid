@@ -41,6 +41,8 @@ use map_camera::controller::{CameraPositionError, CameraStateController};
 use map_camera::flight::{CameraFlightAnimator, FlightAltitude, FlightRoute};
 use map_camera::follow::{ZoomAnchorInput, zoom_anchor_center};
 use map_camera::pan_inertia::{PanInertia, PanInertiaConfiguration};
+
+use crate::camera_motion::{Angle, AngleFollow, AnimatedZoom, CameraMotionSettings};
 use map_camera::{CameraSettings, CameraState, RenderCamera};
 use map_frame::view::{FrameView, ViewInput, ViewSettings};
 use map_geo::matrix;
@@ -358,6 +360,16 @@ pub struct MapEngine {
     projection: Option<ScreenProjection>,
     /// The globe's turn on after a fling (`end_pan_with_velocity`).
     pan_inertia: PanInertia,
+    /// What moves the camera between the gestures, as the style file states it.
+    motion: CameraMotionSettings,
+    /// The tilt easing to where a drag put it, and the turn to where the app did.
+    pitch_follow: AngleFollow,
+    bearing_follow: AngleFollow,
+    /// When the elastic bounds and the globe's upright pull last moved the camera, while they do.
+    bounds_pull_tick: Option<f64>,
+    upright_pull_tick: Option<f64>,
+    /// The zoom the air is dressed by.
+    animated_zoom: AnimatedZoom,
     /// The credits of the map's data (`TileSettings::resolved_attribution`).
     attribution: Attribution,
 }
@@ -524,6 +536,12 @@ impl MapEngine {
             flight_landing: None,
             projection: None,
             pan_inertia: PanInertia::new(PanInertiaConfiguration::from_settings(&settings.camera)),
+            motion: settings.camera_motion,
+            pitch_follow: AngleFollow::new(Angle::Pitch, settings.camera_motion.pitch_follow),
+            bearing_follow: AngleFollow::new(Angle::Bearing, settings.camera_motion.bearing_follow),
+            bounds_pull_tick: None,
+            upright_pull_tick: None,
+            animated_zoom: AnimatedZoom::default(),
             attribution: tiles.resolved_attribution(&settings.overview),
         })
     }
@@ -618,7 +636,11 @@ impl MapEngine {
         self.pan_inertia.update_configuration(PanInertiaConfiguration::from_settings(&settings.camera));
         self.camera_settings = settings.camera;
         self.gestures = settings.gestures;
+        self.motion = settings.camera_motion;
+        self.pitch_follow.set_half_life(settings.camera_motion.pitch_follow);
+        self.bearing_follow.set_half_life(settings.camera_motion.bearing_follow);
         self.settings = view_settings(settings);
+        self.constrain();
         self.horizon.set_presentation(settings.presentation);
         self.pin_settings = pin_settings(settings);
         if let Some(pins) = &mut self.pins
@@ -781,7 +803,7 @@ impl MapEngine {
     /// ground, or pins moving: an animation, which the host draws at every vsync until it
     /// ends (not a little later, as it waits on loading tiles).
     pub fn is_fading(&self) -> bool {
-        self.pins.as_ref().is_some_and(PinsSubsystem::is_animating) || self.flat_tiles.is_rising() || (self.flat_tiles.label_settings().is_enabled && self.screen_labels.as_ref().is_some_and(ScreenLabelSubsystem::is_fading))
+        self.animated_zoom.is_settling() || self.pins.as_ref().is_some_and(PinsSubsystem::is_animating) || self.flat_tiles.is_rising() || (self.flat_tiles.label_settings().is_enabled && self.screen_labels.as_ref().is_some_and(ScreenLabelSubsystem::is_fading))
     }
 
     /// The drawable changed its size, in device pixels.
@@ -807,7 +829,21 @@ impl MapEngine {
     /// The camera at a latitude and longitude in degrees, the bearing and the pitch in radians.
     pub fn set_camera_position(&mut self, latitude: f64, longitude: f64, zoom: f64, bearing: f64, pitch: f64) -> Result<(), EngineError> {
         self.cancel_animations();
-        self.camera.set_camera_position(latitude, longitude, zoom, bearing, pitch).map_err(EngineError::Camera)
+        self.camera.set_camera_position(latitude, longitude, zoom, bearing, pitch).map_err(EngineError::Camera)?;
+        self.constrain();
+        self.animated_zoom.snap();
+        Ok(())
+    }
+
+    /// Holds the camera's angles within their limits at its zoom and on
+    /// its surface: the bearing within the settings' reach from north,
+    /// which on the globe opens with the zoom, and the pitch within its range.
+    fn constrain(&mut self) {
+        let state = self.camera.camera_state();
+        let limit = self.motion.maximum_absolute_bearing_at(&state, self.is_spherical());
+        let settings = self.camera_settings;
+        self.camera.clamp_bearing(|bearing| map_camera::follow::constrained_bearing(bearing, limit));
+        self.camera.clamp_pitch(|pitch| map_camera::follow::constrained_pitch(pitch, &settings, state.zoom));
     }
 
     /// A drag by a distance in points. It takes the camera from the pan inertia.
@@ -857,18 +893,19 @@ impl MapEngine {
         let before = self.camera.camera_state();
         let transition = self.transition();
         self.camera.zoom_by_delta(scale.log2(), None);
+        self.constrain();
         let after = self.camera.camera_state();
         let center = zoom_anchor_center(&ZoomAnchorInput {
             anchor_point: [focus_x, focus_y],
             viewport_size: [self.width as f64 / self.pixels_per_point, self.height as f64 / self.pixels_per_point],
-            center_world_mercator: after.center_world_mercator,
+            center_world_mercator: before.center_world_mercator,
             zoom_before: before.zoom,
             zoom_after: after.zoom,
-            bearing: after.bearing,
+            bearing: before.bearing,
             transition_before: transition,
             transition_after: self.transition(),
             globe_radius_scale: self.settings.presentation.globe_radius_scale,
-            anchor_factor: 1.0,
+            anchor_factor: self.motion.zoom_anchor_factor,
         });
         self.camera.set_center_world_mercator(center);
     }
@@ -876,7 +913,9 @@ impl MapEngine {
     /// A turn of the map by an angle, radians.
     pub fn rotate(&mut self, delta: f64) {
         self.pan_inertia.cancel();
+        self.bearing_follow.cancel();
         self.camera.rotate_yaw(delta);
+        self.constrain();
     }
 
     /// A two-finger turn by the fingers' angle, radians, clockwise on screen
@@ -892,6 +931,9 @@ impl MapEngine {
     /// lands with the map under the point still under it. False when there
     /// is nowhere to fly, at the deepest zoom.
     pub fn double_tap_zoom(&mut self, x: f64, y: f64, now: f64) -> bool {
+        if !self.gestures.is_double_tap_zoom_enabled {
+            return false;
+        }
         let start = self.camera.camera_state();
         self.zoom_about(DOUBLE_TAP_ZOOM_DELTA.exp2(), x, y);
         let target = self.camera.camera_state();
@@ -914,6 +956,7 @@ impl MapEngine {
         let was_spherical = self.is_spherical();
         // Where the camera would stand, within its ranges and bounds.
         self.camera.set_camera_position(latitude, longitude, zoom, bearing, pitch).map_err(EngineError::Camera)?;
+        self.constrain();
         let target = self.camera.camera_state();
         self.camera.set_camera_state(start);
         let route = route.unwrap_or(if was_spherical || start.zoom.min(target.zoom) < self.settings.presentation.automatic_transition_start_zoom { FlightRoute::GreatCircle } else { FlightRoute::MercatorShortestPath });
@@ -927,11 +970,37 @@ impl MapEngine {
         self.flight.is_active()
     }
 
-    /// Moves the camera's animations, the pan inertia and the double tap's
-    /// flight, to `now`, in seconds on the clock their start was given. True
-    /// while one goes on: the host draws another frame.
+    /// Moves the camera's animations to `now`, in seconds on the clock
+    /// their start was given: the follows of the tilt and the turn, the
+    /// fling's inertia, the flight, and last the pulls of the elastic
+    /// bounds and of the upright globe, which act on the camera the others
+    /// left this frame. True while one goes on: the host draws another frame.
     pub fn advance_animations(&mut self, now: f64) -> bool {
         let mut goes_on = false;
+        // A flight has the whole camera, its angles too.
+        if self.flight.is_active() {
+            self.pitch_follow.cancel();
+            self.bearing_follow.cancel();
+        }
+        if self.pitch_follow.is_active() {
+            let pitch = self.camera.camera_state().pitch;
+            let next = self.pitch_follow.advance(pitch, now, std::f64::consts::PI);
+            if next != pitch {
+                self.camera.set_pitch(next);
+                self.constrain();
+            }
+            goes_on |= self.pitch_follow.is_active();
+        }
+        if self.bearing_follow.is_active() {
+            let state = self.camera.camera_state();
+            let limit = self.motion.maximum_absolute_bearing_at(&state, self.is_spherical()).unwrap_or(std::f64::consts::PI);
+            let next = self.bearing_follow.advance(state.bearing, now, limit);
+            if next != state.bearing {
+                self.camera.set_bearing(next);
+                self.constrain();
+            }
+            goes_on |= self.bearing_follow.is_active();
+        }
         if self.pan_inertia.is_active() {
             // The plane has no inertia: an unroll into it stops the turn.
             if self.is_spherical() {
@@ -947,9 +1016,46 @@ impl MapEngine {
         if let Some(step) = self.flight.advance(now) {
             let landing = if step.did_finish { self.flight_landing.take() } else { None };
             self.camera.set_camera_state(landing.unwrap_or(step.camera_state));
+            self.constrain();
+            self.animated_zoom.snap();
             goes_on |= !step.did_finish;
         }
+        goes_on |= self.advance_pulls(now);
         goes_on
+    }
+
+    /// One frame of the pulls, gestures included, so each reads as a
+    /// steady force a drag works against: zooming out straightens the
+    /// globe while the pinch is still under way. A flight has the camera
+    /// outright, and the pulls wait for it to land.
+    fn advance_pulls(&mut self, now: f64) -> bool {
+        if self.flight.is_active() {
+            self.bounds_pull_tick = None;
+            self.upright_pull_tick = None;
+            return false;
+        }
+        // The frame gap is capped as the inertia's is: a hitch does not snap the camera back in one step.
+        let since = |last: Option<f64>| last.map_or(0.0, |last| map_camera::follow::clamped_delta_time(now - last));
+        let returns = self.camera.advance_bounds_pull(since(self.bounds_pull_tick));
+        self.bounds_pull_tick = returns.then_some(now);
+        let state = self.camera.camera_state();
+        let Some(window) = self.motion.upright_window(&state, self.is_spherical(), &self.camera_settings) else {
+            self.upright_pull_tick = None;
+            return returns;
+        };
+        let step = window.step(state.bearing, state.pitch, since(self.upright_pull_tick));
+        // A follow whose target was set under a wider window would hold
+        // the angle against the pull for good: the pull takes the angle.
+        if step.bearing != state.bearing {
+            self.bearing_follow.cancel();
+            self.camera.set_bearing(step.bearing);
+        }
+        if step.pitch != state.pitch {
+            self.pitch_follow.cancel();
+            self.camera.set_pitch(step.pitch);
+        }
+        self.upright_pull_tick = step.is_pulling.then_some(now);
+        returns || step.is_pulling
     }
 
     /// Stops the camera's animations where they are: a gesture takes the camera.
@@ -957,23 +1063,72 @@ impl MapEngine {
         self.flight.cancel();
         self.flight_landing = None;
         self.pan_inertia.cancel();
+        self.pitch_follow.cancel();
+        self.bearing_follow.cancel();
     }
 
-    /// A tilt of the camera by an angle, radians, within the settings' range.
+    /// A tilt of the camera by an angle, radians, within the settings' range, at once.
     pub fn tilt(&mut self, delta: f64) {
         self.pan_inertia.cancel();
+        self.pitch_follow.cancel();
         let pitch = self.camera.camera_state().pitch;
         self.camera.set_pitch(pitch + delta);
+        self.constrain();
+    }
+
+    /// The bearing and the pitch a control asks for, radians: the camera
+    /// eases to them by the settings' follows from `now`, in seconds on
+    /// the clock `advance_animations` is given, and takes them at once
+    /// with a follow off. It takes the camera from a flight.
+    pub fn set_angle_target(&mut self, bearing: f64, pitch: f64, now: f64) {
+        self.flight.cancel();
+        self.flight_landing = None;
+        let state = self.camera.camera_state();
+        let is_spherical = self.is_spherical();
+        let window = self.motion.upright_window(&state, is_spherical, &self.camera_settings);
+        let limit = self.motion.maximum_absolute_bearing_at(&state, is_spherical).unwrap_or(std::f64::consts::PI).min(window.map_or(std::f64::consts::PI, |window| window.maximum_absolute_bearing));
+        let bearing = bearing.clamp(-limit, limit);
+        if !self.bearing_follow.retarget(bearing, now) {
+            self.camera.set_bearing(bearing);
+            self.constrain();
+        }
+        self.set_pitch_target(pitch, now);
+    }
+
+    /// The pitch the camera eases to from `now`, within its range and no
+    /// further than the globe's upright pull allows: beyond that it would
+    /// only be pulled back.
+    fn set_pitch_target(&mut self, pitch: f64, now: f64) {
+        let state = self.camera.camera_state();
+        let window = self.motion.upright_window(&state, self.is_spherical(), &self.camera_settings);
+        let ceiling = self.camera_settings.maximum_reachable_pitch(state.zoom).max(0.0);
+        let floor = self.camera_settings.minimum_pitch.max(0.0).min(ceiling);
+        let target = pitch.max(floor).min(ceiling.min(window.map_or(f64::INFINITY, |window| window.maximum_pitch)));
+        if !self.pitch_follow.retarget(target, now) {
+            self.camera.set_pitch(target);
+            self.constrain();
+        }
     }
 
     /// A two-finger tilt drag by a vertical distance in points, down
     /// tilting further: the view's full height sweeps the reachable pitch
-    /// the settings' `tilt_gesture_sensitivity` times over, as on the other ports.
-    pub fn tilt_by_drag(&mut self, translation_y: f64) {
+    /// the settings' `tilt_gesture_sensitivity` times over, as on the other
+    /// ports. The camera eases to the new pitch by the settings' pitch
+    /// follow from `now`, in seconds on the clock `advance_animations` is
+    /// given. The step is added to the pitch the follow is still heading
+    /// to, so none of the drag is lost to the follow's lag, as on the web.
+    pub fn tilt_by_drag(&mut self, translation_y: f64, now: f64) {
+        self.pan_inertia.cancel();
         let state = self.camera.camera_state();
         let maximum_pitch = self.camera_settings.maximum_reachable_pitch(state.zoom);
         let view_height = self.height as f64 / self.pixels_per_point;
-        self.tilt(tilt_drag_pitch_delta(translation_y, view_height, maximum_pitch, self.gestures.tilt_gesture_sensitivity));
+        let base = self.pitch_follow.pending_target().unwrap_or(state.pitch);
+        self.set_pitch_target(base + tilt_drag_pitch_delta(translation_y, view_height, maximum_pitch, self.gestures.tilt_gesture_sensitivity), now);
+    }
+
+    /// The gestures' settings, as the style file states them: what the host's gesture reading goes by.
+    pub fn gesture_settings(&self) -> GestureSettings {
+        self.gestures
     }
 
     fn transition(&self) -> f64 {
@@ -1001,6 +1156,11 @@ impl MapEngine {
         self.frame_number += 1;
         let globe_handover = self.settings.presentation.air_handover(view.presentation.globe.transition);
         let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
+        // A fixed clock has no time for the zoom to follow in.
+        if self.fixed_time.is_some() {
+            self.animated_zoom.snap();
+        }
+        let animated_zoom = self.animated_zoom.advance(view.presentation.camera_state.zoom, time_seconds, self.motion.animated_zoom_half_life);
         let latitude = map_geo::projection::latitude_from_normalized_world_y(view.presentation.camera_state.center_world_mercator[1]);
         let ground_fog = ground_fog::resolve(&GroundFogInput {
             fog: &self.scene.ground_fog,
@@ -1041,7 +1201,7 @@ impl MapEngine {
             self.shadow_targets.prepare(shadows.map_resolution, (self.width, self.height))?;
         }
         let (shadow_map, shadow_mask) = (self.shadow_targets.map().clone(), self.shadow_targets.mask().clone());
-        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask };
+        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), animated_zoom, view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask };
         let projection = ScreenProjection::new(&context);
         let clear_color = frame_clear_color(globe_handover, &self.scene.space, self.camera.planning_zoom(), self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))).map(|value| value as f32);
         let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.flat_tiles, &mut self.ground_shadow_mask, &mut self.horizon];

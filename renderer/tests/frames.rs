@@ -115,15 +115,27 @@ fn a_two_finger_drag_down_tilts_and_up_levels() {
 
     let Some(mut engine) = engine() else { return };
     let level = engine.camera_state().pitch;
-    engine.tilt_by_drag(200.0);
+    // The camera eases to where a drag put it, by the pitch follow.
+    engine.tilt_by_drag(200.0, 0.0);
+    assert_eq!(engine.camera_state().pitch, level, "the tilt starts where the camera is");
+    assert!(engine.advance_animations(0.016), "the follow goes on");
+    let under_way = engine.camera_state().pitch;
+    let mut now = settled(&mut engine, 0.016);
     let tilted = engine.camera_state().pitch;
-    assert!(tilted > level, "down tilts further");
-    engine.tilt_by_drag(-100.0);
+    assert!(under_way > level && under_way < tilted, "down tilts further, over a few frames");
+    assert!((tilted - level - tilt_drag_pitch_delta(200.0, 1920.0, 1.4835298641951802, sensitivity)).abs() < 1e-9, "the whole drag counts");
+    // Two steps before a frame are both the drag's.
+    engine.tilt_by_drag(-50.0, now);
+    engine.tilt_by_drag(-50.0, now);
+    now = settled(&mut engine, now);
     let back = engine.camera_state().pitch;
     assert!(back < tilted && back >= level, "up levels off");
-    engine.tilt_by_drag(1.0e6);
+    assert!((tilted - back - tilt_drag_pitch_delta(100.0, 1920.0, 1.4835298641951802, sensitivity)).abs() < 1e-9);
+    engine.tilt_by_drag(1.0e6, now);
+    now = settled(&mut engine, now);
     let most = engine.camera_state().pitch;
-    engine.tilt_by_drag(10.0);
+    engine.tilt_by_drag(10.0, now);
+    settled(&mut engine, now);
     assert_eq!(engine.camera_state().pitch, most, "held at the reachable pitch");
     validated_frame(&mut engine);
 }
@@ -153,6 +165,78 @@ fn a_point_of_the_screen_and_its_coordinate_are_each_other() {
     engine.set_camera_position(40.7128, -74.006, 14.0, 0.0, 1.2).expect("tilted");
     validated_frame(&mut engine);
     assert_eq!(engine.coordinate_at(width / 2.0, 2.0), None);
+}
+
+/// Advances the camera's animations from `now` a frame at a time until none goes on, and returns the time.
+fn settled(engine: &mut MapEngine, mut now: f64) -> f64 {
+    let start = now;
+    loop {
+        now += 0.016;
+        if !engine.advance_animations(now) {
+            return now;
+        }
+        assert!(now - start < 30.0, "the camera comes to rest");
+    }
+}
+
+#[test]
+fn a_zoomed_out_globe_is_pulled_upright() {
+    let Some(mut engine) = engine() else { return };
+    // Above the pull's zooms the camera rests as it was put.
+    engine.set_camera_position(40.0, 10.0, 7.0, 1.0, 0.8).expect("a position");
+    assert!(!engine.advance_animations(0.0));
+    let state = engine.camera_state();
+    assert_eq!((state.bearing, state.pitch), (1.0, 0.8));
+
+    // Half way down the range the window is half open, and the camera is drawn to its edge.
+    engine.set_camera_position(40.0, 10.0, 4.5, 3.0, 1.2).expect("a position");
+    assert!(engine.advance_animations(10.0), "the pull starts");
+    assert!(engine.advance_animations(10.016));
+    let under_way = engine.camera_state();
+    assert!(under_way.bearing < 3.0 && under_way.pitch < 1.2);
+    validated_frame(&mut engine);
+    settled(&mut engine, 10.016);
+    let rested = engine.camera_state();
+    assert!((rested.bearing - std::f64::consts::PI / 2.0).abs() < 1e-9, "the bearing rests at the window's edge: {}", rested.bearing);
+    assert!((rested.pitch - 1.4835298641951802 / 2.0).abs() < 1e-9, "the pitch too: {}", rested.pitch);
+
+    // Under the range the globe stands north up, looked at straight down.
+    engine.set_camera_position(40.0, 10.0, 2.0, -0.4, 0.5).expect("a position");
+    settled(&mut engine, 20.0);
+    let upright = engine.camera_state();
+    assert_eq!((upright.bearing, upright.pitch), (0.0, 0.0));
+
+    // A tilt there has nowhere to go, and a flight is left alone until it lands.
+    engine.tilt_by_drag(300.0, 30.0);
+    settled(&mut engine, 30.0);
+    assert_eq!(engine.camera_state().pitch, 0.0);
+}
+
+#[test]
+fn the_bearing_is_held_within_the_settings_reach() {
+    let change = |path: &str, value: &str| (path.to_owned(), value.to_owned());
+    let changes = [change("camera.maximumAbsoluteBearing", "0.5"), change("camera.globeBearingLimit", r#"{"minimumAbsoluteBearing":0.1,"unlockZoom":4}"#), change("camera.globeUprightPull", "null"), change("camera.zoomAnchorFactor", "0")];
+    let file = map_renderer::settings::style_file_with(map_renderer::settings::DAY_FILE, &changes).expect("a file");
+    let limited = MapSettings::from_style_file(&file, "en").expect("settings");
+    let Some(mut engine) = engine_drawing(&tile_settings(), &MapSettings { tile_source: day().tile_source, multisample_count: day().multisample_count, ..limited }) else { return };
+    engine.set_camera_position(55.75, 37.62, 12.0, 2.0, 0.0).expect("a position");
+    assert_eq!(engine.camera_state().bearing, 0.5);
+    engine.rotate(-3.0);
+    assert_eq!(engine.camera_state().bearing, -0.5);
+    // On the globe the reach opens with the zoom.
+    engine.set_camera_position(55.75, 37.62, 2.0, 2.0, 0.0).expect("a position");
+    assert!((engine.camera_state().bearing - 0.3).abs() < 1e-12);
+    // With no anchor a pinch zooms about the centre.
+    let center = engine.camera_state().center_world_mercator;
+    engine.zoom_about(2.0, 10.0, 10.0);
+    assert_eq!(engine.camera_state().center_world_mercator, center);
+    // A control's angles are eased to, within the reach.
+    engine.set_camera_position(55.75, 37.62, 12.0, 0.0, 0.0).expect("a position");
+    engine.set_angle_target(2.0, 0.7, 0.0);
+    assert!(engine.advance_animations(0.016));
+    settled(&mut engine, 0.016);
+    let state = engine.camera_state();
+    assert!((state.bearing - 0.5).abs() < 1e-9 && (state.pitch - 0.7).abs() < 1e-9, "{state:?}");
 }
 
 #[test]

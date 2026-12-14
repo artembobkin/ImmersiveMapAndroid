@@ -547,9 +547,21 @@ impl ImmersiveMapEngine {
         self.engine().tilt(delta);
     }
 
-    /// A two-finger tilt drag by a vertical distance in points, down tilting further.
-    pub fn tilt_by_drag(&self, translation_y: f64) {
-        self.engine().tilt_by_drag(translation_y);
+    /// A two-finger tilt drag by a vertical distance in points, down
+    /// tilting further: the camera eases to the new pitch from `now`,
+    /// seconds on the clock of `advance_animations`.
+    pub fn tilt_by_drag(&self, translation_y: f64, now: f64) {
+        self.engine().tilt_by_drag(translation_y, now);
+    }
+
+    /// The bearing and the pitch a control asks for, radians: the camera eases to them from `now`, seconds.
+    pub fn set_angle_target(&self, bearing: f64, pitch: f64, now: f64) {
+        self.engine().set_angle_target(bearing, pitch, now);
+    }
+
+    /// Whether a double tap zooms in, as the style file states it: with it off a tap need not wait for a second one.
+    pub fn is_double_tap_zoom_enabled(&self) -> bool {
+        self.engine().gesture_settings().is_double_tap_zoom_enabled
     }
 
     /// The camera at a latitude and longitude in degrees, the bearing and the pitch in radians. True when taken.

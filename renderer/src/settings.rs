@@ -14,6 +14,10 @@ use map_style::style::default::{ProtomapsBasemapMapStyle, ProtomapsBasemapTheme}
 use map_style::support::{LabelFallbackPolicy, LabelLanguage};
 use serde::Deserialize;
 
+/// The style files the engines ship.
+pub use map_style_file::presets::{DAY_FILE, NIGHT_FILE};
+
+use crate::camera_motion::{CameraMotionSettings, GlobeBearingLimit, GlobeUprightPullSettings};
 use crate::engine::{OverviewSettings, TileArchiveLocation};
 use crate::labels::prepare::LabelBaseSettings;
 use crate::scene::SceneSettings;
@@ -30,6 +34,8 @@ pub struct GestureSettings {
     /// The share of the fingers' turn the map turns by: positive turns the
     /// map with the fingers.
     pub rotation_gesture_sensitivity: f64,
+    /// Whether a double tap zooms in (`camera.isDoubleTapZoomEnabled`).
+    pub is_double_tap_zoom_enabled: bool,
 }
 
 /// Where the glyphs of the map's text come from: the style file's
@@ -56,6 +62,8 @@ pub struct MapSettings {
     /// What the camera state reads (`camera`).
     pub camera: CameraSettings,
     pub gestures: GestureSettings,
+    /// What moves the camera between the gestures (`camera`, the rest of it).
+    pub camera_motion: CameraMotionSettings,
     /// Where the globe unrolls into the plane (`presentation`).
     pub presentation: PresentationSettings,
     /// What the tiles' labels are parsed with (`labels`).
@@ -267,12 +275,36 @@ struct BoundsRepr {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct GlobeBearingLimitRepr {
+    minimum_absolute_bearing: f64,
+    unlock_zoom: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GlobeUprightPullRepr {
+    zoom_range: RangeRepr,
+    half_life: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct CameraRepr {
     maximum_pitch: f64,
     minimum_pitch: f64,
     minimum_zoom: f64,
     maximum_zoom: f64,
     bounds: Option<BoundsRepr>,
+    maximum_absolute_bearing: Option<f64>,
+    globe_bearing_limit: Option<GlobeBearingLimitRepr>,
+    globe_upright_pull: Option<GlobeUprightPullRepr>,
+    zoom_anchor_factor: f64,
+    is_double_tap_zoom_enabled: bool,
+    pitch_follow_enabled: bool,
+    pitch_follow_half_life: f64,
+    bearing_follow_enabled: bool,
+    bearing_follow_half_life: f64,
+    animated_zoom_half_life: f64,
     high_zoom_pitch_extension: f64,
     high_zoom_pitch_extension_start_zoom: f64,
     high_zoom_pitch_extension_end_zoom: f64,
@@ -432,7 +464,20 @@ impl MapSettings {
                 globe_pan_inertia_stop_velocity: camera.globe_pan_inertia_stop_velocity,
                 globe_pan_inertia_max_initial_velocity: camera.globe_pan_inertia_max_initial_velocity,
             },
-            gestures: GestureSettings { tilt_gesture_sensitivity: camera.tilt_gesture_sensitivity, rotation_gesture_sensitivity: camera.rotation_gesture_sensitivity },
+            gestures: GestureSettings {
+                tilt_gesture_sensitivity: camera.tilt_gesture_sensitivity,
+                rotation_gesture_sensitivity: camera.rotation_gesture_sensitivity,
+                is_double_tap_zoom_enabled: camera.is_double_tap_zoom_enabled,
+            },
+            camera_motion: CameraMotionSettings {
+                maximum_absolute_bearing: camera.maximum_absolute_bearing,
+                globe_bearing_limit: camera.globe_bearing_limit.map(|limit| GlobeBearingLimit { minimum_absolute_bearing: limit.minimum_absolute_bearing, unlock_zoom: limit.unlock_zoom }),
+                globe_upright_pull: camera.globe_upright_pull.map(|pull| GlobeUprightPullSettings { zoom_range: (pull.zoom_range.lower_bound, pull.zoom_range.upper_bound), half_life: pull.half_life }),
+                zoom_anchor_factor: camera.zoom_anchor_factor,
+                pitch_follow: camera.pitch_follow_enabled.then_some(camera.pitch_follow_half_life),
+                bearing_follow: camera.bearing_follow_enabled.then_some(camera.bearing_follow_half_life),
+                animated_zoom_half_life: camera.animated_zoom_half_life,
+            },
             presentation: PresentationSettings {
                 automatic_transition_start_zoom: presentation.automatic_transition_start_zoom,
                 automatic_transition_span: presentation.automatic_transition_span,
@@ -490,11 +535,16 @@ impl MapSettings {
 pub fn style_file_with(bytes: &[u8], changes: &[(String, String)]) -> Result<Vec<u8>, SettingsError> {
     let mut file = map_style_file::read(bytes).map_err(SettingsError::File)?;
     let mut settings = map_style_file::to_engine_json(&file.settings);
-    for (path, value) in changes {
+    'changes: for (path, value) in changes {
         let value: serde_json::Value = serde_json::from_str(value).map_err(|why| SettingsError::Value(format!("{path}: {why}")))?;
         let (parents, name) = path.rsplit_once('.').map_or(("", path.as_str()), |(parents, name)| (parents, name));
         let mut at = &mut settings;
         for parent in parents.split('.').filter(|parent| !parent.is_empty()) {
+            // A group the file may leave null is named with a question mark: a setting of it changes nothing where it is.
+            let (parent, may_be_null) = parent.strip_suffix('?').map_or((parent, false), |parent| (parent, true));
+            if may_be_null && at.get(parent).is_some_and(serde_json::Value::is_null) {
+                continue 'changes;
+            }
             at = at.get_mut(parent).filter(|group| group.is_object()).ok_or_else(|| SettingsError::Value(format!("{path}: the file has no {parent}")))?;
         }
         // A name the file does not have is no setting: the schema would say so less plainly.
@@ -620,6 +670,17 @@ mod tests {
             ("camera.globePanInertiaActivationVelocity", "90"),
             ("camera.globePanInertiaStopVelocity", "9"),
             ("camera.globePanInertiaMaxInitialVelocity", "900"),
+            ("camera.animatedZoomHalfLife", "0.3"),
+            ("camera.maximumAbsoluteBearing", "1.5"),
+            ("camera.globeBearingLimit", r#"{"minimumAbsoluteBearing":0.2,"unlockZoom":6}"#),
+            ("camera.globeUprightPull?.halfLife", "0.3"),
+            ("camera.globeUprightPull?.zoomRange", r#"{"lowerBound":2,"upperBound":5}"#),
+            ("camera.isDoubleTapZoomEnabled", "false"),
+            ("camera.zoomAnchorFactor", "0.5"),
+            ("camera.pitchFollowEnabled", "false"),
+            ("camera.pitchFollowHalfLife", "0.1"),
+            ("camera.bearingFollowEnabled", "false"),
+            ("camera.bearingFollowHalfLife", "0.1"),
             ("presentation.automaticTransitionStartZoom", "5"),
             ("presentation.automaticTransitionSpan", "1.5"),
             ("presentation.globeRadiusScale", "1.2"),
@@ -670,6 +731,11 @@ mod tests {
         assert_eq!(settings.scene.light.direction, [0.3, 0.4, 0.8]);
         assert_eq!(settings.label_base.fade_in_seconds, 0.3);
         assert!(settings.scene.ground_fog.heights_from_sea_level);
+        assert_eq!(settings.camera_motion.globe_upright_pull, Some(GlobeUprightPullSettings { zoom_range: (2.0, 5.0), half_life: 0.3 }));
+        assert_eq!((settings.camera_motion.pitch_follow, settings.camera_motion.maximum_absolute_bearing), (None, Some(1.5)));
+        // A setting of a group the file leaves null changes nothing.
+        let none = style_file_with(day, &[change("camera.globeUprightPull", "null"), change("camera.globeUprightPull?.halfLife", "0.3")]).expect("no pull");
+        assert_eq!(MapSettings::from_style_file(&none, "en").expect("read back").camera_motion.globe_upright_pull, None);
     }
 
     #[test]

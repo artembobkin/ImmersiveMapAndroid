@@ -10,6 +10,7 @@
 //! so it runs and is tested on the machine it is written on too. A host
 //! hands the engine its window and its gestures.
 
+pub mod camera_motion;
 pub mod engine;
 pub mod frame;
 pub mod globe;
