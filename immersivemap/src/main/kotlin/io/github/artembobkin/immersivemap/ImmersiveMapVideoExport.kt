@@ -161,8 +161,9 @@ internal class AnnotationPictures(val coordinates: List<Double>, val anchor: Imm
  *
  * Give the recorder to a map ([ImmersiveMap]'s `tourVideoRecorder`,
  * [ImmersiveMapView.tourVideoRecorder]), which lends it the map's settings,
- * pins and annotations as they are when an export starts, and call
- * [export] with the shots an [ImmersiveMapCameraTourController] would take.
+ * pins, annotations and layers of the app's data as they are when an
+ * export starts, and call [export] with the shots an
+ * [ImmersiveMapCameraTourController] would take.
  *
  * The frames are drawn one by one at a fixed step by a second engine with
  * no window: each waits for its tiles, the frame rate is exact, and the map
@@ -221,6 +222,7 @@ class ImmersiveMapTourVideoRecorder {
                     establish ?: view.currentCameraPosition(),
                     if (configuration.includesPins) view.pins?.shownPins().orEmpty() else emptyList(),
                     if (configuration.includesAnnotations) view.annotationPictures?.invoke() else null,
+                    view.layers?.let(::FixedLayers),
                 )
             }
             withContext(Dispatchers.Default) {
@@ -241,7 +243,15 @@ class ImmersiveMapTourVideoRecorder {
         if (isExporting) cancelRequested.set(true)
     }
 
-    private class Scene(val settings: ImmersiveMapSettings, val start: ImmersiveMapCameraPosition?, val pins: List<ImmersiveMapPin>, val annotations: AnnotationPictures?)
+    private class Scene(val settings: ImmersiveMapSettings, val start: ImmersiveMapCameraPosition?, val pins: List<ImmersiveMapPin>, val annotations: AnnotationPictures?, val layers: FixedLayers?)
+
+    /** The layers of the app's data as they are when the export starts: later changes to the controller do not reach it. */
+    private class FixedLayers(controller: ImmersiveMapLayersController) {
+        val inputLimitBytes = controller.inputLimitBytes
+        val cacheLimitBytes = controller.cacheLimitBytes
+        val registrations = controller.registrations()
+        val layers = controller.engineLayers()
+    }
 
     /** A shot on the export's own time: when its flight starts, how long it flies, how long it holds. */
     private class Segment(val shot: ImmersiveMapCameraTourShot, val start: Double, val flight: Double, val hold: Double) {
@@ -288,6 +298,11 @@ class ImmersiveMapTourVideoRecorder {
                 controller.set(scene.pins)
                 engine.setPinImages(controller.pictures)
                 engine.setPins(controller.snapshot())
+            }
+            scene.layers?.takeIf { it.layers.isNotEmpty() }?.let { fixed ->
+                engine.setLayerLimits(fixed.inputLimitBytes.coerceAtLeast(0L).toULong(), fixed.cacheLimitBytes.coerceAtLeast(0L).toULong())
+                for ((name, registration) in fixed.registrations) registration.giveTo(engine, name)
+                engine.setLayers(fixed.layers)
             }
             scene.annotations?.let { annotations ->
                 engine.setAnnotations(annotations.coordinates)
