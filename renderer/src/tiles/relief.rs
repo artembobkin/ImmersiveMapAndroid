@@ -14,8 +14,9 @@
 //! the terrain casts its own shadows into the light's windows where the
 //! relief says so (`casts_shadows`, ground-relief-shadow.wgsl). The trees
 //! stand from a zoom the relief has collapsed by, on the plane. What is
-//! placed on the ground or picked from it reads the relief through the
-//! table the frame's relief is shared into (`share_heights`). The camera's
+//! placed on the ground reads the relief through the table the frame's
+//! relief is shared into (`share_heights`): the labels. The pins, the
+//! models and the taps stay on the base plane, as the Swift engine has them. The camera's
 //! follow of the terrain is not here yet.
 
 use std::sync::Arc;
@@ -178,22 +179,13 @@ impl TileRelief {
         self.lift_values = [frame.world_units_per_metre as f32, frame.datum_metres as f32, frame.strength as f32, 0.0];
     }
 
-    /// The frame's relief into the table the rest of the frame reads
-    /// (`GroundHeights`), once it is settled: its datum and rise, the
-    /// terrain a point of `target_zoom`'s rings reads, the terrain tiles in
-    /// when they changed, and the grid the roads' names are cut at.
-    pub fn share_heights(&self, heights: &mut GroundHeights, target_zoom: i32, flat: map_geo::FlatRenderState) {
+    /// The frame's relief into the table the labels read (`GroundHeights`),
+    /// once it is settled: its datum and rise, the terrain tiles in when
+    /// they changed, and the grid the roads' names are cut at.
+    pub fn share_heights(&self, heights: &mut GroundHeights) {
         let frame = self.runtime.frame();
         let store = self.runtime.store();
-        let values = GroundHeightsFrame {
-            is_active: frame.is_active,
-            datum_metres: frame.datum_metres,
-            world_units_per_metre: frame.world_units_per_metre,
-            strength: frame.strength,
-            terrain_zoom: frame.terrain_zoom(target_zoom),
-            range_metres: frame.height_range_metres(),
-            flat,
-        };
+        let values = GroundHeightsFrame { is_active: frame.is_active, datum_metres: frame.datum_metres, world_units_per_metre: frame.world_units_per_metre, strength: frame.strength };
         heights.settle(values, store.version(), || Box::new(store.tiles().map(|(at, tile)| (at, tile.id(), tile.revision(), tile.size(), tile.shared_halves()))));
         heights.set_path_cells(frame.from_tile_zoom, |zoom| self.grid_cells(zoom));
     }

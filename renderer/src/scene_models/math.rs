@@ -5,10 +5,7 @@
 //! Swift engine's `GeoSurfaceFrameMath`, `SceneModelAnchorMath`,
 //! `SceneModelAnimationMath` and `SceneModelPickMath`. A model's anchor is
 //! resolved once a frame on the CPU, the globe's unroll baked into its
-//! matrix, so the model stays rigid through the morph. On the ground relief
-//! a model on the flat map stands on the terrain under its anchor, its
-//! altitude over that ground (the surface frame's `world` is the raised
-//! ground's), so its ground hole and its height read the ground as drawn.
+//! matrix, so the model stays rigid through the morph.
 
 use map_camera::SurfaceMode;
 use map_geo::matrix::{self, Mat4};
@@ -16,7 +13,6 @@ use map_geo::unroll;
 
 use crate::frame::FrameContext;
 use crate::globe::GlobeFrameConstants;
-use crate::relief::lifts::SharedGroundHeights;
 use crate::screen::ProjectionBasis;
 
 pub type Vec3 = [f64; 3];
@@ -178,8 +174,6 @@ pub struct SurfaceConstants {
     globe: map_geo::GlobeUniform,
     constants: GlobeFrameConstants,
     eye: Vec3,
-    /// The ground relief the flat map draws, `None` without it or off the plane.
-    ground: Option<SharedGroundHeights>,
 }
 
 /// The surface under a coordinate (`GeoSurfaceFrame`): where it is in the
@@ -206,7 +200,6 @@ impl SurfaceConstants {
             // The sphere's world matrix does not depend on the camera.
             constants: GlobeFrameConstants::new(&presentation.globe, &matrix::IDENTITY),
             eye: context.view.camera.eye,
-            ground: context.ground.filter(|_| presentation.surface_mode == SurfaceMode::Flat).cloned(),
         }
     }
 
@@ -218,10 +211,8 @@ impl SurfaceConstants {
         if self.is_flat {
             let half = self.flat_map_size * 0.5;
             let x = wrap_centered(basis.normalized_world_x * self.flat_map_size - half + self.flat_pan[0] * half, self.flat_map_size);
-            // On the relief the model stands on the ground drawn under its anchor.
-            let lift = self.ground.as_ref().and_then(|ground| ground.lock().expect("the ground heights").lift_at([basis.normalized_world_x, (1.0 - basis.mercator_y) * 0.5]));
             return SurfaceFrame {
-                world: [x, (basis.mercator_y - self.flat_pan[1]) * half, lift.unwrap_or(0.0)],
+                world: [x, (basis.mercator_y - self.flat_pan[1]) * half, 0.0],
                 east: [1.0, 0.0, 0.0],
                 north: [0.0, 1.0, 0.0],
                 up: [0.0, 0.0, 1.0],

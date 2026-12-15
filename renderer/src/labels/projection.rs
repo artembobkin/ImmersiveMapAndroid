@@ -13,8 +13,7 @@
 //! naming a building is lifted onto its roof, as far as the buildings drawn
 //! over it have risen (`BuildingRiseCoverage`). On the ground relief a label
 //! stands on the ground of its tile as it is drawn (`GroundHeights::tile_lift`,
-//! the web's `GroundReliefTileLift`), its roof over that, and a label the
-//! raised ground hides from the eye is out of view (`GroundHeights::hides`).
+//! the Swift `GroundReliefTileLift`), its roof over that.
 
 use map_geo::unroll;
 use map_geo::{FlatRenderState, GlobeUniform};
@@ -44,8 +43,6 @@ pub struct LabelProjectionOutputs<'a> {
     pub anchors: &'a mut [[f32; 3]],
     /// 1 where the label stands on a roof.
     pub on_roofs: &'a mut [u8],
-    /// 1 where the raised ground hides the label from the eye.
-    pub behind_terrain: &'a mut [u8],
 }
 
 /// A label's shrink for its distance, from the clip-space w of its anchor.
@@ -57,14 +54,8 @@ fn perspective_scale(focus_depth: f64, minimum: f64, clip_w: f64) -> f32 {
     (focus_depth / clip_w).clamp(minimum, 1.0) as f32
 }
 
-/// The ground relief a projection on the flat map reads, with the eye it is seen from.
-pub struct LabelGround<'a> {
-    pub heights: &'a GroundHeights,
-    pub eye: [f64; 3],
-}
-
 /// Projects the labels of `spans` on the flat map, on `ground` when the frame is on the relief.
-pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFrame, flat: &FlatRenderState, building_rise: &BuildingRiseCoverage, ground: Option<&LabelGround>, spans: &[usize], out: &mut LabelProjectionOutputs) {
+pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFrame, flat: &FlatRenderState, building_rise: &BuildingRiseCoverage, ground: Option<&GroundHeights>, spans: &[usize], out: &mut LabelProjectionOutputs) {
     let m = frame.projection_view;
     // The view depth of the point the camera looks at: the world origin.
     let focus_depth = m[15];
@@ -72,7 +63,7 @@ pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFr
     let (half_width, half_height) = (frame.viewport_width * 0.5, frame.viewport_height * 0.5);
     // Each tile record's origin and size in render units, and the lift of its ground on the relief.
     let origins: Vec<[f64; 3]> = cache.records.iter().map(|tile| flat.tile_origin_and_size(tile.owner.tile.x, tile.owner.tile.y, tile.owner.tile.z, tile.owner.wrap)).collect();
-    let lifts: Vec<Option<TileLift>> = ground.map_or_else(Vec::new, |ground| cache.records.iter().map(|tile| ground.heights.tile_lift(tile.owner.tile, tile.owner.wrap)).collect());
+    let lifts: Vec<Option<TileLift>> = ground.map_or_else(Vec::new, |ground| cache.records.iter().map(|tile| ground.tile_lift(tile.owner.tile, tile.owner.wrap)).collect());
     for pair in spans.as_chunks::<2>().0 {
         for index in pair[0]..pair[1].min(cache.label_count) {
             let r = index * record::FLOATS;
@@ -92,7 +83,6 @@ pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFr
                 z += roof * size / 4096.0 * building_rise.rise(tile, u, v);
             }
             out.on_roofs[index] = u8::from(on_roof);
-            out.behind_terrain[index] = 0;
             let cx = m[0] * x + m[4] * y + m[8] * z + m[12];
             let cy = m[1] * x + m[5] * y + m[9] * z + m[13];
             let cw = m[3] * x + m[7] * y + m[11] * z + m[15];
@@ -101,12 +91,8 @@ pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFr
                 records[record::SCREEN_X] = ((cx / cw + 1.0) * half_width) as f32;
                 records[record::SCREEN_Y] = ((cy / cw + 1.0) * half_height) as f32;
                 records[record::VISIBLE] = 1.0;
-                // The flat map has no horizon: a point is in view where it projects within reach, and on the relief where no ridge hides it.
-                let (ndc_x, ndc_y) = (cx / cw, cy / cw);
-                let on_screen = ndc_x.abs() <= 1.25 && ndc_y.abs() <= 1.25;
-                let hidden = on_screen && cw <= maximum_depth && ground.is_some_and(|ground| ground.heights.hides(ground.eye, [x, y, z]));
-                out.horizon_visible[index] = u8::from(cw <= maximum_depth && !hidden);
-                out.behind_terrain[index] = u8::from(hidden);
+                // The flat map has no horizon: a point is in view where it projects within reach.
+                out.horizon_visible[index] = u8::from(cw <= maximum_depth);
             } else {
                 records[record::SCREEN_X] = 0.0;
                 records[record::SCREEN_Y] = 0.0;
@@ -188,7 +174,6 @@ pub fn project_globe_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionF
             out.perspective_scales[index] = perspective_scale(focus_depth, frame.minimum_perspective_scale, cw);
             out.anchors[index] = [x as f32, y as f32, z as f32];
             out.on_roofs[index] = 0;
-            out.behind_terrain[index] = 0;
         }
     }
 }

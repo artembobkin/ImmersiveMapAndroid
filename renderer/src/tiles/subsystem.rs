@@ -987,12 +987,12 @@ impl FlatTilesSubsystem {
 
     /// The relief the frame draws by, settled once its coverage is
     /// resolved and before anything of the frame is drawn
-    /// (`TileRelief::settle_frame`), and shared with what is placed on the ground.
+    /// (`TileRelief::settle_frame`), and shared with the labels.
     pub fn settle_relief(&mut self, view: &View<'_>, planning_zoom: f64) {
         let Some(relief) = &mut self.relief else { return };
         let on_plane = view.presentation.surface_mode == SurfaceMode::Flat;
         relief.settle_frame(view, on_plane, planning_zoom);
-        relief.share_heights(&mut self.ground.lock().expect("the ground heights"), view.target_zoom, view.presentation.flat);
+        relief.share_heights(&mut self.ground.lock().expect("the ground heights"));
     }
 
     /// The table the frame's relief is shared into, `None` without the relief.

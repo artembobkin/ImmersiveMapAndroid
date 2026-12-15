@@ -320,7 +320,7 @@ impl SceneModelsSubsystem {
                 self.caster_items[window].push((mesh.clone(), record));
                 // What the model is on the map, whatever the camera does: a window's map is drawn again when it moves.
                 let placed = &presented.placed;
-                (presented.id, Arc::as_ptr(&mesh) as usize, presented.coordinate.map(f64::to_bits), placed.orientation.map(f64::to_bits), placed.scale.to_bits(), placed.altitude_meters.to_bits(), placed.fit_diameter_meters.map(f64::to_bits), anchor.ground_surface.map(f64::to_bits)).hash(&mut contents[window]);
+                (presented.id, Arc::as_ptr(&mesh) as usize, presented.coordinate.map(f64::to_bits), placed.orientation.map(f64::to_bits), placed.scale.to_bits(), placed.altitude_meters.to_bits(), placed.fit_diameter_meters.map(f64::to_bits)).hash(&mut contents[window]);
             }
             if !volume.holds_sphere(anchor.center, anchor.radius) {
                 continue;

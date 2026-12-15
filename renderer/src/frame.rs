@@ -78,7 +78,7 @@ pub struct FrameContext<'a> {
     /// ground's shadow mask: one texel each in a map that has had no shadows.
     pub shadow_map: &'a Image,
     pub shadow_mask: &'a Image,
-    /// The ground relief as what is placed on the ground reads it, `None`
+    /// The ground relief as the labels and the layers read it, `None`
     /// without the relief. The flat tiles settle it before the frame is
     /// drawn and add the terrain of their placements as they plan, so what
     /// draws after them reads all of it (`GroundHeights`).

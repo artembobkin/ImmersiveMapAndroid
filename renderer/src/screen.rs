@@ -6,19 +6,15 @@
 //! `GeoScreenPlaceMath`, the Swift ones): where a coordinate is drawn, on
 //! the plane, the globe and the unroll between them, and back from a pixel
 //! to the place under it, found by Newton's method over the way forward
-//! (`LayerPickMath.place`), so one search serves all three. On the flat map
-//! with the ground relief on, a coordinate is drawn on the raised ground and
-//! a pixel's ray is walked onto it first.
+//! (`LayerPickMath.place`), so one search serves all three.
 
 use std::f64::consts::PI;
-use std::sync::MutexGuard;
 
 use map_camera::SurfaceMode;
 use map_geo::unroll;
 
 use crate::frame::FrameContext;
 use crate::globe::GlobeFrameConstants;
-use crate::relief::lifts::{GroundHeights, SharedGroundHeights};
 
 /// What the projection reads of a coordinate, worked out once for a pin that stands still.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,10 +60,6 @@ pub struct ScreenProjection {
     centre: [f64; 2],
     /// The picture's height, device pixels.
     height: f64,
-    /// The ground relief the frame drew, on the flat map with the relief on:
-    /// a coordinate is drawn on the raised ground, and a pixel is the
-    /// first point of the ground its ray meets.
-    ground: Option<SharedGroundHeights>,
 }
 
 impl ScreenProjection {
@@ -86,30 +78,17 @@ impl ScreenProjection {
             eye: view.camera.eye,
             centre: presentation.camera_state.center_world_mercator,
             height: f64::from(context.draw_height),
-            ground: context.ground.filter(|_| presentation.surface_mode == SurfaceMode::Flat).cloned(),
         }
-    }
-
-    /// The frame's ground while it is on the terrain, held for one reading.
-    fn ground(&self) -> Option<MutexGuard<'_, GroundHeights>> {
-        self.ground.as_ref().map(|ground| ground.lock().expect("the ground heights")).filter(|ground| ground.is_active())
     }
 
     /// Where a coordinate is on the screen, device pixels from the bottom
     /// left, and how much of it the globe's horizon leaves: `None` behind
     /// the camera or the planet.
     pub fn project(&self, basis: &ProjectionBasis) -> Option<([f32; 2], f32)> {
-        self.project_on(basis, self.ground().as_deref())
-    }
-
-    /// The same on `ground`, the frame's relief, or on the plane without it.
-    fn project_on(&self, basis: &ProjectionBasis, ground: Option<&GroundHeights>) -> Option<([f32; 2], f32)> {
         let (world, alpha) = if self.is_flat {
             let half = self.flat_map_size * 0.5;
             let x = wrap_centered(basis.normalized_world_x * self.flat_map_size - half + self.flat_pan[0] * half, self.flat_map_size);
-            // On the relief a place stands on the ground drawn over it.
-            let z = ground.and_then(|ground| ground.lift_at([basis.normalized_world_x, (1.0 - basis.mercator_y) * 0.5])).unwrap_or(0.0);
-            ([x, (basis.mercator_y - self.flat_pan[1]) * half, z], None)
+            ([x, (basis.mercator_y - self.flat_pan[1]) * half, 0.0], None)
         } else {
             let (w, unit) = (&self.constants.sphere_world, basis.sphere_unit);
             let sphere = [0, 1, 2].map(|row| w[row] * unit[0] + w[4 + row] * unit[1] + w[8 + row] * unit[2] + w[12 + row]);
@@ -143,50 +122,18 @@ impl ScreenProjection {
 }
 
 impl ScreenProjection {
-    /// The pixel a place of the Mercator world is drawn at on `ground`, from the bottom left, `None` where the map does not show it.
-    fn pixel_of(&self, world: World, ground: Option<&GroundHeights>) -> Option<[f64; 2]> {
+    /// The pixel a place of the Mercator world is drawn at, from the bottom left, `None` where the map does not show it.
+    fn pixel_of(&self, world: World) -> Option<[f64; 2]> {
         let [latitude, longitude] = coordinate_of(world);
-        let ([x, y], _) = self.project_on(&ProjectionBasis::new([latitude, longitude]), ground)?;
+        let ([x, y], _) = self.project(&ProjectionBasis::new([latitude, longitude]))?;
         (x.is_finite() && y.is_finite()).then_some([f64::from(x), f64::from(y)])
     }
 
     /// The place under a pixel, device pixels from the top left: `None`
     /// where the pixel is not on the map, off the globe's disc or above a
-    /// tilted map's horizon. On the relief, the first point of the raised
-    /// ground the pixel's ray meets, so a ridge hides what is behind it.
+    /// tilted map's horizon.
     pub fn place_at(&self, x: f64, y: f64) -> Option<Place> {
-        let pixel = [x, self.height - y];
-        let Some(ground) = self.ground() else { return self.place_on_plane(x, y) };
-        let start = self.ray_place(pixel, &ground)?;
-        let project = |world: World| self.pixel_of(world, Some(&ground));
-        // From the ray's point Newton's method only settles it, and measures the slope there.
-        place(pixel, start, project).or_else(|| {
-            let here = project(start)?;
-            let (jacobian, _) = slope_at(start, here, 1e-3, &project)?;
-            Some(Place { world: start, pixels_per_world: jacobian })
-        })
-    }
-
-    /// The place under a pixel on the plane, whatever the ground: where
-    /// what lies on the plane over the relief is drawn (the app's layers, the tile grid).
-    pub fn place_on_plane(&self, x: f64, y: f64) -> Option<Place> {
-        place([x, self.height - y], self.centre, |world| self.pixel_of(world, None))
-    }
-
-    /// Where the ray of a pixel (from the bottom left) first meets the raised ground, in the Mercator world.
-    fn ray_place(&self, pixel: [f64; 2], ground: &GroundHeights) -> Option<World> {
-        let inverse = map_geo::matrix::inverted(&self.matrix)?;
-        let ndc = [pixel[0] / self.half_viewport[0] - 1.0, pixel[1] / self.half_viewport[1] - 1.0];
-        let unproject = |z: f64| {
-            let m = &inverse;
-            let w = m[3] * ndc[0] + m[7] * ndc[1] + m[11] * z + m[15];
-            (w.abs() > f64::MIN_POSITIVE).then(|| [0, 1, 2].map(|row| (m[row] * ndc[0] + m[4 + row] * ndc[1] + m[8 + row] * z + m[12 + row]) / w))
-        };
-        // The CPU's clip depth runs from -1 at the near plane to 1 at the far one.
-        let hit = ground.ray_hit(unproject(-1.0)?, unproject(1.0)?)?;
-        let world = ground.mercator_of(hit[0], hit[1])?;
-        // The world copy nearest the camera's, as the plane's search finds it.
-        Some([world[0] - (world[0] - self.centre[0]).round(), world[1]])
+        place([x, self.height - y], self.centre, |world| self.pixel_of(world))
     }
 
     /// The coordinate under a pixel, device pixels from the top left: latitude and longitude, degrees.

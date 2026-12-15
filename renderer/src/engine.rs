@@ -340,8 +340,6 @@ pub struct FrameStats {
     pub surface_names_shown: usize,
     /// Of `labels_shown`, the base labels standing on a roof: lifted by the buildings risen under them.
     pub labels_on_roofs: usize,
-    /// The base labels the raised ground of the relief hides from the eye: they fade out.
-    pub labels_behind_terrain: usize,
     /// The app's pins the frame draws.
     pub pins_shown: usize,
     /// The tiles of the tile grid the frame draws, and the glyphs of their texts.
@@ -971,8 +969,7 @@ impl MapEngine {
     /// zones. `None` where there is none, off the map, and until the
     /// layers' shapes are read (`set_layer_picks_wanted`).
     pub fn layer_shape_at(&self, x: f64, y: f64) -> Option<LayerHit> {
-        // The layers lie on the plane over the relief, as the Swift and web engines draw them: they are picked where they are drawn.
-        let place = self.projection.as_ref()?.place_on_plane(x * self.pixels_per_point, y * self.pixels_per_point)?;
+        let place = self.projection.as_ref()?.place_at(x * self.pixels_per_point, y * self.pixels_per_point)?;
         self.app_layers.as_ref()?.shape_at(&place, self.pixels_per_point)
     }
 
@@ -1046,8 +1043,7 @@ impl MapEngine {
     /// the taps off.
     pub fn tile_grid_tile_at(&self, x: f64, y: f64) -> Option<([i32; 3], [f64; 2])> {
         let zoom = self.tile_grid.as_ref().filter(|_| self.tile_grid_settings.is_tap_selection_enabled)?.shown_zoom()?;
-        // The grid lies on the plane over the relief, as the Swift and web engines draw it.
-        let place = self.projection.as_ref()?.place_on_plane(x * self.pixels_per_point, y * self.pixels_per_point)?;
+        let place = self.projection.as_ref()?.place_at(x * self.pixels_per_point, y * self.pixels_per_point)?;
         Some((crate::tile_grid::tile_containing(place.world, zoom), crate::screen::coordinate_of(place.world)))
     }
 
@@ -1191,8 +1187,10 @@ impl MapEngine {
 
     /// The coordinate under a point of the view, in points from its top
     /// left: latitude and longitude, degrees, by the frame last drawn, on
-    /// the plane, the globe and the unroll alike, and on the ground relief
-    /// the first raised ground the point's ray meets. `None` where the point is
+    /// the plane, the globe and the unroll alike. With the ground relief on,
+    /// the place is the one on the ground's base plane and not on the risen
+    /// ground, so under a tilted camera it is off by the parallax of the
+    /// height there, as the Swift engine has it. `None` where the point is
     /// not on the map (off the globe's disc, above a tilted map's
     /// horizon), and before the first frame.
     pub fn coordinate_at(&self, x: f64, y: f64) -> Option<[f64; 2]> {
@@ -2003,7 +2001,6 @@ impl MapEngine {
         }
         let is_shown = self.output.draw(availability(view.presentation.surface_mode), clear_color, &self.shadow_targets, &context, &mut subsystems)?;
         stats.tile_stats = self.flat_tiles.stats();
-        // After the draw: the tiles have added the terrain of their placements to the frame's ground.
         self.projection = Some(ScreenProjection::new(&context));
         stats.pins_shown = self.pins.as_ref().map_or(0, |pins| pins.drawn_count() as usize);
         stats.scene_models_shown = self.scene_models.as_ref().map_or(0, SceneModelsSubsystem::drawn_count);
@@ -2016,7 +2013,6 @@ impl MapEngine {
             stats.labels_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::shown_count);
             stats.road_names_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::road_names_shown);
             stats.labels_on_roofs = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::labels_on_roofs);
-            stats.labels_behind_terrain = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::labels_behind_terrain);
             stats.surface_names_shown = self.surface_labels.as_ref().map_or(0, SurfaceLabelSubsystem::shown_count);
         }
         Ok((stats, is_shown))

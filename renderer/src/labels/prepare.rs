@@ -29,7 +29,7 @@ use map_geo::{FlatRenderState, GlobeUniform};
 
 use super::cache::{BaseLabelCache, LabelSource, record, same_sources};
 use super::road::{self, RoadLabelCache};
-use super::projection::{GlobeLabelFrame, LabelGround, LabelProjectionFrame, LabelProjectionOutputs, project_flat_labels, project_globe_labels};
+use super::projection::{GlobeLabelFrame, LabelProjectionFrame, LabelProjectionOutputs, project_flat_labels, project_globe_labels};
 use crate::relief::lifts::GroundHeights;
 use crate::globe::GlobeFrameConstants;
 use super::visibility::{self, ACTIVE_ALPHA_THRESHOLD, DEFAULT_DISTANCE_RULES, LabelFrameColumns, LocalDetailReach};
@@ -172,7 +172,6 @@ pub struct BaseLabelPrepare {
     screen_visible: Vec<u8>,
     anchors: Vec<[f32; 3]>,
     on_roofs: Vec<u8>,
-    behind_terrain: Vec<u8>,
     perspective_scales: Vec<f32>,
     centers: Vec<f32>,
     half_sizes_px: Vec<f32>,
@@ -212,7 +211,6 @@ impl BaseLabelPrepare {
             screen_visible: Default::default(),
             anchors: Default::default(),
             on_roofs: Default::default(),
-            behind_terrain: Default::default(),
             perspective_scales: Default::default(),
             centers: Default::default(),
             half_sizes_px: Default::default(),
@@ -264,11 +262,6 @@ impl BaseLabelPrepare {
         &self.on_roofs
     }
 
-    /// 1 where the raised ground hides a label from the eye, index-aligned with the set.
-    pub fn behind_terrain(&self) -> &[u8] {
-        &self.behind_terrain
-    }
-
     /// The labels' fades, index-aligned with the set.
     pub fn alphas(&self) -> &[f32] {
         &self.fade.current_alphas
@@ -297,7 +290,6 @@ impl BaseLabelPrepare {
             self.screen_visible = vec![0; count];
             self.anchors = vec![[0.0; 3]; count];
             self.on_roofs = vec![0; count];
-            self.behind_terrain = vec![0; count];
             self.perspective_scales = vec![1.0; count];
             self.centers = vec![0.0; count * 2];
             self.half_sizes_px = vec![0.0; count * 2];
@@ -490,10 +482,9 @@ impl BaseLabelPrepare {
             minimum_perspective_scale: self.settings.perspective_minimum_scale.clamp(0.0, 1.0),
             maximum_distance_scale: distance_scale,
         };
-        let mut out = LabelProjectionOutputs { horizon_visible: &mut self.horizon_visible, perspective_scales: &mut self.perspective_scales, anchors: &mut self.anchors, on_roofs: &mut self.on_roofs, behind_terrain: &mut self.behind_terrain };
+        let mut out = LabelProjectionOutputs { horizon_visible: &mut self.horizon_visible, perspective_scales: &mut self.perspective_scales, anchors: &mut self.anchors, on_roofs: &mut self.on_roofs };
         if frame.flat {
-            let ground = frame.ground().map(|heights| LabelGround { heights, eye: frame.eye });
-            project_flat_labels(&mut self.cache, &projection, &frame.flat_render_state, frame.building_rise, ground.as_ref(), spans, &mut out);
+            project_flat_labels(&mut self.cache, &projection, &frame.flat_render_state, frame.building_rise, frame.ground(), spans, &mut out);
         } else {
             // The sphere's frame constants; its world matrix does not depend on the camera.
             let constants = GlobeFrameConstants::new(&frame.globe, &map_geo::matrix::IDENTITY);

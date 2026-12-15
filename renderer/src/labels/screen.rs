@@ -316,11 +316,6 @@ impl ScreenLabelSubsystem {
         self.prepare.alphas().iter().zip(self.prepare.on_roofs()).filter(|(alpha, on_roof)| **alpha > 0.0 && **on_roof != 0).count()
     }
 
-    /// The base labels the raised ground hid from the eye in the last frame's projection.
-    pub fn labels_behind_terrain(&self) -> usize {
-        self.prepare.behind_terrain().iter().filter(|&&hidden| hidden != 0).count()
-    }
-
     /// The road names the last frame showed, at least partly, one per road and anchor.
     pub fn road_names_shown(&self) -> usize {
         self.prepare.road_alphas().iter().filter(|&&alpha| alpha > 0.0).count()
