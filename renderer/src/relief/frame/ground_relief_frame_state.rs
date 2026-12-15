@@ -304,13 +304,66 @@ impl<X: GroundReliefTextures, S: GroundReliefTerrainSource> GroundReliefFrameSta
     fn publish_demand_frame(&mut self) {
         self.store.demand_frame = GroundReliefDemandFrame { is_active: self.active, from_tile_zoom: self.from_tile_zoom, collapse_tile_zoom: self.collapse_tile_zoom() };
     }
+
+    // The camera.
+
+    /// The camera's terrain (the Swift `makeTerrainFollow`): a pan keeps
+    /// the eye's height by the zoom, and the zoom stops at the clearance
+    /// over a ridge (`map_camera::terrain`). The terrain is one map at
+    /// every zoom, the terrain tiles of `camera_terrain_zoom`, the map the
+    /// frame's datum reads too (`ground_relief_camera_lift::datum_metres`).
+    /// Read off the map of the frame's own tiles instead, a ray grazing a
+    /// ridge answers in a loop: the map of one zoom says ridge, the arm
+    /// shortens, the zoom crosses a level, the map of the next zoom says
+    /// plain, the arm lengthens, and the camera shakes between the two. The
+    /// terrain is read as drawn (`GroundReliefFrame::drawn_metres`), at the
+    /// strength of each place, off the last frame's relief. The camera at
+    /// `camera_zoom` over tiles coarser than the relief's zoom is over the
+    /// plane, like the tiles.
+    pub fn camera_terrain(&self, camera_zoom: f64) -> CameraTerrain<'_, X::Texture> {
+        let tile_zoom = map_visibility::rule_sets::target_zoom(camera_zoom, self.deepest_tile_zoom);
+        let terrain_zoom = self.store.camera_terrain_zoom();
+        // One texel of the camera's map: the step the view ray is marched by.
+        let texels = f64::from(1u32 << terrain_zoom.clamp(0, 31)) * GroundReliefStore::<X, S>::NOMINAL_TERRAIN_TILE_SIZE as f64;
+        CameraTerrain { frame: self.frame(), terrain_zoom, on_plane: tile_zoom < self.from_tile_zoom, clearance_metres: self.camera_clearance_metres, sample_step_world: 1.0 / texels }
+    }
 }
 
-// Ported from the web's ground-relief-frame-state.test.ts, but for its
-// camera's terrain, which comes with the terrain follow.
+/// The terrain the camera follows (`GroundReliefFrameState::camera_terrain`):
+/// the heights it reads, the clearance it keeps, handed to the camera's
+/// controller as a `TerrainFollow`. A value of the moment, made for one
+/// move of the camera: nothing of it is kept.
+pub struct CameraTerrain<'a, X> {
+    frame: GroundReliefFrame<'a, X>,
+    terrain_zoom: i32,
+    on_plane: bool,
+    clearance_metres: f64,
+    sample_step_world: f64,
+}
+
+impl<X> map_camera::terrain::TerrainHeights for CameraTerrain<'_, X> {
+    fn metres(&self, point: [f64; 2]) -> Option<f64> {
+        if self.on_plane {
+            return Some(0.0);
+        }
+        self.frame.drawn_metres(point, self.terrain_zoom)
+    }
+}
+
+impl<X> CameraTerrain<'_, X> {
+    /// The terrain as the camera's controller follows it, for a render
+    /// world of `globe_radius_scale`.
+    pub fn follow(&self, globe_radius_scale: f64) -> map_camera::terrain::TerrainFollow<'_> {
+        map_camera::terrain::TerrainFollow { heights: self, clearance_metres: self.clearance_metres, globe_radius_scale, sample_step_world: self.sample_step_world }
+    }
+}
+
+// Ported from the web's ground-relief-frame-state.test.ts.
 #[cfg(test)]
 mod tests {
     use map_frame::planner::T;
+
+    use map_camera::terrain::TerrainHeights;
 
     use super::*;
     use crate::relief::lifts::ground_relief_camera_lift;
@@ -447,6 +500,80 @@ mod tests {
         assert_eq!(ground_relief_camera_lift::datum_metres(&ground.frame(), centre, 16), Some(100.0));
     }
 
+    /// The day's camera to zoom 22 and the relief from zoom 12, its terrain and the camera's of zoom 15.
+    fn camera_relief() -> (map_camera::CameraSettings, f64, GroundReliefSettings) {
+        let day = crate::settings::day();
+        let camera = map_camera::CameraSettings { maximum_zoom: 22.0, ..day.camera };
+        let settings = relief_settings(|relief| {
+            relief.appear_zoom = 12.0;
+            relief.minimum_source_zoom = 15;
+            relief.camera_terrain_zoom = 15;
+        });
+        (camera, day.presentation.globe_radius_scale, settings)
+    }
+
+    #[test]
+    fn a_pan_uphill_through_the_stores_terrain_keeps_the_eyes_altitude() {
+        let (camera, globe_radius_scale, settings) = camera_relief();
+        // The west column at sea level, the east at 300 m: a slope the eye at this zoom stands well over.
+        let mut ground = state(settings, |_| FakeAnswer::Metres(vec![0.0, 300.0, 0.0, 300.0]), 16);
+        assert!(wait_for_relief(&mut ground, &[TILE], TILE));
+        let (west, east) = (middle_of(TILE, 0.3, 0.5), middle_of(TILE, 0.7, 0.5));
+        let mut controller = map_camera::controller::CameraStateController::new(camera);
+        controller.set_camera_state(map_camera::CameraState::new(west, 16.5, 0.0, 0.5));
+        let terrain = ground.camera_terrain(controller.camera_state().zoom);
+        let follow = terrain.follow(globe_radius_scale);
+        let (west_metres, east_metres) = (follow.terrain_metres(west).unwrap(), follow.terrain_metres(east).unwrap());
+        assert!(east_metres > west_metres + 200.0, "the slope rises eastward");
+        let latitude = map_geo::projection::latitude_from_normalized_world_y(west[1]);
+        let altitude_before = west_metres + follow.eye_height_metres(16.5, 0.5, latitude);
+
+        let followed = controller.follow_terrain(west, east, &follow);
+        assert!(followed.zoom > 16.5, "uphill the arm shortens: a deeper zoom");
+        let altitude_after = follow.terrain_metres(followed.center).unwrap() + follow.eye_height_metres(followed.zoom, 0.5, latitude);
+        close(Some(altitude_after), altitude_before, 1.0, "the eye keeps its altitude");
+        assert_eq!(ground.camera_terrain(11.5).metres(east), Some(0.0), "below the relief's zoom the terrain is the plane");
+    }
+
+    #[test]
+    fn a_drag_uphill_in_small_steps_keeps_the_eyes_altitude() {
+        let (camera, globe_radius_scale, settings) = camera_relief();
+        // The north row at 300 m, the south at sea level: a slope rising north. The tiles around it, where the eye stands, are flat.
+        let mut ground = state(settings, |asked: T| if asked == TILE { FakeAnswer::Metres(vec![300.0, 300.0, 0.0, 0.0]) } else { flat_answer(0.0, 2) }, 16);
+        let below = T { x: 9647, y: 12322, z: 15 };
+        assert!(wait_for_relief(&mut ground, &[TILE, below], TILE));
+        assert!(wait_for_relief(&mut ground, &[TILE, below], below));
+        let south = middle_of(TILE, 0.5, 0.8);
+        let mut controller = map_camera::controller::CameraStateController::new(camera);
+        controller.set_camera_state(map_camera::CameraState::new(south, 16.5, 0.0, 1.1));
+        let terrain = ground.camera_terrain(16.5);
+        let follow = terrain.follow(globe_radius_scale);
+        let latitude = |state: &map_camera::CameraState| map_geo::projection::latitude_from_normalized_world_y(state.center_world_mercator[1]);
+        let altitude = |controller: &map_camera::controller::CameraStateController| {
+            let state = controller.camera_state();
+            follow.terrain_metres(state.center_world_mercator).unwrap() + follow.eye_height_metres(state.zoom, state.pitch, latitude(&state))
+        };
+        let eye_ground = |controller: &map_camera::controller::CameraStateController| {
+            let state = controller.camera_state();
+            follow.eye_ground(state.center_world_mercator, state.zoom, state.pitch, state.bearing, latitude(&state))
+        };
+        let tiles_count = 32768.0;
+        let altitude_before = altitude(&controller);
+        let mut steps = Vec::new();
+        for _ in 0..40 {
+            let before = eye_ground(&controller);
+            controller.pan(0.0, 4.0, 1.0, Some(&follow));
+            steps.push((before[1] - eye_ground(&controller)[1]) * tiles_count);
+            assert!(follow.terrain_metres(controller.camera_state().center_world_mercator).is_some(), "on the terrain");
+        }
+        let state = controller.camera_state();
+        assert!(state.center_world_mercator[1] < south[1] - 0.2 / tiles_count, "the drag went north, uphill");
+        let first = steps[0];
+        close(steps.last().copied(), first, first * 0.02, &format!("the eye takes the same step over the map up the slope as at its foot: {steps:?}"));
+        assert!(state.zoom > 16.5, "uphill the zoom deepens");
+        close(Some(altitude(&controller)), altitude_before, 1.0, "the eye keeps its altitude");
+    }
+
     #[test]
     fn the_relief_collapses_at_the_collapse_zoom() {
         let of = |collapse_zoom: f64| {
@@ -473,11 +600,13 @@ mod tests {
         close(Some(strength(&ground)), 1.0, 1e-6, "eased: half the share is half the strength");
         assert!(ground.is_transitioning());
         assert!(ground.is_visible(14.0), "still on the terrain on the way down");
+        close(ground.camera_terrain(16.0).metres(centre), 100.0, 1e-3, "the camera's terrain scales with it");
         ground.set_frame(14.0, None, Some(0.2), false);
         assert_eq!(ground.standing_share(), 0.0);
         assert_eq!(strength(&ground), 0.0, "collapsed");
         assert!(!ground.is_transitioning());
         assert!(!ground.is_visible(14.0), "and the frame is off the terrain once collapsed");
+        assert_eq!(ground.camera_terrain(17.0).metres(centre), Some(0.0));
         assert_eq!(ground.frame().elevation(centre, 15), Some(100.0), "the heights themselves are untouched");
         ground.set_frame(13.0, None, Some(0.1), false);
         close(Some(ground.standing_share()), 0.25, 1e-6, "rising back at the same pace");
@@ -548,12 +677,14 @@ mod tests {
         ground.set_frame(9.5, None, None, false);
         assert_eq!(strength(&ground), 0.0, "flat below the appear zoom");
         assert!(!ground.is_visible(9.5), "and the frame is off the terrain there");
+        assert_eq!(ground.camera_terrain(16.0).metres(centre), Some(0.0), "the camera stands on the plane");
         assert!(ground.is_visible(10.0));
         assert!(ground.is_visible(14.9), "on it up to the collapse");
         ground.set_frame(10.5, None, Some(0.2), false);
         close(Some(ground.standing_share()), 0.5, 1e-6, "halfway up after half the time");
         close(Some(strength(&ground)), 1.0, 1e-6, "eased: half the share is half the strength");
         assert!(ground.is_transitioning());
+        close(ground.camera_terrain(16.0).metres(centre), 100.0, 1e-3, "the camera's terrain rises with it");
         ground.set_frame(10.1, None, Some(0.2), false);
         assert_eq!(strength(&ground), 2.0, "full once risen, whatever the zoom within the relief's zooms");
         ground.set_frame(12.7, None, Some(1.0 / 60.0), false);

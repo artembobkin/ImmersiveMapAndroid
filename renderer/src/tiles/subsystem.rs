@@ -980,6 +980,12 @@ impl FlatTilesSubsystem {
         self.relief.as_mut()?.start_frame(GroundReliefFrameStart { now, ..start }, seconds)
     }
 
+    /// The terrain the camera at `camera_zoom` follows, `None` without the
+    /// relief (`TileRelief::camera_terrain`).
+    pub fn camera_terrain(&self, camera_zoom: f64) -> Option<crate::relief::frame::CameraTerrain<'_, crate::relief::frame::ground_relief_gpu::ReliefTexture>> {
+        self.relief.as_ref().map(|relief| relief.camera_terrain(camera_zoom))
+    }
+
     /// Whether the map has the relief on.
     pub fn has_relief(&self) -> bool {
         self.relief.is_some()

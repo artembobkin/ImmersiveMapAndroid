@@ -15,6 +15,6 @@ pub mod ground_relief_gpu;
 pub mod ground_relief_hillshade;
 pub mod ground_relief_uniform;
 
-pub use ground_relief_frame_state::GroundReliefFrameState;
+pub use ground_relief_frame_state::{CameraTerrain, GroundReliefFrameState};
 pub use ground_relief_frame::{GroundReliefFrame, GroundReliefFrameValues, GroundReliefTerrains};
 pub use ground_relief_hillshade::{GroundReliefHillshade, GroundReliefHillshadeAmounts, GroundReliefHillshadeFade, GroundReliefHillshadeInput};

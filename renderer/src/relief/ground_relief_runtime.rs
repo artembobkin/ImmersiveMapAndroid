@@ -4,8 +4,9 @@
 //! The ground relief of a map, in the frame's order (the web's
 //! `ground-relief-runtime.ts`): the part of the Swift
 //! `RenderFrameEngine.collectInput` that sets the relief's state once a
-//! frame. The camera's terrain follow and the surroundings come later, next
-//! to `settle_frame`.
+//! frame. The camera reads the terrain it follows off the frame's state
+//! between frames (`GroundReliefFrameState::camera_terrain`). The
+//! surroundings come later, next to `settle_frame`.
 
 use map_style::style::{Hillshade, TerrainOcclusion};
 use map_visibility::rules::FlatRingBand;

@@ -26,7 +26,8 @@ use ash::vk;
 use map_frame::planner::{self, Placement, Rules, Slot, T};
 use map_frame::view::View;
 
-use crate::relief::frame::ground_relief_gpu::{GroundReliefGpu, GroundReliefVulkanTextures, ReliefBinding};
+use crate::relief::frame::CameraTerrain;
+use crate::relief::frame::ground_relief_gpu::{GroundReliefGpu, GroundReliefVulkanTextures, ReliefBinding, ReliefTexture};
 use crate::relief::ground_relief_runtime::{GroundReliefFrameCoverage, GroundReliefFrameStart, GroundReliefRuntime};
 use crate::relief::lifts::{BuildingReliefLifts, GroundHeights, GroundHeightsFrame};
 use crate::relief::store::{GroundReliefURLTerrainSource, TerrainDemandRequest};
@@ -197,6 +198,12 @@ impl TileRelief {
         let [units, datum, strength, _] = self.lift_values.map(f64::from);
         let [low, high] = lifts.range.map(f64::from);
         Some([(low - datum) * units * strength, (high - datum) * units * strength])
+    }
+
+    /// The terrain the camera at `camera_zoom` follows, off the last
+    /// frame's relief (`GroundReliefFrameState::camera_terrain`).
+    pub fn camera_terrain(&self, camera_zoom: f64) -> CameraTerrain<'_, ReliefTexture> {
+        self.runtime.state.camera_terrain(camera_zoom)
     }
 
     /// Whether the frame is on the terrain: off it every tile lies on the plane.

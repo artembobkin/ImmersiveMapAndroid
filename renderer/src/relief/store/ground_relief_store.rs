@@ -159,7 +159,7 @@ pub struct GroundReliefStore<X: GroundReliefTextures, S: GroundReliefTerrainSour
 
 impl<X: GroundReliefTextures, S: GroundReliefTerrainSource> GroundReliefStore<X, S> {
     /// The texels across a terrain tile: Mapterhorn's 512. The camera's
-    /// march is stepped by it (`CameraTerrainFollow.sampleStepWorld`).
+    /// march is stepped by it (`TerrainFollow::sample_step_world`).
     pub const NOMINAL_TERRAIN_TILE_SIZE: usize = 512;
 
     /// `source` gives the tiles' heights, `textures` makes them textures,

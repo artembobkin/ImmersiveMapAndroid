@@ -506,8 +506,9 @@ fn the_relief_raises_the_mountains_round_zermatt_and_lies_flat_when_off() {
     engine.set_frame_time(Some(0.0));
     engine.set_uncovered_color(Some([1.0, 0.0, 1.0, 1.0]));
     // Over the valley above Zermatt, looking south west to the Matterhorn,
-    // high enough to stay over the peaks: the camera does not follow the
-    // terrain yet.
+    // high enough to stay over the peaks: a camera set outright keeps its
+    // pose over the terrain, as in the Swift engine, and only its moves
+    // keep the clearance.
     engine.set_camera_position(46.0, 7.72, 10.6, 225.0, 25.0).expect("Zermatt");
     frame_with_terrain(&mut engine);
     let raised = engine.read_pixels().expect("an offscreen frame");
@@ -535,18 +536,25 @@ fn the_relief_raises_the_mountains_round_zermatt_and_lies_flat_when_off() {
 /// folder of the test's own, the fixtures having no terrain under a town
 /// with buildings: a few hundred metres up and down over a few kilometres.
 fn rolling_terrain_under_manhattan(name: &str) -> PathBuf {
-    const SIZE: usize = 64;
-    // The middle of the Manhattan fixtures, in the world's 0 to 1.
-    let centre = [(9647.5 / 32768.0), (12319.5 / 32768.0)];
     let wave = std::f64::consts::TAU * 8192.0;
-    let metres = |x: f64, y: f64| 300.0 + 220.0 * ((x - centre[0]) * wave).sin() * ((y - centre[1]) * wave * 0.7).cos();
+    terrain_under_manhattan(name, 3, move |x, y| 300.0 + 220.0 * ((x - MANHATTAN[0]) * wave).sin() * ((y - MANHATTAN[1]) * wave * 0.7).cos())
+}
+
+/// The middle of the Manhattan fixtures, in the world's 0 to 1.
+const MANHATTAN: [f64; 2] = [9647.5 / 32768.0, 12319.5 / 32768.0];
+
+/// A terrain of `metres` at each point of the world's 0 to 1 under
+/// Manhattan, as Terrarium PNG tiles in a folder of the test's own, from
+/// zoom 6 to 15, `radius` tiles round the middle at each.
+fn terrain_under_manhattan(name: &str, radius: i64, metres: impl Fn(f64, f64) -> f64) -> PathBuf {
+    const SIZE: usize = 64;
     let folder = std::env::temp_dir().join(format!("relief-terrain-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&folder).expect("the terrain's folder");
     for z in 6..=15 {
         let count = f64::from(1u32 << z);
-        let (cx, cy) = ((centre[0] * count) as i64, (centre[1] * count) as i64);
-        for ty in cy - 3..=cy + 3 {
-            for tx in cx - 3..=cx + 3 {
+        let (cx, cy) = ((MANHATTAN[0] * count) as i64, (MANHATTAN[1] * count) as i64);
+        for ty in cy - radius..=cy + radius {
+            for tx in cx - radius..=cx + radius {
                 let mut rgb = Vec::with_capacity(SIZE * SIZE * 3);
                 for j in 0..SIZE {
                     for i in 0..SIZE {
@@ -672,6 +680,152 @@ fn a_tap_and_a_pin_keep_to_the_base_plane_under_the_relief() {
     let _ = std::fs::remove_dir_all(&terrain);
     let on_plane = engine.coordinate_at(drawn[0], drawn[1]).expect("on the map");
     assert!(metres_between(on_plane, place) < 0.5, "{on_plane:?} for {place:?}");
+}
+
+/// How far north of the middle of the Manhattan fixtures a point of the
+/// world's 0 to 1 is, in metres along the ground.
+fn metres_north_of_manhattan(y: f64) -> f64 {
+    let latitude = map_geo::projection::latitude_from_normalized_world_y(MANHATTAN[1]);
+    (MANHATTAN[1] - y) * map_geo::projection::EARTH_CIRCUMFERENCE_METERS * latitude.cos()
+}
+
+/// A valley under Manhattan running east and west, 100 m up, with a ridge
+/// 800 m over its floor three kilometres north and three south, a second
+/// valley beyond each. Its slopes are less steep than the view of a camera
+/// tilted past 1.1 radians.
+fn valley_metres(_x: f64, y: f64) -> f64 {
+    let north = metres_north_of_manhattan(y);
+    let ridge = |at: f64| (-((north - at) / 1500.0).powi(2)).exp();
+    100.0 + 800.0 * (ridge(3000.0) + ridge(-3000.0))
+}
+
+/// The latitude and longitude in degrees `metres` north of the middle of the Manhattan fixtures.
+fn manhattan_north_by(metres: f64) -> [f64; 2] {
+    let latitude = map_geo::projection::latitude_from_normalized_world_y(MANHATTAN[1]);
+    let y = MANHATTAN[1] - metres / (map_geo::projection::EARTH_CIRCUMFERENCE_METERS * latitude.cos());
+    [map_geo::projection::latitude_from_normalized_world_y(y).to_degrees(), MANHATTAN[0] * 360.0 - 180.0]
+}
+
+/// The map over the valley of `folder`, standing to zoom 18 at the
+/// terrain's own height, the camera keeping 30 m over a ridge under it and
+/// reading the terrain of zoom 13.
+fn valley_settings(folder: &std::path::Path) -> MapSettings {
+    let mut settings = relief_settings(folder, "png");
+    settings.ground_relief.collapse_zoom = 18.0;
+    settings.ground_relief.collapses_where_terrain_is_missing = false;
+    settings.ground_relief.exaggeration = 1.0;
+    settings.ground_relief.camera_clearance_metres = 30.0;
+    settings.ground_relief.camera_terrain_zoom = 13;
+    settings.scene.extrusion.rise_seconds = 0.0;
+    settings
+}
+
+/// The eye's altitude over the sea and the valley's height under the eye,
+/// in metres, for a camera over the valley: the point the camera looks at
+/// lies on the terrain, the eye the pose's height over it.
+fn eye_over_the_valley(state: map_camera::CameraState, globe_radius_scale: f64) -> (f64, f64) {
+    let heights = |point: [f64; 2]| Some(valley_metres(point[0], point[1]));
+    let follow = map_camera::terrain::TerrainFollow { heights: &heights, clearance_metres: 0.0, globe_radius_scale, sample_step_world: 0.0 };
+    let centre = state.center_world_mercator;
+    let latitude = map_geo::projection::latitude_from_normalized_world_y(centre[1]);
+    let eye_ground = follow.eye_ground(centre, state.zoom, state.pitch, state.bearing, latitude);
+    (valley_metres(centre[0], centre[1]) + follow.eye_height_metres(state.zoom, state.pitch, latitude), valley_metres(eye_ground[0], eye_ground[1]))
+}
+
+#[test]
+fn a_low_camera_backed_into_a_ridge_is_kept_over_it_by_the_clearance() {
+    // The terrain is the test's own: this runs without the fixtures.
+    let terrain = terrain_under_manhattan("clearance", 8, valley_metres);
+    let settings = valley_settings(&terrain);
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else {
+        let _ = std::fs::remove_dir_all(&terrain);
+        return;
+    };
+    engine.set_frame_time(Some(0.0));
+    let globe_radius_scale = settings.presentation.globe_radius_scale;
+    // On the valley floor looking north, the eye low over the floor, under the ridge's top behind it.
+    let [latitude, longitude] = manhattan_north_by(0.0);
+    engine.set_camera_position(latitude, longitude, 15.0, 0.0, 1.1).expect("Manhattan");
+    frame_with_terrain(&mut engine);
+    let (start, _) = eye_over_the_valley(engine.camera_state(), globe_radius_scale);
+    assert!(start < 700.0, "the eye starts under the ridge's top: {start}");
+    // The view backs south, the eye with it, into the ridge behind. Over
+    // the terrain the eye keeps its altitude, the zoom taking up the
+    // ground's rise under the point, until the ridge under the eye comes
+    // within the clearance: then the eye backs off up its view ray. Kept at
+    // its altitude, the eye would go into the ridge.
+    let mut highest = f64::MIN;
+    for step in 0..40 {
+        engine.pan(0.0, -60.0);
+        frame_with_terrain(&mut engine);
+        let state = engine.camera_state();
+        let (eye, ground) = eye_over_the_valley(state, globe_radius_scale);
+        highest = highest.max(ground);
+        assert!(eye >= ground, "step {step}: the eye at {eye:.1} m is under the ground at {ground:.1} m, the camera {state:?}");
+        // Past the ridge's top the eye stays up: the zoom never comes back on its own.
+        if highest < start - 60.0 {
+            assert!((eye - start).abs() < 5.0, "step {step}: clear of the ridge the eye keeps its altitude, {eye:.1} m against {start:.1} m");
+        }
+    }
+    engine.end_pan();
+    let _ = std::fs::remove_dir_all(&terrain);
+    assert!(highest > start + 200.0, "the eye went over the ridge, higher than it started at: {highest:.1} m against {start:.1} m");
+}
+
+#[test]
+fn a_flight_over_a_ridge_does_not_pass_through_it() {
+    // The terrain is the test's own: this runs without the fixtures.
+    let terrain = terrain_under_manhattan("flight", 8, valley_metres);
+    let settings = valley_settings(&terrain);
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else {
+        let _ = std::fs::remove_dir_all(&terrain);
+        return;
+    };
+    engine.set_frame_time(Some(0.0));
+    let globe_radius_scale = settings.presentation.globe_radius_scale;
+    let [latitude, longitude] = manhattan_north_by(0.0);
+    let [beyond, _] = manhattan_north_by(6000.0);
+    for altitude in [map_renderer::FlightAltitude::OverviewFirst, map_renderer::FlightAltitude::Direct] {
+        // From the valley floor over the ridge to the north into the valley beyond, low and tilted.
+        engine.set_camera_position(latitude, longitude, 15.0, 0.0, 1.1).expect("Manhattan");
+        frame_with_terrain(&mut engine);
+        assert!(engine.fly_to(beyond, longitude, 15.0, 0.0, 1.1, 2.0, None, altitude, 0.0).expect("a flight"));
+        let mut crossed = false;
+        for step in 1..=50 {
+            engine.advance_animations(f64::from(step) * 0.04);
+            validated_frame(&mut engine);
+            let state = engine.camera_state();
+            let (eye, ground) = eye_over_the_valley(state, globe_radius_scale);
+            crossed |= metres_north_of_manhattan(state.center_world_mercator[1]) > 3000.0;
+            assert!(eye > ground, "{altitude:?} at step {step}: the eye at {eye:.1} m is under the ground at {ground:.1} m");
+        }
+        assert!(crossed && !engine.is_flying(), "{altitude:?}: the flight crossed the ridge and landed");
+    }
+    let _ = std::fs::remove_dir_all(&terrain);
+}
+
+#[test]
+fn a_low_tilted_camera_looks_along_a_valley() {
+    let terrain = terrain_under_manhattan("valley", 8, valley_metres);
+    let settings = valley_settings(&terrain);
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else {
+        let _ = std::fs::remove_dir_all(&terrain);
+        return;
+    };
+    engine.set_frame_time(Some(0.0));
+    // Low on the valley floor, tilted to look north east across it at the ridge beyond.
+    let [latitude, longitude] = manhattan_north_by(0.0);
+    engine.set_camera_position(latitude, longitude, 14.0, 0.4, 1.25).expect("Manhattan");
+    frame_with_terrain(&mut engine);
+    // A pan up the valley and a pinch in keep the eye over the floor, under the ridges' tops.
+    engine.pan(0.0, 120.0);
+    engine.end_pan();
+    engine.zoom_about(1.2, 540.0, 960.0);
+    frame_with_terrain(&mut engine);
+    let (eye, ground) = eye_over_the_valley(engine.camera_state(), settings.presentation.globe_radius_scale);
+    keep_frame(&engine.read_pixels().expect("an offscreen frame"), 1080, 1920, "manhattan-valley-low");
+    let _ = std::fs::remove_dir_all(&terrain);
+    assert!(eye > ground && eye < 850.0, "the eye at {eye:.1} m is over the floor at {ground:.1} m, under the ridges' tops");
 }
 
 #[test]

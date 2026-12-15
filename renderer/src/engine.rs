@@ -1402,9 +1402,15 @@ impl MapEngine {
         self.pan_camera(delta_x, delta_y);
     }
 
+    /// Over the relief the eye keeps its altitude and the zoom takes up
+    /// the ground's rise and fall, never under the clearance
+    /// (`CameraStateController::pan`, `relief::frame::CameraTerrain`).
     fn pan_camera(&mut self, delta_x: f64, delta_y: f64) {
         let scale = self.camera_settings.gesture_pan_translation_scale;
-        self.camera.pan(delta_x * scale, delta_y * scale, self.transition(), None);
+        let transition = self.transition();
+        let terrain = self.flat_tiles.camera_terrain(self.camera.camera_state().zoom);
+        let follow = terrain.as_ref().map(|terrain| terrain.follow(self.settings.presentation.globe_radius_scale));
+        self.camera.pan(delta_x * scale, delta_y * scale, transition, follow.as_ref());
     }
 
     /// The drag ended with no fling: a cancelled touch, or a second finger.
@@ -1436,13 +1442,27 @@ impl MapEngine {
     /// A pinch by `scale` about a point of the view, in points from its top
     /// left: the map under the point stays under it.
     pub fn zoom_about(&mut self, scale: f64, focus_x: f64, focus_y: f64) {
+        self.zoom_about_over(scale, focus_x, focus_y, true);
+    }
+
+    /// A zoom by `scale` about a point of the view. Over the relief, when
+    /// `over_terrain`, the eye moves along its view ray and the zoom stops
+    /// at the clearance (`CameraStateController::zoom_by_delta`), and the
+    /// anchor's shift on the flat map is a move over the terrain
+    /// (`set_center_world_mercator_over_terrain`), as the Swift engine's
+    /// pinch. A double tap's target is worked out on the plane, as the
+    /// Swift engine's is.
+    fn zoom_about_over(&mut self, scale: f64, focus_x: f64, focus_y: f64, over_terrain: bool) {
         if !scale.is_finite() || scale <= 0.0 {
             return;
         }
         self.pan_inertia.cancel();
         let before = self.camera.camera_state();
         let transition = self.transition();
-        self.camera.zoom_by_delta(scale.log2(), None);
+        let globe_radius_scale = self.settings.presentation.globe_radius_scale;
+        let terrain = self.flat_tiles.camera_terrain(before.zoom).filter(|_| over_terrain);
+        let follow = terrain.as_ref().map(|terrain| terrain.follow(globe_radius_scale));
+        self.camera.zoom_by_delta(scale.log2(), follow.as_ref());
         self.constrain();
         let after = self.camera.camera_state();
         let center = zoom_anchor_center(&ZoomAnchorInput {
@@ -1458,7 +1478,13 @@ impl MapEngine {
             anchor_factor: self.motion.zoom_anchor_factor,
             center_offset: self.camera_padding.center_offset(),
         });
-        self.camera.set_center_world_mercator(center);
+        if self.transition() >= 1.0 {
+            let terrain = self.flat_tiles.camera_terrain(after.zoom).filter(|_| over_terrain);
+            let follow = terrain.as_ref().map(|terrain| terrain.follow(globe_radius_scale));
+            self.camera.set_center_world_mercator_over_terrain(center, follow.as_ref());
+        } else {
+            self.camera.set_center_world_mercator(center);
+        }
     }
 
     /// A turn of the map by an angle, radians.
@@ -1486,7 +1512,7 @@ impl MapEngine {
             return false;
         }
         let start = self.camera.camera_state();
-        self.zoom_about(DOUBLE_TAP_ZOOM_DELTA.exp2(), x, y);
+        self.zoom_about_over(DOUBLE_TAP_ZOOM_DELTA.exp2(), x, y, false);
         let target = self.camera.camera_state();
         self.camera.set_camera_state(start);
         self.flight_landing = None;
@@ -1823,7 +1849,9 @@ impl MapEngine {
         self.pan_inertia.cancel();
         let delta = drag_zoom_delta(translation_y, velocity_y, zone_height, self.gestures.drag_zoom_factor, self.gestures.drag_zoom_velocity_factor, self.gestures.drag_zoom_velocity_limit);
         if delta != 0.0 {
-            self.camera.zoom_by_delta(delta, None);
+            let terrain = self.flat_tiles.camera_terrain(self.camera.camera_state().zoom);
+            let follow = terrain.as_ref().map(|terrain| terrain.follow(self.settings.presentation.globe_radius_scale));
+            self.camera.zoom_by_delta(delta, follow.as_ref());
             self.constrain();
         }
     }
@@ -1874,7 +1902,8 @@ impl MapEngine {
     /// the terrain landed taken in, the rise and the collapse at the planning
     /// zoom, the world's scale and the light. How far the relief falls and
     /// rises about the plane, `None` without the relief or off it. The
-    /// camera does not follow the terrain yet: it keeps its own height.
+    /// camera keeps over the terrain by its own moves (`pan_camera`,
+    /// `zoom_about`), never by a lift here.
     fn start_relief_frame(&mut self, time_seconds: f64) -> Option<(f64, f64)> {
         if !self.flat_tiles.has_relief() {
             return None;
