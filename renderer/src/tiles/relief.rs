@@ -9,32 +9,89 @@
 //! working set), and the placement prepass marks the ground once per point
 //! on the raised grid (`ground_squares`, the web's `PlacementGroundSquare`).
 //!
-//! The flat ground alone rises here. The far rings' pictures, the
-//! buildings, the trees, the shadows' casters, the labels, the pins and the
-//! camera's follow of the terrain stay on the plane for now.
+//! The far rings' pictures rise with the near ground, each building stands
+//! level at the terrain's height under its anchor (`building_lifts`), and
+//! the terrain casts its own shadows into the light's windows where the
+//! relief says so (`casts_shadows`, ground-relief-shadow.wgsl). The trees
+//! stand from a zoom the relief has collapsed by, on the plane. The labels,
+//! the pins and the camera's follow of the terrain stay on the plane for now.
 
 use std::sync::Arc;
+
+use ash::vk;
 
 use map_frame::planner::{self, Placement, Rules, Slot, T};
 use map_frame::view::View;
 
 use crate::relief::frame::ground_relief_gpu::{GroundReliefGpu, GroundReliefVulkanTextures, ReliefBinding};
 use crate::relief::ground_relief_runtime::{GroundReliefFrameCoverage, GroundReliefFrameStart, GroundReliefRuntime};
+use crate::relief::lifts::BuildingReliefLifts;
 use crate::relief::store::{GroundReliefURLTerrainSource, TerrainDemandRequest};
 use crate::relief::{KeySet, tile_key, tile_parent_at};
 use crate::settings::MapSettings;
-use crate::tiles::loader::{GroundFlatteningSettings, TileLoader};
-use crate::tiles::pipelines::{ReliefPipelines, TileLayouts};
-use crate::vulkan::passes::FramePass;
-use crate::vulkan::{Device, Frame, Sampler, VulkanError};
+use crate::tiles::buildings::{self, BuildingLayouts};
+use crate::tiles::loader::{GroundFlatteningSettings, TileKey, TileLoader};
+use crate::tiles::pipelines::{GRID_VERTEX, ReliefPipelines, TileLayouts};
+use crate::tiles::raster::RasterPipelines;
+use crate::vulkan::passes::{FramePass, Subpass};
+use crate::vulkan::pipeline::{Color, Cull, DepthTest};
+use crate::vulkan::ring::FRAMES;
+use crate::vulkan::shader::Shader;
+use crate::vulkan::{Buffer, Device, Frame, Group, GroupLayout, Pipeline, PipelineDescription, Resource, Sampler, VulkanError};
 
 type Runtime = GroundReliefRuntime<GroundReliefVulkanTextures, GroundReliefURLTerrainSource>;
 
+/// What names a tile's lifts: its key and its place among the tiles that landed.
+pub type LiftKey = (TileKey, u64);
+
+/// The depth bias the terrain casts with, by its slope and in steps of the
+/// light's depth (`GroundReliefShadowCasterSubsystem.slopeDepthBias`, 4
+/// there): the caster's grid and the receiving ground meet with a sliver of
+/// difference. Steeper here, as the 16-bit map's steps are coarser and a low
+/// sun left stripes on the lit slopes at the web's.
+const CASTER_SLOPE_DEPTH_BIAS: i32 = 12;
+
+/// The most cells a side a flattened ground's square casts with: shadows of
+/// the same shape at a quarter of the near ring's triangles
+/// (`GroundReliefShadowCasterSubsystem.maximumVectorCells`).
+pub const MAXIMUM_CASTER_CELLS: u32 = 128;
+
+/// What the relief's pipelines are made for: the frame's pass, the light's
+/// windows' pass, and the groups and pipelines of what rises with the ground.
+pub struct ReliefPasses<'a> {
+    pub pass: &'a FramePass,
+    pub caster_pass: &'a FramePass,
+    pub layouts: &'a TileLayouts,
+    pub buildings: &'a BuildingLayouts,
+    pub raster: &'a RasterPipelines,
+}
+
+/// What the light's windows' records of the terrain are drawn by: a hash of
+/// the terrain in, the frame's rise and its datum, `None` while the terrain
+/// casts nothing (the web's `GroundReliefShadowSignature`).
+pub type ShadowSignature = Option<u64>;
+
 /// The ground relief of the flat tiles.
 pub struct TileRelief {
+    device: Arc<Device>,
     runtime: Runtime,
     pub gpu: GroundReliefGpu,
     pub pipelines: ReliefPipelines,
+    /// The far rings' pictures raised by the relief.
+    pub raster: Pipeline,
+    /// The buildings and their casters, each building lifted by its lift.
+    pub buildings: Pipeline,
+    pub building_casters: Pipeline,
+    /// The terrain into the light's windows (ground-relief-shadow.wgsl).
+    pub casters: Pipeline,
+    /// Each drawn tile's lifts, with their group (group 3 of the buildings).
+    lifts: BuildingReliefLifts<LiftKey, Group>,
+    lifts_layout: GroupLayout,
+    /// The frame's `BuildingLift`: the units a metre rises by, the datum
+    /// and the strength, written to a frame's copy when it changed there.
+    lift_uniform: Buffer,
+    lift_values: [f32; 4],
+    lift_written: [Option<[f32; 4]>; FRAMES],
     /// The grid the flattened ground is cut to, which the raised placement marks keep to.
     flattening: GroundFlatteningSettings,
     /// The terrain the last plan wanted and found out, asked for with the frame's demand.
@@ -48,14 +105,38 @@ impl TileRelief {
     /// The relief of `settings`, its terrain loaded on `loader`'s workers.
     /// The tileset's deepest zoom is the source's once its header is read,
     /// the provisional one until then.
-    pub fn new(device: &Arc<Device>, pass: &FramePass, layouts: &TileLayouts, sampler: &Sampler, settings: &MapSettings, loader: &TileLoader) -> Result<TileRelief, VulkanError> {
+    pub fn new(device: &Arc<Device>, passes: ReliefPasses<'_>, sampler: &Sampler, settings: &MapSettings, loader: &TileLoader) -> Result<TileRelief, VulkanError> {
+        let ReliefPasses { pass, caster_pass, layouts, buildings: building_layouts, raster } = passes;
         let pipelines = ReliefPipelines::new(device, pass, layouts)?;
         let gpu = GroundReliefGpu::new(device, &layouts.relief, sampler)?;
+        let raster = raster.relief_pipeline(device, pass, layouts)?;
+        let buildings = buildings::building_pipeline(device, pass, building_layouts, &layouts.draws, true)?;
+        let building_casters = buildings::caster_pipeline(device, caster_pass, building_layouts, &layouts.draws, true)?;
+        let casters = caster_pipeline(device, caster_pass, layouts)?;
+        let lift_uniform = Buffer::per_frame(device, "building lift", vk::BufferUsageFlags::UNIFORM_BUFFER, buildings::BUILDING_LIFT_UNIFORM_BYTES)?;
         let deepest = loader.max_zoom().map_or(super::buildings::PROVISIONAL_DEEPEST_ZOOM, i32::from);
         let theme = &settings.style.theme;
         let source = GroundReliefURLTerrainSource::new(&settings.ground_relief.source, loader.jobs());
         let runtime = Runtime::new(&settings.ground_relief, deepest, &theme.hillshade, &theme.terrain_occlusion, source, GroundReliefVulkanTextures::new(device));
-        Ok(TileRelief { runtime, gpu, pipelines, flattening: settings.ground_flattening.clone(), missing: Vec::new(), missing_keys: KeySet::default(), last_seconds: None })
+        Ok(TileRelief {
+            device: device.clone(),
+            runtime,
+            gpu,
+            pipelines,
+            raster,
+            buildings,
+            building_casters,
+            casters,
+            lifts: BuildingReliefLifts::default(),
+            lifts_layout: building_layouts.lifts.clone(),
+            lift_uniform,
+            lift_values: [0.0; 4],
+            lift_written: [None; FRAMES],
+            flattening: settings.ground_flattening.clone(),
+            missing: Vec::new(),
+            missing_keys: KeySet::default(),
+            last_seconds: None,
+        })
     }
 
     /// The settings a running map changes in place (`GroundReliefRuntime::apply_settings`).
@@ -63,6 +144,11 @@ impl TileRelief {
         let theme = &settings.style.theme;
         self.runtime.apply_settings(&settings.ground_relief, &theme.hillshade, &theme.terrain_occlusion);
         self.flattening = settings.ground_flattening.clone();
+    }
+
+    /// The hillshade and the occlusion of a new style, from the next frame.
+    pub fn set_style(&mut self, theme: &map_style::style::default::ProtomapsBasemapTheme) {
+        self.runtime.state.set_style(&theme.hillshade, &theme.terrain_occlusion);
     }
 
     /// The frame's start, before its coverage (`GroundReliefRuntime::start_frame`),
@@ -85,6 +171,9 @@ impl TileRelief {
             planning_zoom,
         });
         self.gpu.begin();
+        self.lifts.begin();
+        let frame = self.runtime.frame();
+        self.lift_values = [frame.world_units_per_metre as f32, frame.datum_metres as f32, frame.strength as f32, 0.0];
     }
 
     /// Whether the frame is on the terrain: off it every tile lies on the plane.
@@ -127,8 +216,82 @@ impl TileRelief {
         Some(self.gpu.slot(&relief, &shading, square, &frame.values, render_map_size))
     }
 
+    /// The terrain texels a side under `tile` out of `displacement`: how
+    /// fine a grid on it shows anything new (`relief_cells`). `None` for a
+    /// tile whose terrain is not in.
+    pub fn terrain_texels(&self, tile: T, displacement: T) -> Option<u32> {
+        let relief = self.runtime.frame().relief(tile, displacement)?;
+        Some((relief.terrain.size() as f64 * f64::from(relief.scale)).floor() as u32)
+    }
+
+    /// The world z the horizon backdrop lies at on the relief
+    /// (`RasterTileSubsystem.backdropFloorLift`): the frame's lowest terrain
+    /// over the datum at the frame's rise, never over the plane.
+    pub fn floor_lift(&self) -> f64 {
+        let frame = self.runtime.frame();
+        match frame.height_range_metres() {
+            Some(range) if frame.is_active => (f64::from(range.lower_bound) - frame.datum_metres).min(0.0) * frame.world_units_per_metre * frame.strength,
+            _ => 0.0,
+        }
+    }
+
+    /// The lifts of the buildings of `tile`, named `key`, whose anchors are
+    /// `anchors`, over the terrain `displacement` its ground rises by: made
+    /// once a terrain and kept. `None` for a tile whose terrain is not in,
+    /// or with no buildings: its buildings stand on the plane.
+    pub fn building_lifts(&mut self, key: LiftKey, tile: T, displacement: T, anchors: &[[f32; 2]]) -> Option<LiftKey> {
+        let frame = self.runtime.frame();
+        let ground = frame.relief(tile, displacement)?;
+        let (device, layout, uniform) = (&self.device, &self.lifts_layout, &self.lift_uniform);
+        let made = self.lifts.lifts(key, anchors, &ground, |metres| {
+            let bytes: Vec<u8> = metres.iter().flat_map(|value| value.to_le_bytes()).collect();
+            let made = Buffer::with_contents(device, "building lifts", vk::BufferUsageFlags::STORAGE_BUFFER, &bytes).and_then(|buffer| Group::new(layout, "building lifts", &[Resource::Buffer(&buffer), Resource::Buffer(uniform)]));
+            made.map_err(|error| log::warn!("building lifts: {error}")).ok()
+        });
+        made.map(|_| key)
+    }
+
+    /// The group of a tile's lifts this frame.
+    pub fn lifts_group(&self, key: &LiftKey) -> Option<&Group> {
+        self.lifts.get(key).map(|lifts| &lifts.gpu)
+    }
+
+    /// Whether the terrain casts shadows this frame: the relief stands and its settings say so.
+    pub fn casts_shadows(&self) -> bool {
+        let frame = self.runtime.frame();
+        frame.is_active && frame.casts_shadows
+    }
+
+    /// What the terrain casts from this frame (`GroundReliefFrame.shadowSignature`):
+    /// a map drawn with it holds for the frames of the same. `None` while it casts nothing.
+    pub fn shadow_signature(&self) -> ShadowSignature {
+        use std::hash::{Hash, Hasher};
+        if !self.casts_shadows() {
+            return None;
+        }
+        let frame = self.runtime.frame();
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        (frame.version(), frame.strength.to_bits(), frame.world_units_per_metre.to_bits(), frame.datum_metres.to_bits()).hash(&mut hash);
+        Some(hash.finish())
+    }
+
+    /// What the buildings' lifts are drawn by this frame: a change stands them elsewhere and draws the light's windows again.
+    pub fn lift_signature(&self) -> [u32; 4] {
+        self.lift_values.map(f32::to_bits)
+    }
+
     /// The frame's uniforms and groups, once its draws are recorded.
     pub fn finish(&mut self, frame: &Frame) -> Result<(), VulkanError> {
+        self.lifts.finish();
+        let written = &mut self.lift_written[frame.slot() % FRAMES];
+        if *written != Some(self.lift_values) {
+            let mut bytes = [0u8; buildings::BUILDING_LIFT_UNIFORM_BYTES as usize];
+            for (bytes, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(self.lift_values) {
+                bytes.copy_from_slice(&value.to_le_bytes());
+            }
+            frame.write(&self.lift_uniform, 0, &bytes);
+            *written = Some(self.lift_values);
+        }
         self.gpu.finish(frame)
     }
 
@@ -137,6 +300,33 @@ impl TileRelief {
         let grid = self.flattening.grid_by_tile_zoom.get(&zoom).copied().unwrap_or(self.flattening.grid);
         grid.clamp(1, 256) as u32
     }
+}
+
+/// The terrain into a window of the light (`GroundReliefShadowCasterSubsystem`):
+/// a square's grid raised by its heights, depth only, both faces, its
+/// record the light's matrix times the square's and the light's z column.
+fn caster_pipeline(device: &Arc<Device>, caster_pass: &FramePass, layouts: &TileLayouts) -> Result<Pipeline, VulkanError> {
+    let shader = Shader::new("ground relief shadow", &map_shaders::module("tile/relief/shaders/ground-relief-shadow.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
+    let nothing = GroupLayout::new(device, "nothing", &[])?;
+    Pipeline::new(
+        device,
+        caster_pass,
+        &PipelineDescription {
+            name: "ground relief casters",
+            shader: &shader,
+            constants: &[],
+            vertex: "groundReliefShadowVertex",
+            fragment: "",
+            groups: &[&nothing, &layouts.draws, &nothing, &layouts.relief],
+            buffers: &[GRID_VERTEX],
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: Cull::None,
+            depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: true, bias: CASTER_SLOPE_DEPTH_BIAS },
+            stencil: None,
+            color: Color::Kept,
+            subpass: Subpass::World,
+        },
+    )
 }
 
 /// What the planner asks of the terrain (`planner::Relief`): on the

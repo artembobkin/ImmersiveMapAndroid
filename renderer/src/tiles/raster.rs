@@ -11,6 +11,9 @@
 //! are drawn over the picture as they are over the fills. On the globe and
 //! through its unroll a picture lies on the sphere as the tile does, where
 //! the rings of the zoom have pictures: those of the globe's own zooms have none.
+//! On the ground relief a picture rises with the terrain under it as the
+//! near ground does, on a grid as fine as the terrain and its picture can
+//! show (`relief_cells`), its slopes shaded (`RasterPipelines::relief_pipeline`).
 //!
 //! A picture is drawn again when its tile is another one, when a style's
 //! fade at the zoom takes another step or when the palette's colours
@@ -61,6 +64,16 @@ pub fn bake_signature(layer: &GpuGeometryLayer, zoom: f32, colors: u64) -> u64 {
     hash
 }
 
+/// The cells a side of a picture's grid on the relief (`RasterTileGrid.reliefCells`):
+/// the zoom's flattening grid (`grid_cells`), but never finer than the
+/// terrain under the tile has heights a side (`terrain_texels`), as a vertex
+/// between two heights shows nothing new, nor than a cell to two texels of
+/// its picture of `picture_size`. The picture's draw and its placement's
+/// marks take the same, so the marks lie where the ground does.
+pub fn relief_cells(grid_cells: u32, terrain_texels: u32, picture_size: u32) -> u32 {
+    grid_cells.min(terrain_texels).min(picture_size / 2).max(1)
+}
+
 /// A hash of the frame's colours: the palette's and the map's own under the fills.
 pub fn colors_signature(palette: &[f32], base: [f32; 4]) -> u64 {
     palette.iter().chain(&base).fold(0xcbf2_9ce4_8422_2325u64, |hash, value| (hash ^ u64::from(value.to_bits())).wrapping_mul(0x0000_0100_0000_01b3))
@@ -78,6 +91,32 @@ pub struct RasterPipelines {
     /// A picture and how it is read (the flat pipeline's group 2).
     texture: GroupLayout,
     sampler: Sampler,
+    mip_level_bias: f64,
+}
+
+/// A picture on its tile's square on the plane, or raised by the relief with `relief`.
+fn flat_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &TileLayouts, texture: &GroupLayout, mip_level_bias: f64, relief: bool) -> Result<Pipeline, VulkanError> {
+    let shader = Shader::new("tile raster", &map_shaders::module("tile/shaders/tile-raster.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
+    Pipeline::new(
+        device,
+        pass,
+        &PipelineDescription {
+            name: if relief { "raster tile relief" } else { "raster tile" },
+            shader: &shader,
+            constants: &[("kTileRasterMipLevelBias", mip_level_bias), ("kTileRasterRelief", if relief { 1.0 } else { 0.0 })],
+            vertex: "tileRasterFlatVertex",
+            fragment: "tileRasterFlatFragment",
+            groups: &[&layouts.frame, &layouts.draws, texture, &layouts.relief],
+            buffers: &[GRID_VERTEX],
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: Cull::Clockwise,
+            // Where the opaque fills lie, kept to its source's marks as they are.
+            depth: FlatTileClass::OpaqueFills.depth(relief),
+            stencil: Some(FlatTileClass::OpaqueFills.stencil()),
+            color: Color::Replaced,
+            subpass: Subpass::World,
+        },
+    )
 }
 
 impl RasterPipelines {
@@ -106,28 +145,7 @@ impl RasterPipelines {
                 subpass: Subpass::World,
             },
         )?;
-        let flat_shader = Shader::new("tile raster", &module("tile/shaders/tile-raster.wgsl"))?;
-        let flat = Pipeline::new(
-            device,
-            pass,
-            &PipelineDescription {
-                name: "raster tile",
-                shader: &flat_shader,
-                // The pictures lie on the plane, on the relief too, until its raster variant comes.
-                constants: &[("kTileRasterMipLevelBias", rasterization.mip_level_bias), ("kTileRasterRelief", 0.0)],
-                vertex: "tileRasterFlatVertex",
-                fragment: "tileRasterFlatFragment",
-                groups: &[&layouts.frame, &layouts.draws, &texture, &layouts.relief],
-                buffers: &[GRID_VERTEX],
-                topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-                cull: Cull::Clockwise,
-                // Where the opaque fills lie, kept to its source's marks as they are.
-                depth: FlatTileClass::OpaqueFills.depth(false),
-                stencil: Some(FlatTileClass::OpaqueFills.stencil()),
-                color: Color::Replaced,
-                subpass: Subpass::World,
-            },
-        )?;
+        let flat = flat_pipeline(device, pass, layouts, &texture, rasterization.mip_level_bias, false)?;
         let sphere_shader = Shader::new("tile raster sphere", &globe_shader("tile/shaders/tile-raster-sphere.wgsl", device.capabilities.clip_distances))?;
         let sphere = |morph: f64| {
             Pipeline::new(
@@ -153,7 +171,13 @@ impl RasterPipelines {
         };
         let sphere = [sphere(0.0)?, sphere(1.0)?];
         let anisotropy = if rasterization.maximum_anisotropy.is_finite() { rasterization.maximum_anisotropy.round().clamp(1.0, 16.0) as u32 } else { 1 };
-        Ok(RasterPipelines { pass: bake_pass, bake, flat, sphere, texture, sampler: Sampler::of_levels(device, anisotropy)? })
+        Ok(RasterPipelines { pass: bake_pass, bake, flat, sphere, texture, sampler: Sampler::of_levels(device, anisotropy)?, mip_level_bias: rasterization.mip_level_bias })
+    }
+
+    /// A picture on its tile's square raised by the ground relief, its
+    /// slopes shaded by the relief's group 3 (`kTileRasterRelief`): made for a map with the relief on.
+    pub fn relief_pipeline(&self, device: &Arc<Device>, pass: &FramePass, layouts: &TileLayouts) -> Result<Pipeline, VulkanError> {
+        flat_pipeline(device, pass, layouts, &self.texture, self.mip_level_bias, true)
     }
 
     /// A picture on the sphere, through the unroll when `morph`.

@@ -96,6 +96,9 @@ pub struct ShadowInput<'a> {
     pub render_map_size: f64,
     /// The zoom the eye sees, which the strength and the coverages are read at.
     pub zoom: f64,
+    /// How far the ground falls and rises about the plane, in world units:
+    /// the relief's heights, `None` on the plane.
+    pub ground_heights: Option<(f64, f64)>,
 }
 
 /// The room a kept fit has about what the camera sees, as a share of the
@@ -199,16 +202,17 @@ fn visible_ground_footprint(inverse: &Mat4, eye: [f64; 3], max_distance: f64) ->
 }
 
 /// The least and the greatest of the receivers' x, y and depth in the
-/// light's view: the footprint on the ground and lifted to the tallest caster.
-fn extremes(footprint: &[[f64; 2]], max_caster_height: f64, light_view: &Mat4) -> Option<[(f64, f64); 3]> {
+/// light's view: the footprint on the ground's lowest and lifted to the
+/// tallest caster over its highest, `ground` the ground's heights about the
+/// plane, `(0, 0)` without the relief.
+fn extremes(footprint: &[[f64; 2]], max_caster_height: f64, ground: (f64, f64), light_view: &Mat4) -> Option<[(f64, f64); 3]> {
     if footprint.is_empty() || max_caster_height <= 0.0 || !max_caster_height.is_finite() {
         return None;
     }
     let mut ranges = [(f64::INFINITY, f64::NEG_INFINITY); 3];
     let m = light_view;
     for point in footprint {
-        // The ground is the plane here: the relief's heights come with the relief.
-        for z in [0.0, max_caster_height] {
+        for z in [ground.0, ground.1 + max_caster_height] {
             let at = |row: usize| m[row] * point[0] + m[4 + row] * point[1] + m[8 + row] * z + m[12 + row];
             for (range, value) in ranges.iter_mut().zip([at(0), at(1), -at(2)]) {
                 *range = (range.0.min(value), range.1.max(value));
@@ -253,6 +257,8 @@ struct FitInputs {
     pan: [f64; 3],
     strength: f64,
     tint: [f64; 3],
+    /// How far the ground falls and rises about the plane, the plane among them.
+    ground: (f64, f64),
 }
 
 /// A fitted window in the coordinates that move with the map, which a fit
@@ -331,6 +337,7 @@ impl FitInputs {
             pan: [along(0), along(1), -along(2)],
             strength,
             tint: shadows.tint.value_f64(input.zoom).map(|value| value.clamp(0.0, 1.0)),
+            ground: input.ground_heights.map_or((0.0, 0.0), |(low, high)| (low.min(0.0), high.max(0.0))),
         })
     }
 
@@ -340,10 +347,10 @@ impl FitInputs {
         let window = self.windows[slot].as_ref()?;
         let spec = &window.spec;
         let inflated: Vec<[f64; 2]> = window.footprint.iter().map(|point| [self.eye[0] + (point[0] - self.eye[0]) * margin, self.eye[1] + (point[1] - self.eye[1]) * margin]).collect();
-        let [x, y, depth] = extremes(&inflated, spec.max_caster_height, &self.light_view)?;
+        let [x, y, depth] = extremes(&inflated, spec.max_caster_height, self.ground, &self.light_view)?;
         // The planes take the footprint as it is in too: grown about the
         // camera, its point nearest the light may move away from it.
-        let [_, _, exact] = extremes(&window.footprint, spec.max_caster_height, &self.light_view)?;
+        let [_, _, exact] = extremes(&window.footprint, spec.max_caster_height, self.ground, &self.light_view)?;
         let depth = (depth.0.min(exact.0), depth.1.max(exact.1));
         // The room on every side: grown about the camera alone a footprint
         // has almost none across the view beside the camera, and a turn of
@@ -377,7 +384,7 @@ impl FitInputs {
             return false;
         }
         let spec = &window.spec;
-        let Some([x, y, depth]) = extremes(&window.footprint, spec.max_caster_height, &self.light_view) else { return false };
+        let Some([x, y, depth]) = extremes(&window.footprint, spec.max_caster_height, self.ground, &self.light_view) else { return false };
         let resolution = f64::from(fit.map_resolution);
         let usable = fit.extent * 0.5 - (UV_INSET_TEXELS + 1.0) * fit.extent / resolution;
         let center = [fit.center[0] + self.pan[0], fit.center[1] + self.pan[1]];
@@ -560,7 +567,7 @@ mod tests {
     }
 
     fn input<'a>(shadows: &'a ShadowSettings, light: [f32; 3], eye: [f64; 3], surface: SurfaceMode, zoom: f64) -> ShadowInput<'a> {
-        ShadowInput { shadows, light_direction: light, surface, projection_view: projection_view(eye), eye, center_world_mercator: [0.5, 0.5], flat_render_pan: [0.312, -0.144], render_map_size: MAP_SIZE, zoom }
+        ShadowInput { shadows, light_direction: light, surface, projection_view: projection_view(eye), eye, center_world_mercator: [0.5, 0.5], flat_render_pan: [0.312, -0.144], render_map_size: MAP_SIZE, zoom, ground_heights: None }
     }
 
     fn project(m: &Mat4, point: [f64; 3]) -> [f64; 3] {

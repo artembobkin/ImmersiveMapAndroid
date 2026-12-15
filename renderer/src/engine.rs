@@ -1953,6 +1953,7 @@ impl MapEngine {
             render_map_size: view.presentation.flat.render_map_size,
             // The zoom the eye sees, so a zoom gesture plays the strength and the coverages.
             zoom: view.presentation.camera_state.zoom,
+            ground_heights: relief_heights,
         });
         if let Some(shadows) = &shadows {
             self.shadow_targets.prepare(shadows.map_resolution, (self.width, self.height))?;

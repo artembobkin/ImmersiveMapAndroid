@@ -11,7 +11,7 @@
 //! before the ground, which then fails its depth test under them; they
 //! raise the stencil's surface mask bit where they land, so nothing lying
 //! on the ground paints over them. They draw from a camera zoom on
-//! (`ExtrusionSettings::buildings_minimum_zoom`), on the plane only, from
+//! (`ExtrusionSettings::buildings_minimum_zoom`), on the flat map only, from
 //! the building coverage: each tile whole in its own square and never two
 //! that overlap. Each tile's buildings grow out of the ground from the frame
 //! they first draw in, and a tile taking over from the tiles that drew
@@ -20,8 +20,9 @@
 //! How far the buildings over each point have risen ([`BuildingRiseCoverage`])
 //! lifts the labels standing on their roofs.
 //!
-//! Not yet: the shadow casters (step 5d), the relief's lifts (step 6) and
-//! the buildings a scene model stands in for (scene models).
+//! On the ground relief each building stands level at the terrain's height
+//! under its anchor (`BuildingReliefLifts`), by the pipelines' relief
+//! variants, which the relief makes (`relief: true`).
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -332,16 +333,22 @@ const EXTRUDED_VERTEX: VertexBuffer<'static> = VertexBuffer {
 pub(crate) const STANDING_DEPTH: DepthTest = DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: true, bias: 0 };
 pub(crate) const STANDING_STENCIL: StencilTest = StencilTest { compare: vk::CompareOp::ALWAYS, pass: vk::StencilOp::REPLACE, read_mask: 0, write_mask: super::pipelines::stencil::SURFACE_MASK_BIT };
 
-/// The buildings' pipeline, over the tiles' draw records (`draws`).
-pub fn building_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &BuildingLayouts, draws: &GroupLayout) -> Result<Pipeline, VulkanError> {
+/// The override constants of the buildings' variant, lifted onto the relief with `relief`.
+fn extruded_constants(relief: bool) -> [(&'static str, f64); 1] {
+    [("kExtrudedRelief", if relief { 1.0 } else { 0.0 })]
+}
+
+/// The buildings' pipeline, over the tiles' draw records (`draws`), each
+/// building lifted by its lift (group 3) with `relief`.
+pub fn building_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &BuildingLayouts, draws: &GroupLayout, relief: bool) -> Result<Pipeline, VulkanError> {
     let shader = Shader::new("tile extruded", &map_shaders::module("tile/shaders/tile-extruded.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
     Pipeline::new(
         device,
         pass,
         &PipelineDescription {
-            name: "tile extruded",
+            name: if relief { "tile extruded relief" } else { "tile extruded" },
             shader: &shader,
-            constants: &[],
+            constants: &extruded_constants(relief),
             vertex: "tileExtrudedVertex",
             fragment: "tileExtrudedFragment",
             groups: &[&layouts.standing_frame, draws, &layouts.styles, &layouts.lifts],
@@ -360,16 +367,16 @@ pub fn building_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &Build
 /// The buildings into a window of the light: their depths alone, both
 /// faces, by the light's matrix in each draw record (`tileExtrudedShadowVertex`).
 /// It reads the draw records and the lifts, and nothing of the frame.
-pub fn caster_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &BuildingLayouts, draws: &GroupLayout) -> Result<Pipeline, VulkanError> {
+pub fn caster_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &BuildingLayouts, draws: &GroupLayout, relief: bool) -> Result<Pipeline, VulkanError> {
     let shader = Shader::new("tile extruded", &map_shaders::module("tile/shaders/tile-extruded.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
     let nothing = GroupLayout::new(device, "nothing", &[])?;
     Pipeline::new(
         device,
         pass,
         &PipelineDescription {
-            name: "tile extruded casters",
+            name: if relief { "tile extruded relief casters" } else { "tile extruded casters" },
             shader: &shader,
-            constants: &[],
+            constants: &extruded_constants(relief),
             vertex: "tileExtrudedShadowVertex",
             fragment: "",
             groups: &[&nothing, draws, &nothing, &layouts.lifts],

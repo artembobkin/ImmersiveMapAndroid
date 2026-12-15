@@ -531,6 +531,114 @@ fn the_relief_raises_the_mountains_round_zermatt_and_lies_flat_when_off() {
     assert!(moved * 4 > middle.len(), "the relief changes the frame: {moved} of {} pixels", middle.len());
 }
 
+/// A terrain of rolling hills under Manhattan, as Terrarium PNG tiles in a
+/// folder of the test's own, the fixtures having no terrain under a town
+/// with buildings: a few hundred metres up and down over a few kilometres.
+fn rolling_terrain_under_manhattan(name: &str) -> PathBuf {
+    const SIZE: usize = 64;
+    // The middle of the Manhattan fixtures, in the world's 0 to 1.
+    let centre = [(9647.5 / 32768.0), (12319.5 / 32768.0)];
+    let wave = std::f64::consts::TAU * 8192.0;
+    let metres = |x: f64, y: f64| 300.0 + 220.0 * ((x - centre[0]) * wave).sin() * ((y - centre[1]) * wave * 0.7).cos();
+    let folder = std::env::temp_dir().join(format!("relief-terrain-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("the terrain's folder");
+    for z in 6..=15 {
+        let count = f64::from(1u32 << z);
+        let (cx, cy) = ((centre[0] * count) as i64, (centre[1] * count) as i64);
+        for ty in cy - 3..=cy + 3 {
+            for tx in cx - 3..=cx + 3 {
+                let mut rgb = Vec::with_capacity(SIZE * SIZE * 3);
+                for j in 0..SIZE {
+                    for i in 0..SIZE {
+                        let x = (tx as f64 + (i as f64 + 0.5) / SIZE as f64) / count;
+                        let y = (ty as f64 + (j as f64 + 0.5) / SIZE as f64) / count;
+                        let value = metres(x, y) + 32768.0;
+                        rgb.extend_from_slice(&[(value / 256.0).floor() as u8, (value.floor() as i64 % 256) as u8, (value.fract() * 256.0) as u8]);
+                    }
+                }
+                let file = std::fs::File::create(folder.join(format!("{z}-{tx}-{ty}.png"))).expect("a terrain tile");
+                let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), SIZE as u32, SIZE as u32);
+                encoder.set_color(png::ColorType::Rgb);
+                encoder.write_header().and_then(|mut writer| writer.write_image_data(&rgb)).expect("the terrain tile written");
+            }
+        }
+    }
+    folder
+}
+
+/// The day's map over a terrain of `folder`, standing to zoom 18.
+fn relief_settings(folder: &std::path::Path, extension: &str) -> MapSettings {
+    let mut settings = day();
+    settings.ground_relief.is_enabled = true;
+    settings.ground_relief.source.tile_url_template = format!("{}/{{z}}-{{x}}-{{y}}.{extension}", folder.display());
+    settings.ground_relief.source.encoding = map_renderer::GroundReliefEncoding::Terrarium;
+    settings
+}
+
+#[test]
+fn the_buildings_stand_on_the_hills_of_the_relief() {
+    if fixture_archive().is_none() {
+        eprintln!("no fixtures, the relief's buildings frame test is skipped");
+        return;
+    }
+    let terrain = rolling_terrain_under_manhattan("buildings");
+    let mut settings = relief_settings(&terrain, "png");
+    // The buildings stand from zoom 14, past the day's collapse of the relief.
+    settings.ground_relief.collapse_zoom = 18.0;
+    settings.ground_relief.collapses_where_terrain_is_missing = false;
+    settings.scene.extrusion.rise_seconds = 0.0;
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
+    engine.set_frame_time(Some(0.0));
+    engine.set_camera_position(40.718, -74.009, 15.3, 0.4, 0.95).expect("Manhattan");
+    frame_with_terrain(&mut engine);
+    let raised = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&raised, 1080, 1920, "manhattan-relief");
+
+    settings.ground_relief.is_enabled = false;
+    engine.set_settings(&settings);
+    frame_with_terrain(&mut engine);
+    let flat = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&flat, 1080, 1920, "manhattan-flat");
+    let _ = std::fs::remove_dir_all(&terrain);
+
+    // The hills move the town on screen, buildings and all.
+    let middle: Vec<usize> = (900..1500).flat_map(|y| (200..880).map(move |x| (y * 1080 + x) * 4)).collect();
+    let moved = middle.iter().filter(|&&at| !near([raised[at], raised[at + 1], raised[at + 2]], [flat[at], flat[at + 1], flat[at + 2]], 12)).count();
+    assert!(moved * 4 > middle.len(), "the relief moves the town: {moved} of {} pixels", middle.len());
+}
+
+#[test]
+fn the_ridges_round_zermatt_cast_shadows_under_a_low_sun() {
+    let Some(terrain) = fixture_terrain() else {
+        eprintln!("no terrain fixtures, the relief's shadows frame test is skipped");
+        return;
+    };
+    let mut settings = relief_settings(&terrain, "webp");
+    // A low sun from the north west, and shadows at the relief's zooms.
+    settings.scene.light.direction = [-0.55, 0.45, 0.22];
+    settings.scene.shadows.strength = map_style::support::ZoomCurve::constant(0.6);
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
+    engine.set_frame_time(Some(0.0));
+    engine.set_camera_position(46.0, 7.72, 10.6, 225.0, 25.0).expect("Zermatt");
+    frame_with_terrain(&mut engine);
+    let shaded = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&shaded, 1080, 1920, "zermatt-ridge-shadows");
+
+    settings.ground_relief.casts_shadows = false;
+    engine.set_settings(&settings);
+    frame_with_terrain(&mut engine);
+    let unshaded = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&unshaded, 1080, 1920, "zermatt-no-ridge-shadows");
+
+    // The ridges darken the slopes behind them and nothing else changes.
+    let middle: Vec<usize> = (700..1500).flat_map(|y| (100..980).map(move |x| (y * 1080 + x) * 4)).collect();
+    let light = |pixels: &[u8], at: usize| pixels[at] as u32 + pixels[at + 1] as u32 + pixels[at + 2] as u32;
+    let darker = middle.iter().filter(|&&at| light(&shaded, at) + 24 < light(&unshaded, at)).count();
+    let lighter = middle.iter().filter(|&&at| light(&shaded, at) > light(&unshaded, at) + 24).count();
+    assert!(darker * 50 > middle.len(), "the ridges cast: {darker} of {} pixels darker", middle.len());
+    assert!(lighter * 200 < middle.len(), "the shadows only darken: {lighter} pixels lighter");
+}
+
 /// The mean light of a frame's pixels in the middle of the view, 0 to 255.
 fn middle_light(pixels: &[u8]) -> f64 {
     let middle: Vec<usize> = (700..1220).flat_map(|y| (300..780).map(move |x| (y * 1080 + x) * 4)).collect();

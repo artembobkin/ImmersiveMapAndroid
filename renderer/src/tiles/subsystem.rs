@@ -45,8 +45,13 @@
 //! slopes are shaded. The prepass then marks the raised ground: its depth
 //! first, every point once, then the marks tested against it, and the depth
 //! back to the far plane. Off the relief every class binds the relief's
-//! empty group. The far rings' pictures, the buildings, the trees and the
-//! shadows' casters stay on the plane for now.
+//! empty group. The far rings' pictures rise as the near ground does, on
+//! their own grids (`raster::relief_cells`), and the horizon backdrop lies
+//! under them at the frame's lowest terrain. The buildings stand on the
+//! terrain under their anchors (`TileRelief::building_lifts`), and where the
+//! relief casts shadows the raised ground is drawn into the light's windows
+//! as the buildings are, every point of it once (`relief::ground_squares`).
+//! The trees stand from a zoom the relief has collapsed by.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -56,7 +61,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use map_frame::planner::{self, NoRelief, Placement, PlannerInput, Rules, Slot, T};
 
-use super::relief::{self, TileRelief};
+use super::relief::{self, LiftKey, ReliefPasses, TileRelief};
 use crate::relief::frame::ground_relief_gpu::ReliefBinding;
 use crate::relief::ground_relief_runtime::GroundReliefFrameStart;
 use map_geo::matrix;
@@ -273,6 +278,8 @@ struct RasterDraw {
     stencil: u32,
     /// The cells a side of the grid it is drawn on.
     cells: u32,
+    /// Its relief, `None` on the plane.
+    relief: Option<ReliefBinding>,
 }
 
 /// A picture the frame draws before its passes: the tile's fill runs at the frame's zoom.
@@ -330,6 +337,21 @@ struct CasterSource {
     z_scale: f64,
     quarters: u8,
     by_quarters: bool,
+    /// Its buildings' lifts on the relief, `None` on the plane.
+    lifts: Option<LiftKey>,
+}
+
+/// One tile's buildings into a window of the light: the tile, its quarters, its record and its lifts.
+type CasterDraw = (TileKey, u8, u32, Option<LiftKey>);
+
+/// One square of the terrain casting into the light's windows: its square
+/// and world copy, its grid's cells a side and its relief.
+#[derive(Debug, Clone, Copy)]
+struct ReliefCaster {
+    square: T,
+    wrap: i32,
+    cells: u32,
+    relief: ReliefBinding,
 }
 
 /// One tile's buildings this frame: the quarters in view, its draw record, its stencil reference.
@@ -339,6 +361,8 @@ struct BuildingDraw {
     quarters: u8,
     instance: u32,
     stencil: u32,
+    /// Its lifts on the relief, `None` on the plane.
+    lifts: Option<LiftKey>,
 }
 
 /// A tile's trees in the frame: its uniform slot and the runs of its instances drawn.
@@ -454,7 +478,14 @@ pub struct FlatTilesSubsystem {
     /// and each window's draws of it (the tile, its quarters, its record).
     caster_pipeline: Pipeline,
     caster_sources: Vec<CasterSource>,
-    caster_draws: [Vec<(TileKey, u8, u32)>; 2],
+    caster_draws: [Vec<CasterDraw>; 2],
+    /// The terrain that casts this frame, and each window's records of it
+    /// (the record, the grid's cells, the relief): none while it casts nothing.
+    relief_casters: Vec<ReliefCaster>,
+    relief_caster_draws: [Vec<(u32, u32, ReliefBinding)>; 2],
+    /// What the relief's pipelines are made with when it is turned on.
+    building_layouts: BuildingLayouts,
+    caster_pass: FramePass,
     /// What each window's map would hold after this frame, when that is
     /// not what it holds: the window's pass runs. `None` for a map read as it is.
     caster_passes: [Option<CasterMapContents>; 2],
@@ -737,8 +768,8 @@ impl FlatTilesSubsystem {
         // Beside the tiles' own, as the engine makes its parts.
         let (pipelines, building_pipeline, tree_pipeline, caster_pipeline, tree_shadow_pipeline) = std::thread::scope(|scope| {
             let tree_shadow = scope.spawn(|| trees::tree_shadow_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout));
-            let building = scope.spawn(|| buildings::building_pipeline(device, pass, &layouts.buildings, &layouts.tiles.draws));
-            let caster = scope.spawn(|| buildings::caster_pipeline(device, shadows.caster_pass(), &layouts.buildings, &layouts.tiles.draws));
+            let building = scope.spawn(|| buildings::building_pipeline(device, pass, &layouts.buildings, &layouts.tiles.draws, false));
+            let caster = scope.spawn(|| buildings::caster_pipeline(device, shadows.caster_pass(), &layouts.buildings, &layouts.tiles.draws, false));
             let tree = scope.spawn(|| trees::tree_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout));
             let tiles = FlatTilePipelines::new(device, pass, layouts.tiles.clone());
             (tiles, building.join().expect("the buildings' pipeline"), tree.join().expect("the trees' pipeline"), caster.join().expect("the casters' pipeline"), tree_shadow.join().expect("the trees' shadows' pipeline"))
@@ -775,7 +806,12 @@ impl FlatTilesSubsystem {
         let (tree_tiles, tree_tiles_group) = tree_tiles(device, &tree_tile_layout, 16)?;
         // The frame's groups come with the shadows' images, below.
         let nothing = Group::new(&GroupLayout::new(device, "nothing", &[])?, "nothing", &[])?;
-        let relief = if settings.ground_relief.is_enabled { Some(TileRelief::new(device, pass, &pipelines.layouts, &linear, settings, &loader)?) } else { None };
+        let relief = if settings.ground_relief.is_enabled {
+            let passes = ReliefPasses { pass, caster_pass: shadows.caster_pass(), layouts: &pipelines.layouts, buildings: &layouts.buildings, raster: &raster };
+            Some(TileRelief::new(device, passes, &linear, settings, &loader)?)
+        } else {
+            None
+        };
         let mut subsystem = FlatTilesSubsystem {
             device: device.clone(),
             label_sources: None,
@@ -823,6 +859,10 @@ impl FlatTilesSubsystem {
             caster_pipeline,
             caster_sources: Vec::new(),
             caster_draws: [Vec::new(), Vec::new()],
+            relief_casters: Vec::new(),
+            relief_caster_draws: [Vec::new(), Vec::new()],
+            building_layouts: layouts.buildings.clone(),
+            caster_pass: shadows.caster_pass().clone(),
             caster_passes: [None; 2],
             caster_maps: [Mutex::new(None), Mutex::new(None)],
             shared_frame_group: Arc::new(Mutex::new(nothing.clone())),
@@ -945,7 +985,10 @@ impl FlatTilesSubsystem {
     pub fn set_ground_relief(&mut self, pass: &FramePass, settings: &crate::settings::MapSettings) -> Result<(), VulkanError> {
         match (&mut self.relief, settings.ground_relief.is_enabled) {
             (Some(relief), true) => relief.apply_settings(settings),
-            (None, true) => self.relief = Some(TileRelief::new(&self.device, pass, &self.pipelines.layouts, &self.samplers.0, settings, &self.loader)?),
+            (None, true) => {
+                let passes = ReliefPasses { pass, caster_pass: &self.caster_pass, layouts: &self.pipelines.layouts, buildings: &self.building_layouts, raster: &self.raster };
+                self.relief = Some(TileRelief::new(&self.device, passes, &self.samplers.0, settings, &self.loader)?);
+            }
             (_, false) => self.relief = None,
         }
         let ground_relief_tile_zoom = crate::relief::settings::ground_relief_parse_tile_zoom(&settings.ground_relief);
@@ -961,6 +1004,10 @@ impl FlatTilesSubsystem {
     }
 
     pub fn set_style(&mut self, style: ProtomapsBasemapMapStyle) {
+        // The relief's hillshade and occlusion are the style's.
+        if let Some(relief) = &mut self.relief {
+            relief.set_style(&style.theme);
+        }
         let settings = ParseSettings { style, ..self.loader.parse_settings() };
         self.set_parse_settings(settings);
     }
@@ -1116,6 +1163,12 @@ impl FlatTilesSubsystem {
         instance
     }
 
+    /// Lifts a record's square by `lift` world units: its matrix's z translation.
+    fn lift_record(&mut self, instance: u32, lift: f64) {
+        let at = instance as usize * pipelines::TILE_DRAW_BYTES as usize + 14 * 4;
+        self.records[at..at + 4].copy_from_slice(&(lift as f32).to_le_bytes());
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_layer(&mut self, context: &FrameContext, source: &Source, layer_ref: LayerRef, class: FlatTileClass, band_offset: f32, spans: &[(u32, u32)], alpha_scale: f32) {
         let Some(gpu) = self.resident.get(&key(source.tile)).and_then(|resident| resident.gpu.as_ref()) else {
@@ -1139,10 +1192,21 @@ impl FlatTilesSubsystem {
     }
 
     /// Whether a source rises with the relief: a flattened ground drawn
-    /// from its fills. The far rings' pictures and a ground in layers lie on
-    /// the plane for now.
+    /// from its fills, or a far ring's picture. A ground in layers lies on
+    /// the plane: its fills overlap and the relief's depth would cut them.
     fn rises(&self, tile: T, pictured: bool) -> bool {
-        !pictured && self.resident.get(&key(tile)).and_then(|resident| resident.gpu.as_ref()).is_some_and(|gpu| gpu.ground.is_flattened)
+        self.resident.get(&key(tile)).and_then(|resident| resident.gpu.as_ref()).is_some_and(|gpu| pictured || gpu.ground.is_flattened)
+    }
+
+    /// The cells a side a source's grid takes on the relief over its whole
+    /// tile: a picture's as fine as its terrain and its picture show
+    /// (`raster::relief_cells`), a flattened ground's the grid it is cut to.
+    fn source_cells(tiles: &TileRelief, source: T, displacement: T, picture: Option<u32>) -> u32 {
+        let cells = tiles.grid_cells(source.z);
+        match picture {
+            Some(size) => raster::relief_cells(cells, tiles.terrain_texels(source, displacement).unwrap_or(cells), size),
+            None => cells,
+        }
     }
 
     /// The relief's placement prepass (the web's `PlacementStencilSubsystem.encodeRelief`):
@@ -1151,20 +1215,32 @@ impl FlatTilesSubsystem {
     /// ground is drawn, then every placement's mark on its whole square,
     /// coarse first, tested against that depth. `ground` is the frame's
     /// placements but the horizon backdrop, coarse first.
+    ///
+    /// Where the relief casts shadows, the first pass's squares are the
+    /// terrain's casters too (`GroundReliefShadowCasterSubsystem`), a
+    /// flattened ground's on a grid of at most `MAXIMUM_CASTER_CELLS`.
     fn record_relief_marks(&mut self, context: &FrameContext, ground: &[Placement], picture_sizes: &HashMap<TileKey, u32>) -> Result<(), VulkanError> {
         let render_map_size = context.view.presentation.flat.render_map_size;
-        let mark = |subsystem: &mut FlatTilesSubsystem, source: T, wrap: i32, displacement: Option<T>, square: T, stencil: u32| {
-            let raised = displacement.filter(|_| subsystem.rises(source, picture_sizes.contains_key(&key(source))));
-            let relief = raised.and_then(|displacement| subsystem.relief.as_mut()?.bind(source, displacement, None, square, render_map_size));
-            let cells = match (relief, &subsystem.relief) {
-                (Some(_), Some(tiles)) => relief::square_cells(tiles.grid_cells(source.z), source.z, square.z),
-                _ => grid_cells(square.z),
-            };
+        let casts = self.relief.as_ref().is_some_and(TileRelief::casts_shadows);
+        // The cells a side of the source's grid over the square, and of its caster's: `None` on the plane.
+        let mark = |subsystem: &mut FlatTilesSubsystem, source: T, wrap: i32, displacement: Option<T>, square: T, stencil: u32| -> Option<(ReliefBinding, u32)> {
+            let picture = picture_sizes.get(&key(source)).copied();
+            let raised = displacement.filter(|_| subsystem.rises(source, picture.is_some()));
+            let relief = raised.and_then(|displacement| {
+                let tiles = subsystem.relief.as_mut()?;
+                let binding = tiles.bind(source, displacement, None, square, render_map_size)?;
+                Some((binding, Self::source_cells(tiles, source, displacement, picture), picture.is_none()))
+            });
+            let cells = relief.map_or_else(|| grid_cells(square.z), |(_, cells, _)| relief::square_cells(cells, source.z, square.z));
             let instance = subsystem.record(context, square, wrap, 0.0, 0.0, 1.0);
-            subsystem.relief_marks.push(ReliefMark { instance, stencil, cells, relief });
+            subsystem.relief_marks.push(ReliefMark { instance, stencil, cells, relief: relief.map(|(binding, _, _)| binding) });
+            relief.map(|(binding, cells, vector)| (binding, relief::square_cells(if vector { cells.min(relief::MAXIMUM_CASTER_CELLS) } else { cells }, source.z, square.z)))
         };
         for (source, square) in relief::ground_squares(ground) {
-            mark(self, source.tile, source.wrap, source.displacement, square.tile, 0);
+            let caster = mark(self, source.tile, source.wrap, source.displacement, square.tile, 0);
+            if let Some((relief, cells)) = caster.filter(|_| casts) {
+                self.relief_casters.push(ReliefCaster { square: square.tile, wrap: square.wrap, cells, relief });
+            }
         }
         self.relief_marks_start = self.relief_marks.len();
         let displacements = relief::displacements(ground);
@@ -1173,7 +1249,7 @@ impl FlatTilesSubsystem {
             let displacement = displacements.get(&(crate::relief::tile_key(placement.source), wrap)).copied().or(placement.displacement);
             mark(self, placement.source, wrap, displacement, placement.place_in.tile, stencil::reference(placement.source.z));
         }
-        let mut cells: Vec<u32> = self.relief_marks.iter().map(|mark| mark.cells).collect();
+        let mut cells: Vec<u32> = self.relief_marks.iter().map(|mark| mark.cells).chain(self.relief_casters.iter().map(|caster| caster.cells)).collect();
         cells.sort_unstable();
         cells.dedup();
         for cells in cells {
@@ -1198,6 +1274,7 @@ impl FlatTilesSubsystem {
         self.draws.clear();
         self.relief_marks.clear();
         self.relief_marks_start = 0;
+        self.relief_casters.clear();
         let zoom = context.planning_zoom as f32;
         let picture_sizes = picture_sizes(placements);
         let on_terrain = self.relief.as_ref().is_some_and(TileRelief::is_active);
@@ -1242,11 +1319,12 @@ impl FlatTilesSubsystem {
             }
         }
         sources.sort_by_key(|source| std::cmp::Reverse(source.stencil));
-        // A flattened source rises by its terrain once that is in. A source
-        // drawn from a picture or in layers stays on the plane for now.
+        // A flattened source or a picture rises by its terrain once that is
+        // in. A source drawn in layers stays on the plane.
         if on_terrain {
             for source in &mut sources {
-                if !self.rises(source.tile, source.raster.is_some()) {
+                // The horizon backdrop lies flat under the relief.
+                if source.tile == HORIZON_BACKDROP_TILE || !self.rises(source.tile, source.raster.is_some()) {
                     continue;
                 }
                 let Some(displacement) = source.displacement else { continue };
@@ -1267,16 +1345,25 @@ impl FlatTilesSubsystem {
         }
         self.roads_start = self.draws.len();
 
-        // The pictures, each on its tile's square.
+        // The pictures, each on its tile's square, on the relief on a grid
+        // of its own and the horizon backdrop under it at the frame's lowest terrain.
+        let floor = if on_terrain { self.relief.as_ref().map_or(0.0, TileRelief::floor_lift) } else { 0.0 };
         for source in &sources {
             let Some(size) = source.raster else { continue };
             if self.assign_picture(source.tile, size, zoom)? {
                 let instance = self.record(context, source.tile, source.wrap, 0.0, 0.0, 1.0);
-                self.raster_draws.push(RasterDraw { tile: key(source.tile), instance, stencil: source.stencil, cells: RASTER_GRID_CELLS });
+                if source.tile == HORIZON_BACKDROP_TILE {
+                    self.lift_record(instance, floor);
+                }
+                let cells = match (source.relief, source.displacement, &self.relief) {
+                    (Some(_), Some(displacement), Some(tiles)) => Self::source_cells(tiles, source.tile, displacement, Some(size)),
+                    _ => RASTER_GRID_CELLS,
+                };
+                self.raster_draws.push(RasterDraw { tile: key(source.tile), instance, stencil: source.stencil, cells, relief: source.relief });
             }
         }
-        if !self.raster_draws.is_empty() {
-            self.ensure_grid(RASTER_GRID_CELLS)?;
+        for index in 0..self.raster_draws.len() {
+            self.ensure_grid(self.raster_draws[index].cells)?;
         }
 
         let lined: Vec<&Source> = sources.iter().filter(|source| source.draws_lines).collect();
@@ -1366,15 +1453,35 @@ impl FlatTilesSubsystem {
         if self.raster_draws.is_empty() {
             return;
         }
-        pass.set_pipeline(if self.sphere { self.raster.sphere(self.morph) } else { &self.raster.flat });
         pass.set_group(0, &self.frame_group);
         pass.set_group(1, &self.draws_group);
-        if !self.sphere {
-            pass.set_group_at(3, &self.relief_group, 0);
+        if self.sphere {
+            pass.set_pipeline(self.raster.sphere(self.morph));
         }
         let mut bound = None;
+        // The pipeline and the relief bound, a draw on the plane binding the relief's empty group.
+        let mut raised: Option<Option<ReliefBinding>> = None;
         for draw in &self.raster_draws {
             let (Some(texture), Some(grid)) = (self.raster_textures.texture(draw.tile), self.grids.get(&draw.cells)) else { continue };
+            if !self.sphere && raised != Some(draw.relief) {
+                match draw.relief.and_then(|binding| Some((self.relief.as_ref()?, binding))) {
+                    Some((tiles, binding)) => {
+                        if !tiles.gpu.bind(pass, binding) {
+                            continue;
+                        }
+                        if raised.is_none_or(|relief| relief.is_none()) {
+                            pass.set_pipeline(&tiles.raster);
+                        }
+                    }
+                    None => {
+                        pass.set_group_at(3, &self.relief_group, 0);
+                        if raised.is_none_or(|relief| relief.is_some()) {
+                            pass.set_pipeline(&self.raster.flat);
+                        }
+                    }
+                }
+                raised = Some(draw.relief);
+            }
             if bound != Some(draw.cells) {
                 bound = Some(draw.cells);
                 pass.set_vertex_buffer(0, &grid.vertices, 0);
@@ -1444,9 +1551,17 @@ impl FlatTilesSubsystem {
         let meters_to_world_z = (flat.render_map_size / (4096.0 * 65536.0)) as f32;
         let ceiling = buildings::standing_ceiling(flat.render_map_size);
         let mut coverage = self.building_rise.as_ref().map(|_| buildings::BuildingRiseCoverage::default());
+        // On the relief each tile's buildings stand on the terrain its ground rises by.
+        let on_terrain = !self.sphere && self.relief.as_ref().is_some_and(TileRelief::is_active);
         for placement in planned {
-            let Some(extruded) = self.resident.get(&key(placement.tile)).and_then(|resident| resident.gpu.as_ref()).and_then(|gpu| gpu.extruded.as_ref()) else {
+            let Some((extruded, landed)) = self.resident.get(&key(placement.tile)).and_then(|resident| Some((resident.gpu.as_ref()?.extruded.as_ref()?, resident.landed))) else {
                 continue;
+            };
+            // The finest terrain of the tile's placements, as its ground rises by (`relief::displacements`).
+            let displacement = placements.iter().filter(|other| on_terrain && other.source == placement.tile && other.place_in.wrap == placement.wrap).filter_map(|other| other.displacement).max_by_key(|terrain| terrain.z);
+            let lifts = match (displacement, &mut self.relief) {
+                (Some(displacement), Some(tiles)) => tiles.building_lifts((key(placement.tile), landed), placement.tile, displacement, &extruded.anchors),
+                _ => None,
             };
             // The roofs' labels stand on every quarter the tile draws, in view or not.
             if let Some(coverage) = &mut coverage {
@@ -1457,7 +1572,7 @@ impl FlatTilesSubsystem {
             // Kept off zero while the tile draws: the roofs' normals come out of the scaled matrix.
             let height_scale = self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds).max(0.001);
             // Out of view it may still cast into it.
-            self.caster_sources.push(CasterSource { tile: key(placement.tile), square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, quarters: placement.quarters, by_quarters: extruded.by_quarters() });
+            self.caster_sources.push(CasterSource { tile: key(placement.tile), square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, quarters: placement.quarters, by_quarters: extruded.by_quarters(), lifts });
             if quarters == 0 {
                 continue;
             }
@@ -1468,7 +1583,7 @@ impl FlatTilesSubsystem {
             for value in values {
                 self.records.extend_from_slice(&value.to_le_bytes());
             }
-            self.building_draws.push(BuildingDraw { tile: key(placement.tile), quarters, instance, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT });
+            self.building_draws.push(BuildingDraw { tile: key(placement.tile), quarters, instance, stencil: stencil::reference(placement.tile.z) | stencil::SURFACE_MASK_BIT, lifts });
         }
         self.stats.buildings = keys.len();
         if let (Some(shared), Some(coverage)) = (&self.building_rise, coverage) {
@@ -1602,14 +1717,24 @@ impl FlatTilesSubsystem {
     /// each window's draws of what stands in its square, by a record whose
     /// matrix is the light's times the tile's, composed in doubles. With
     /// nothing that casts the frame has no shadows.
+    ///
+    /// Where the relief casts, its squares (`record_relief_marks`) cast
+    /// into every window too, each by the light's matrix times the square's
+    /// and the light's z column, which a lift in world units moves it by.
     fn record_casters(&mut self, context: &FrameContext) {
         self.caster_draws.iter_mut().for_each(Vec::clear);
+        self.relief_caster_draws.iter_mut().for_each(Vec::clear);
         self.caster_passes = [None; 2];
         let Some(shadows) = context.shadows else { return };
-        let ceiling = buildings::standing_ceiling(context.view.presentation.flat.render_map_size);
+        let flat = &context.view.presentation.flat;
+        let ceiling = buildings::standing_ceiling(flat.render_map_size);
+        // What the terrain casts from, and what the buildings' lifts stand them at.
+        let on_terrain = self.relief.as_ref().filter(|tiles| tiles.is_active());
+        let relief_signature = on_terrain.map(|tiles| (tiles.shadow_signature(), tiles.lift_signature()));
         for (slot, (window, draws)) in [Some(&shadows.near), shadows.far.as_ref()].into_iter().zip(&mut self.caster_draws).enumerate() {
             let Some(window) = window else { continue };
             let mut contents = std::collections::hash_map::DefaultHasher::new();
+            relief_signature.hash(&mut contents);
             for source in &self.caster_sources {
                 let [ox, oy, size] = source.square;
                 // What lies outside the window's square in the light's view casts outside it too.
@@ -1625,8 +1750,21 @@ impl FlatTilesSubsystem {
                 for value in composed.iter().copied().chain([0.0, source.z_scale, 0.0, 0.0]) {
                     self.records.extend_from_slice(&(value as f32).to_le_bytes());
                 }
-                draws.push((source.tile, quarters, instance));
-                (source.tile, quarters, source.z_scale.to_bits()).hash(&mut contents);
+                draws.push((source.tile, quarters, instance, source.lifts));
+                (source.tile, quarters, source.z_scale.to_bits(), source.lifts.is_some()).hash(&mut contents);
+            }
+            let light = &window.light_projection_view;
+            for caster in &self.relief_casters {
+                let [ox, oy, size] = flat.tile_origin_and_size(caster.square.x, caster.square.y, caster.square.z, caster.wrap);
+                let scale = size / 4096.0;
+                let model = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, ox, oy, 0.0, 1.0];
+                let composed = matrix::multiply(light, &model);
+                let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
+                for value in composed.iter().chain(&light[8..12]) {
+                    self.records.extend_from_slice(&(*value as f32).to_le_bytes());
+                }
+                self.relief_caster_draws[slot].push((instance, caster.cells, caster.relief));
+                (caster.square.z, caster.square.x, caster.square.y, caster.wrap, caster.cells).hash(&mut contents);
             }
             for other in &self.other_casters {
                 let other = other.lock().expect("the other casters");
@@ -1642,7 +1780,7 @@ impl FlatTilesSubsystem {
 
     /// Whether the frame has shadows: the light has its windows and something casts.
     fn casts_shadows(&self) -> bool {
-        self.caster_draws.iter().any(|draws| !draws.is_empty()) || self.other_casters.iter().any(|other| other.lock().expect("the other casters").casts != [false; 2])
+        self.caster_draws.iter().any(|draws| !draws.is_empty()) || !self.relief_casters.is_empty() || self.other_casters.iter().any(|other| other.lock().expect("the other casters").casts != [false; 2])
     }
 
     /// What casts into a window of the light, both faces, one draw a run of quarters.
@@ -1650,15 +1788,18 @@ impl FlatTilesSubsystem {
         // Recorded, the pass leaves the map with the frame's casters, were there none.
         *self.caster_maps[window].lock().expect("the window's map") = self.caster_passes[window];
         let draws = &self.caster_draws[window];
-        if draws.is_empty() {
+        if draws.is_empty() && self.relief_caster_draws[window].is_empty() {
             return;
         }
-        pass.set_pipeline(&self.caster_pipeline);
         pass.set_group(1, &self.draws_group);
-        pass.set_group(3, &self.empty_lifts);
-        for &(tile, quarters, instance) in draws {
+        // On the plane every draw binds the empty lifts, on the relief each its own.
+        let mut lifted: Option<Option<LiftKey>> = None;
+        for &(tile, quarters, instance, lifts) in draws {
             let Some(gpu) = self.resident.get(&tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
             let Some(extruded) = &gpu.extruded else { continue };
+            if !self.bind_lifts(pass, &mut lifted, lifts, true) {
+                continue;
+            }
             pass.set_vertex_buffer(0, &gpu.buffer, extruded.vertex_offset);
             pass.set_index_buffer(&gpu.buffer, 0, extruded.index_type);
             for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), quarters) {
@@ -1668,6 +1809,59 @@ impl FlatTilesSubsystem {
                 }
             }
         }
+        self.encode_relief_casters(pass, window);
+    }
+
+    /// The terrain into a window of the light, each square on its grid raised by its relief.
+    fn encode_relief_casters(&self, pass: &mut Pass<'_>, window: usize) {
+        let draws = &self.relief_caster_draws[window];
+        let Some(tiles) = self.relief.as_ref().filter(|_| !draws.is_empty()) else { return };
+        pass.set_pipeline(&tiles.casters);
+        pass.set_group(1, &self.draws_group);
+        let (mut relief, mut grid_bound) = (None, None);
+        for &(instance, cells, binding) in draws {
+            let Some(grid) = self.grids.get(&cells) else { continue };
+            if relief != Some(binding) {
+                if !tiles.gpu.bind(pass, binding) {
+                    continue;
+                }
+                relief = Some(binding);
+            }
+            if grid_bound != Some(cells) {
+                grid_bound = Some(cells);
+                pass.set_vertex_buffer(0, &grid.vertices, 0);
+                pass.set_index_buffer(&grid.indices, 0, grid.index_type);
+            }
+            pass.draw_indexed(0..grid.index_count, 0, instance..instance + 1);
+        }
+    }
+
+    /// Binds a draw's lifts at group 3 and the buildings' pipeline that
+    /// reads them, the casters' with `casters`, when they are not the ones
+    /// bound (`lifted`): the relief's variant over a tile's own lifts, the
+    /// plane's over the empty ones. False for lifts whose group is gone.
+    fn bind_lifts(&self, pass: &mut Pass<'_>, lifted: &mut Option<Option<LiftKey>>, lifts: Option<LiftKey>, casters: bool) -> bool {
+        if *lifted == Some(lifts) {
+            return true;
+        }
+        let was_raised = lifted.map(|bound| bound.is_some());
+        match lifts.and_then(|lifts| Some((self.relief.as_ref()?, lifts))) {
+            Some((tiles, lifts)) => {
+                let Some(group) = tiles.lifts_group(&lifts) else { return false };
+                pass.set_group(3, group);
+                if was_raised != Some(true) {
+                    pass.set_pipeline(if casters { &tiles.building_casters } else { &tiles.buildings });
+                }
+            }
+            None => {
+                pass.set_group(3, &self.empty_lifts);
+                if was_raised != Some(false) {
+                    pass.set_pipeline(if casters { &self.caster_pipeline } else { &self.building_pipeline });
+                }
+            }
+        }
+        *lifted = Some(lifts);
+        true
     }
 
     /// The buildings into the world pass, one draw a run of quarters, back faces culled.
@@ -1675,13 +1869,15 @@ impl FlatTilesSubsystem {
         if self.building_draws.is_empty() {
             return;
         }
-        pass.set_pipeline(&self.building_pipeline);
         pass.set_group(0, &self.standing_group);
         pass.set_group(1, &self.draws_group);
-        pass.set_group(3, &self.empty_lifts);
+        let mut lifted: Option<Option<LiftKey>> = None;
         for draw in &self.building_draws {
             let Some(gpu) = self.resident.get(&draw.tile).and_then(|resident| resident.gpu.as_ref()) else { continue };
             let Some(extruded) = &gpu.extruded else { continue };
+            if !self.bind_lifts(pass, &mut lifted, draw.lifts, false) {
+                continue;
+            }
             pass.set_group(2, &extruded.styles);
             pass.set_stencil_reference(draw.stencil);
             pass.set_vertex_buffer(0, &gpu.buffer, extruded.vertex_offset);
@@ -1763,7 +1959,7 @@ impl FlatTilesSubsystem {
             let Some(&size) = picture_sizes.get(&key(tile)) else { continue };
             if self.assign_picture(tile, size, zoom)? {
                 pictured.insert(key(tile));
-                self.raster_draws.push(RasterDraw { tile: key(tile), instance: records[&key(tile)], stencil: stencil::reference(tile.z), cells: grid_cells(tile.z) });
+                self.raster_draws.push(RasterDraw { tile: key(tile), instance: records[&key(tile)], stencil: stencil::reference(tile.z), relief: None, cells: grid_cells(tile.z) });
             }
         }
 
@@ -2095,6 +2291,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         self.raster_textures.begin_frame();
         self.raster_colors = raster::colors_signature(context.palette, context.base_colors.map);
         self.raster_clear = [context.base_colors.map[0], context.base_colors.map[1], context.base_colors.map[2], 1.0];
+        self.relief_casters.clear();
         if self.sphere {
             self.record_sphere_draws(context, &placements)?;
             // The caps' records: each its colour in the first row, made opaque, as the planet past the last tile row.

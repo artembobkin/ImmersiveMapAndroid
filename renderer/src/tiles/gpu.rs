@@ -116,6 +116,9 @@ pub struct ExtrudedGeometry {
     pub styles: Group,
     /// Where each quarter's indices start, the last the count: empty for a tile kept whole.
     pub quarter_index_starts: Vec<u32>,
+    /// Each building's anchor by its ordinal, the middle of its footprint in
+    /// the tile's render units (y up, 0 to 4096): where the relief lifts it from.
+    pub anchors: Vec<[f32; 2]>,
 }
 
 impl ExtrudedGeometry {
@@ -274,6 +277,7 @@ impl TileMaker {
                 index_type: if width == 2 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 },
                 styles: Group::new(&self.extruded_styles, "extruded styles", &[Resource::Span { buffer: &buffer, offset: styles.byte_offset as u64, size: styles.byte_count as u64 }])?,
                 quarter_index_starts: meta.building_quarter_index_starts.clone(),
+                anchors: meta.building_anchors.clone(),
             })
         } else {
             None
