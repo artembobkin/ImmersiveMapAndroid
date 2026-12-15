@@ -172,11 +172,12 @@ sealed class ImmersiveMapStillCaptureException(message: String) : Exception(mess
  * Renders one frame of the map with no view and hands it back as a bitmap:
  * a thumbnail, a picture to share, a batch of reference renders.
  *
- * It takes the settings, the camera and the pins as values, and draws
- * them with an engine of its own, so a map on the screen keeps its state
- * and stays interactive. The two share the tiles kept on the device. The
- * capture settles the scene before it takes the frame: it waits for the
- * tiles its camera needs and lets the labels' fades end.
+ * It takes the settings, the camera, the pins and the 3D models as
+ * values, and draws them with an engine of its own, so a map on the screen
+ * keeps its state and stays interactive. The two share the tiles kept on
+ * the device. The capture settles the scene before it takes the frame: it
+ * waits for the tiles and the models its camera needs and lets the labels'
+ * fades end.
  *
  * ```
  * val bitmap = ImmersiveMapStillRecorder(context).capture(
@@ -216,18 +217,19 @@ class ImmersiveMapStillRecorder(context: Context) {
         camera: ImmersiveMapCameraPosition? = null,
         pins: List<ImmersiveMapPin> = emptyList(),
         layers: ImmersiveMapLayersController? = null,
+        sceneModels: List<ImmersiveMapSceneModel> = emptyList(),
         configuration: ImmersiveMapStillConfiguration = ImmersiveMapStillConfiguration.default,
     ): Bitmap {
         if (!capturing.compareAndSet(false, true)) throw ImmersiveMapStillCaptureException.CaptureAlreadyInProgress()
         try {
             configuration.validate()
-            return withContext(Dispatchers.Default) { captured(settings, camera, pins, layers, configuration) }
+            return withContext(Dispatchers.Default) { captured(settings, camera, pins, layers, sceneModels, configuration) }
         } finally {
             capturing.set(false)
         }
     }
 
-    private suspend fun captured(settings: ImmersiveMapSettings, camera: ImmersiveMapCameraPosition?, pins: List<ImmersiveMapPin>, layers: ImmersiveMapLayersController?, configuration: ImmersiveMapStillConfiguration): Bitmap {
+    private suspend fun captured(settings: ImmersiveMapSettings, camera: ImmersiveMapCameraPosition?, pins: List<ImmersiveMapPin>, layers: ImmersiveMapLayersController?, sceneModels: List<ImmersiveMapSceneModel>, configuration: ImmersiveMapStillConfiguration): Bitmap {
         val bytes = try {
             settings.read(context)
         } catch (failure: IOException) {
@@ -260,6 +262,10 @@ class ImmersiveMapStillRecorder(context: Context) {
                 for ((name, registration) in controller.registrations()) registration.giveTo(engine, name)
                 engine.setLayers(controller.engineLayers())
             }
+            if (sceneModels.isNotEmpty()) {
+                engine.setModelFiles(SceneModelFiles(context))
+                engine.setSceneModels(sceneModels.map { it.engineModel() }, emptyList(), emptyList(), emptyList())
+            }
             settle(engine, configuration.settleTimeout)
             // The frame that is read back, at a time that does not depend on how long the settling took.
             engine.setFrameTime(FINAL_SCENE_TIME)
@@ -280,7 +286,7 @@ class ImmersiveMapStillRecorder(context: Context) {
     }
 
     /**
-     * Draws until the scene has stopped changing: no tile on its way and
+     * Draws until the scene has stopped changing: no tile or model on its way and
      * no fade, rise or move going on. The scene's time goes on by a step
      * with every pass, so the fades end in a handful of frames.
      */
@@ -292,7 +298,7 @@ class ImmersiveMapStillRecorder(context: Context) {
             engine.setFrameTime(passes * SCENE_TIME_STEP)
             if (engine.render() < 0) throw ImmersiveMapStillCaptureException.RenderFrameFailure()
             passes += 1
-            val waits = engine.pendingTileCount() > 0u || engine.pendingLayerMeshes() > 0u
+            val waits = engine.pendingTileCount() > 0u || engine.pendingLayerMeshes() > 0u || engine.pendingModelCount() > 0u
             if (!waits && !engine.isFading()) return
             if (passes >= MINIMUM_SETTLE_PASSES && started.elapsedNow() >= timeout) return
             if (passes >= MAXIMUM_SETTLE_PASSES) return

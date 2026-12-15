@@ -329,8 +329,8 @@ const EXTRUDED_VERTEX: VertexBuffer<'static> = VertexBuffer {
 
 /// What stands on the ground: the scene depth, written, and the surface bit
 /// raised where it lands, so nothing lying on the ground paints over it.
-pub(super) const STANDING_DEPTH: DepthTest = DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: true };
-pub(super) const STANDING_STENCIL: StencilTest = StencilTest { compare: vk::CompareOp::ALWAYS, pass: vk::StencilOp::REPLACE, read_mask: 0, write_mask: super::pipelines::stencil::SURFACE_MASK_BIT };
+pub(crate) const STANDING_DEPTH: DepthTest = DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: true };
+pub(crate) const STANDING_STENCIL: StencilTest = StencilTest { compare: vk::CompareOp::ALWAYS, pass: vk::StencilOp::REPLACE, read_mask: 0, write_mask: super::pipelines::stencil::SURFACE_MASK_BIT };
 
 /// The buildings' pipeline, over the tiles' draw records (`draws`).
 pub fn building_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &BuildingLayouts, draws: &GroupLayout) -> Result<Pipeline, VulkanError> {

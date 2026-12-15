@@ -278,6 +278,20 @@ type CasterMapContents = (u64, u64);
 
 pub type SharedGroup = Arc<Mutex<Group>>;
 
+/// What stands on the plane beside the tiles' buildings and casts into the
+/// light's windows, the scene models and the model tiles: written by its
+/// subsystem, which updates before the tiles, and read by them, whose the
+/// windows' maps are.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct OtherCasters {
+    /// Whether it draws anything into each window.
+    pub casts: [bool; 2],
+    /// What tells a window's casters from others: a map drawn with them holds for the frames of the same.
+    pub contents: [u64; 2],
+}
+
+pub type SharedCasters = Arc<Mutex<OtherCasters>>;
+
 /// A tile's buildings as they may cast: its place and height in the world, and the quarters it draws.
 #[derive(Debug, Clone, Copy)]
 struct CasterSource {
@@ -414,6 +428,10 @@ pub struct FlatTilesSubsystem {
     caster_maps: [Mutex<Option<CasterMapContents>>; 2],
     /// The frame group as the names painted on the map read it too.
     shared_frame_group: SharedGroup,
+    /// The standing frame, as the models are drawn by it too.
+    shared_standing_group: SharedGroup,
+    /// What casts beside the buildings (`OtherCasters`).
+    other_casters: Vec<SharedCasters>,
     building_fog_buffer: Buffer,
     empty_lifts: Group,
     extrusion: ExtrusionSettings,
@@ -597,6 +615,21 @@ impl FlatTilesSubsystem {
         (self.pipelines.layouts.frame.clone(), self.shared_frame_group.clone())
     }
 
+    /// The layout and the group of what stands on the plane, the camera,
+    /// the buildings' fog and the shadows: what the models are drawn by, as
+    /// the buildings are. The group is made again when the shadows' images are others.
+    pub fn standing_bindings(&self) -> (GroupLayout, SharedGroup) {
+        (self.standing_layout.clone(), self.shared_standing_group.clone())
+    }
+
+    /// Takes what casts beside the buildings into account: a frame has
+    /// shadows when it casts, and a window's map is drawn again when it changes.
+    pub fn share_casters(&mut self) -> SharedCasters {
+        let casters = SharedCasters::default();
+        self.other_casters.push(casters.clone());
+        casters
+    }
+
     /// The frame's camera and globe uniforms, written each frame: what the tile grid is drawn by, on the ground as the tiles are.
     pub fn frame_uniforms(&self) -> (Buffer, Buffer) {
         (self.camera_buffer.clone(), self.globe_buffer.clone())
@@ -656,6 +689,7 @@ impl FlatTilesSubsystem {
         }
         self.shadow_images = (context.shadow_map.clone(), context.shadow_mask.clone());
         *self.shared_frame_group.lock().expect("the frame group") = frame.clone();
+        *self.shared_standing_group.lock().expect("the standing group") = standing.clone();
         (self.frame_group, self.standing_group) = (frame, standing);
         Ok(())
     }
@@ -753,7 +787,9 @@ impl FlatTilesSubsystem {
             caster_draws: [Vec::new(), Vec::new()],
             caster_passes: [None; 2],
             caster_maps: [Mutex::new(None), Mutex::new(None)],
-            shared_frame_group: Arc::new(Mutex::new(nothing)),
+            shared_frame_group: Arc::new(Mutex::new(nothing.clone())),
+            shared_standing_group: Arc::new(Mutex::new(nothing)),
+            other_casters: Vec::new(),
             building_fog_buffer,
             empty_lifts,
             extrusion: settings.scene.extrusion,
@@ -784,6 +820,7 @@ impl FlatTilesSubsystem {
         };
         let (frame, standing) = subsystem.frame_groups(shadows.map(), shadows.mask())?;
         *subsystem.shared_frame_group.lock().expect("the frame group") = frame.clone();
+        *subsystem.shared_standing_group.lock().expect("the standing group") = standing.clone();
         (subsystem.frame_group, subsystem.standing_group) = (frame, standing);
         // The tiles stand trees once there is a model to draw them with.
         subsystem.set_trees(settings.scene.trees);
@@ -1443,6 +1480,12 @@ impl FlatTilesSubsystem {
                 draws.push((source.tile, quarters, instance));
                 (source.tile, quarters, source.z_scale.to_bits()).hash(&mut contents);
             }
+            for other in &self.other_casters {
+                let other = other.lock().expect("the other casters");
+                if other.casts[slot] {
+                    other.contents[slot].hash(&mut contents);
+                }
+            }
             let contents = (shadows.fits[slot], contents.finish());
             let held = *self.caster_maps[slot].lock().expect("the window's map");
             self.caster_passes[slot] = (held != Some(contents)).then_some(contents);
@@ -1451,7 +1494,7 @@ impl FlatTilesSubsystem {
 
     /// Whether the frame has shadows: the light has its windows and something casts.
     fn casts_shadows(&self) -> bool {
-        self.caster_draws.iter().any(|draws| !draws.is_empty())
+        self.caster_draws.iter().any(|draws| !draws.is_empty()) || self.other_casters.iter().any(|other| other.lock().expect("the other casters").casts != [false; 2])
     }
 
     /// What casts into a window of the light, both faces, one draw a run of quarters.

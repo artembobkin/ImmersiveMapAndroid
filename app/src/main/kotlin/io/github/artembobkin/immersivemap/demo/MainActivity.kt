@@ -65,6 +65,8 @@ import io.github.artembobkin.immersivemap.ImmersiveMapNotices
 import io.github.artembobkin.immersivemap.ImmersiveMapPathAnimationCurve
 import io.github.artembobkin.immersivemap.ImmersiveMapPin
 import io.github.artembobkin.immersivemap.ImmersiveMapPinsController
+import io.github.artembobkin.immersivemap.ImmersiveMapSceneModel
+import io.github.artembobkin.immersivemap.ImmersiveMapSceneModelsController
 import io.github.artembobkin.immersivemap.ImmersiveMapSelectionController
 import io.github.artembobkin.immersivemap.ImmersiveMapSettings
 import io.github.artembobkin.immersivemap.ImmersiveMapFrameFormat
@@ -87,7 +89,7 @@ import android.graphics.Color as AndroidColor
 /**
  * The app the work in progress is run in: the map full screen, with the
  * frame's tile count, the tilt, New York, the globe, a flight to Paris, night or day, the
- * labels on or off, the edges smooth or not, pins or none, a grid of tiles to pick or none, layers of the app's own data or none, the space round the
+ * labels on or off, the edges smooth or not, pins or none, a grid of tiles to pick or none, layers of the app's own data or none, 3D models or none, the space round the
  * globe painted or not, and the open source notices over it.
  */
 class MainActivity : ComponentActivity() {
@@ -128,6 +130,9 @@ class MainActivity : ComponentActivity() {
             val selection = remember { ImmersiveMapSelectionController() }
             val tour = remember { ImmersiveMapCameraTourController(camera) }
             var dropped by remember { mutableIntStateOf(0) }
+            // Two towers of the app's assets near the Kremlin, shown while the button has them on.
+            val models = remember { ImmersiveMapSceneModelsController() }
+            var modelled by remember { mutableStateOf(false) }
             // The grid of tiles a tap picks, shown while the button has it on, and how many are picked.
             val grid = remember { ImmersiveMapTileGridController() }
             var gridded by remember { mutableStateOf(false) }
@@ -164,7 +169,7 @@ class MainActivity : ComponentActivity() {
                 }
                 // A tap on a pin selects it, and one on the bare map lets it go and, with the pins on, drops a pin there.
                 // Off the screen and back: the map that left is taken over warm (`viewReuse`).
-                if (mounted) ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, layers = layers, onLayerTap = { tappedShape = it.shapeId }, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
+                if (mounted) ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, layers = layers, onLayerTap = { tappedShape = it.shapeId }, sceneModels = models, onSceneModelTap = { tap -> models.setOrientation(tap.model.id, headingDegrees = tap.model.headingDegrees + 90.0) }, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)
@@ -263,6 +268,18 @@ class MainActivity : ComponentActivity() {
                         pinned = !pinned
                         if (pinned) pins.set(demoPins()) else pins.clear()
                     }) { Text(if (pinned) "No pins" else "Pins") }
+                    FilledTonalButton(onClick = {
+                        modelled = !modelled
+                        if (modelled) {
+                            val tower = ImmersiveMapSceneModel.Source.asset("models/tower.gltf")
+                            // One standing, and a larger one flown in along an arc. A tap turns a tower a quarter.
+                            models.set(listOf(ImmersiveMapSceneModel(1, tower, GeoCoordinate(55.7500, 37.6200), scale = 3.0), ImmersiveMapSceneModel(2, tower, GeoCoordinate(55.7490, 37.6170), scale = 5.0)))
+                            models.animate(2, ImmersiveMapGeoPath(GeoCoordinate(55.7490, 37.6170), GeoCoordinate(55.7506, 37.6212), peakAltitudeMeters = 80.0), duration = 6.0, appliesPitch = false)
+                            map.setCameraPosition(55.7500, 37.6200, 16.5, 0.3, 1.0)
+                        } else {
+                            models.clear()
+                        }
+                    }) { Text(if (modelled) "No models" else "Models") }
                     FilledTonalButton(onClick = { gridded = !gridded }) { Text(if (gridded) "No grid ($picked)" else "Grid") }
                     FilledTonalButton(onClick = {
                         layered = !layered

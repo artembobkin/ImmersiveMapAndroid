@@ -230,15 +230,34 @@ struct Index {
     max_zoom: u8,
 }
 
-/// A PMTiles archive of vector tiles.
+/// A PMTiles archive of vector tiles, or of model tiles.
 pub struct Archive {
     ranges: Box<dyn ByteRanges>,
+    contents: ArchiveContents,
     index: Mutex<Option<Index>>,
+}
+
+/// What an archive says of a tile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Held {
+    /// The tile's bytes, inflated.
+    Tile(Vec<u8>),
+    /// The archive lists the tile. Its bytes were not asked for.
+    Listed,
+    /// The archive has no such tile.
+    Missing,
+    /// The archive has no tile of this zoom at all.
+    OutsideZooms,
 }
 
 impl Archive {
     pub fn new(ranges: Box<dyn ByteRanges>) -> Archive {
-        Archive { ranges, index: Mutex::new(None) }
+        Archive { ranges, contents: ArchiveContents::VectorTiles, index: Mutex::new(None) }
+    }
+
+    /// An archive of model tiles (`model_tiles`).
+    pub fn of_model_tiles(ranges: Box<dyn ByteRanges>) -> Archive {
+        Archive { ranges, contents: ArchiveContents::ModelTiles, index: Mutex::new(None) }
     }
 
     pub fn identity(&self) -> String {
@@ -261,7 +280,7 @@ impl Archive {
             return Ok(());
         }
         let head = self.ranges.read(0, HEAD_BYTES)?;
-        let mut directories = ArchiveDirectories::new(&head, ArchiveContents::VectorTiles).map_err(|error| ArchiveError::Unreadable(error.to_string()))?;
+        let mut directories = ArchiveDirectories::new(&head, self.contents).map_err(|error| ArchiveError::Unreadable(error.to_string()))?;
         let header = directories.header().clone();
         let (start, length) = (header.root_directory_offset, header.root_directory_length);
         let root = if start + length <= head.len() as u64 { head[start as usize..(start + length) as usize].to_vec() } else { self.ranges.read(start, length)? };
@@ -276,22 +295,33 @@ impl Archive {
 
     /// A tile's MVT bytes, inflated, `None` for a tile the archive does not have.
     pub fn tile(&self, z: u8, x: u32, y: u32) -> Result<Option<Vec<u8>>, ArchiveError> {
+        Ok(match self.held(z, x, y, true)? {
+            Held::Tile(bytes) => Some(bytes),
+            _ => None,
+        })
+    }
+
+    /// What the archive says of a tile: with `reads` its bytes, inflated,
+    /// and without only whether its directories list it, which costs no
+    /// request once they are read.
+    pub fn held(&self, z: u8, x: u32, y: u32, reads: bool) -> Result<Held, ArchiveError> {
         self.open()?;
         for _ in 0..=MAXIMUM_LEAF_FETCHES {
             let (located, internal, tiles) = {
                 let mut guard = self.index.lock().expect("not poisoned");
                 let index = guard.as_mut().expect("opened above");
                 if z < index.min_zoom || z > index.max_zoom {
-                    return Ok(None);
+                    return Ok(Held::OutsideZooms);
                 }
                 let header = index.directories.header();
                 let (internal, tiles) = (header.internal_compression, header.tile_compression);
                 (index.directories.locate(z, x, y).map_err(|error| ArchiveError::Unreadable(error.to_string()))?, internal, tiles)
             };
             match located {
-                Located::Missing => return Ok(None),
+                Located::Missing => return Ok(Held::Missing),
+                Located::Tile { .. } if !reads => return Ok(Held::Listed),
                 Located::Tile { offset, length } => {
-                    return inflate_as(self.ranges.read(offset, u64::from(length))?, tiles).map(Some);
+                    return inflate_as(self.ranges.read(offset, u64::from(length))?, tiles).map(Held::Tile);
                 }
                 Located::NeedLeaf { offset, length } => {
                     let leaf = inflate_as(self.ranges.read(offset, u64::from(length))?, internal)?;
@@ -303,3 +333,4 @@ impl Archive {
         Err(ArchiveError::Unreadable("leaf directories nest too deep".to_owned()))
     }
 }
+

@@ -37,6 +37,11 @@ flate2 = "1.1"
 ureq = "3"
 # The label images, lossless WebP.
 image-webp = "0.2"
+# The model tiles of the model archive: their layout, and their textures decoded where the GPU reads no ASTC.
+model-tile = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d2148da30b9f63557cac4978d254a2e312c58c80" }
+# The pictures of the scene models' materials.
+png = "0.18"
+zune-jpeg = "0.5"
 log = "0.4"
 
 [dev-dependencies]

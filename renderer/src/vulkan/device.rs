@@ -312,6 +312,14 @@ impl Device {
         self.pipeline_cache.save(&self.raw);
     }
 
+    /// Whether the fragment shaders read images of `format` between their
+    /// texels: a compressed format is one a device may not have.
+    pub fn samples_format(&self, format: vk::Format) -> bool {
+        // Safety: the physical device is the instance's.
+        let properties = unsafe { self.instance.get_physical_device_format_properties(self.physical, format) };
+        properties.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+    }
+
     pub fn memory_properties(&self) -> vk::PhysicalDeviceMemoryProperties {
         // Safety: the physical device is the instance's.
         unsafe { self.instance.get_physical_device_memory_properties(self.physical) }

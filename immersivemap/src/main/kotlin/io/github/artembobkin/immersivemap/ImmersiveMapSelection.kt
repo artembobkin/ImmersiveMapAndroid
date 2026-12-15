@@ -7,8 +7,8 @@ package io.github.artembobkin.immersivemap
 data class ImmersiveMapSelection(val kind: Kind, val objectId: Long) {
     /**
      * The feature a selected object belongs to. An open set: each
-     * selectable feature has a value of its own ([pin], [layer]), so a
-     * `when` over a kind needs an `else`.
+     * selectable feature has a value of its own ([pin], [layer],
+     * [sceneModel]), so a `when` over a kind needs an `else`.
      */
     @JvmInline
     value class Kind(val rawValue: String) {
@@ -29,6 +29,9 @@ data class ImmersiveMapSelection(val kind: Kind, val objectId: Long) {
              *     ImmersiveMapSelection(ImmersiveMapSelection.Kind.layer("zones"), 42)
              */
             fun layer(id: String) = Kind(LAYER_PREFIX + id)
+
+            /** A 3D model: the object's id is [ImmersiveMapSceneModel.id]. */
+            val sceneModel = Kind("sceneModel")
         }
     }
 }

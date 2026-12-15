@@ -221,6 +221,7 @@ class ImmersiveMapTourVideoRecorder {
                     settings,
                     establish ?: view.currentCameraPosition(),
                     if (configuration.includesPins) view.pins?.shownPins().orEmpty() else emptyList(),
+                    view.sceneModels?.models().orEmpty(),
                     if (configuration.includesAnnotations) view.annotationPictures?.invoke() else null,
                     view.layers?.let(::FixedLayers),
                 )
@@ -243,7 +244,7 @@ class ImmersiveMapTourVideoRecorder {
         if (isExporting) cancelRequested.set(true)
     }
 
-    private class Scene(val settings: ImmersiveMapSettings, val start: ImmersiveMapCameraPosition?, val pins: List<ImmersiveMapPin>, val annotations: AnnotationPictures?, val layers: FixedLayers?)
+    private class Scene(val settings: ImmersiveMapSettings, val start: ImmersiveMapCameraPosition?, val pins: List<ImmersiveMapPin>, val models: List<ImmersiveMapSceneModel>, val annotations: AnnotationPictures?, val layers: FixedLayers?)
 
     /** The layers of the app's data as they are when the export starts: later changes to the controller do not reach it. */
     private class FixedLayers(controller: ImmersiveMapLayersController) {
@@ -303,6 +304,11 @@ class ImmersiveMapTourVideoRecorder {
                 engine.setLayerLimits(fixed.inputLimitBytes.coerceAtLeast(0L).toULong(), fixed.cacheLimitBytes.coerceAtLeast(0L).toULong())
                 for ((name, registration) in fixed.registrations) registration.giveTo(engine, name)
                 engine.setLayers(fixed.layers)
+            }
+            if (scene.models.isNotEmpty()) {
+                // The models stand where the controller has them: a flight of one on the screen is not the export's.
+                engine.setModelFiles(SceneModelFiles(view.context))
+                engine.setSceneModels(scene.models.map { it.engineModel() }, emptyList(), emptyList(), emptyList())
             }
             scene.annotations?.let { annotations ->
                 engine.setAnnotations(annotations.coordinates)
@@ -424,7 +430,7 @@ class ImmersiveMapTourVideoRecorder {
             sceneTime += PREROLL_SCENE_STEP
             engine.setFrameTime(sceneTime)
             if (engine.render() < 0) throw ImmersiveMapVideoExportException.RenderFrameFailure()
-            val waits = engine.pendingTileCount() > 0u
+            val waits = engine.pendingTileCount() > 0u || engine.pendingModelCount() > 0u
             if (!waits && !engine.isFading()) break
             if (SystemClock.elapsedRealtime() >= deadline) break
             if (waits) delay(TILE_WAIT_MILLIS)
@@ -435,9 +441,9 @@ class ImmersiveMapTourVideoRecorder {
     /** Draws the frame, and again as its tiles land, the scene's time held, until none is on its way or the time is up. */
     private suspend fun renderSettled(engine: ImmersiveMapEngine, timeout: Duration) {
         if (engine.render() < 0) throw ImmersiveMapVideoExportException.RenderFrameFailure()
-        if (engine.pendingTileCount() == 0u) return
+        if (engine.pendingTileCount() == 0u && engine.pendingModelCount() == 0u) return
         val deadline = SystemClock.elapsedRealtime() + timeout.inWholeMilliseconds
-        while (engine.pendingTileCount() > 0u && SystemClock.elapsedRealtime() < deadline) {
+        while ((engine.pendingTileCount() > 0u || engine.pendingModelCount() > 0u) && SystemClock.elapsedRealtime() < deadline) {
             checkCancelled()
             delay(TILE_WAIT_MILLIS)
             if (engine.render() < 0) throw ImmersiveMapVideoExportException.RenderFrameFailure()

@@ -172,6 +172,98 @@ impl PinImages for PinPictures {
     }
 }
 
+/// What reads the files of the app's 3D models, as the app's Kotlin
+/// reads them: from its assets, its files or a content provider. Asked on
+/// a thread of the models' own, never the one that draws the map. The
+/// core's `map_renderer::ModelFiles`.
+#[uniffi::export(with_foreign)]
+pub trait EngineModelFiles: Send + Sync {
+    /// The bytes at `path`, nothing where there is no such file: a model's
+    /// own source, or a file its source names beside it.
+    fn read(&self, path: String) -> Option<Vec<u8>>;
+}
+
+/// The app's files as the core takes them.
+struct ModelFilesOfHost(Arc<dyn EngineModelFiles>);
+
+impl map_renderer::ModelFiles for ModelFilesOfHost {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        self.0.read(path.to_owned())
+    }
+}
+
+/// A 3D model of the app's (the Kotlin `ImmersiveMapSceneModel`, the core's `SceneModel`).
+#[derive(uniffi::Record)]
+pub struct EngineSceneModel {
+    pub id: u64,
+    /// The model's file, as `EngineModelFiles::read` knows it.
+    pub source: String,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub altitude_meters: f64,
+    pub heading_degrees: f64,
+    pub pitch_degrees: f64,
+    pub roll_degrees: f64,
+    pub scale: f64,
+    /// The metres the mesh's longest edge spans before the scale, nothing for a mesh whose unit is a metre.
+    pub fit_diameter_meters: Option<f64>,
+    pub cuts_into_ground: bool,
+}
+
+/// The seconds a model takes to its new orientation, scale and altitude.
+#[derive(uniffi::Record)]
+pub struct EngineSceneModelTurn {
+    pub id: u64,
+    pub duration: f64,
+}
+
+/// A flight of a model along a path.
+#[derive(uniffi::Record)]
+pub struct EngineSceneModelFlight {
+    pub id: u64,
+    /// The waypoints: latitudes and longitudes in degrees, one after the other.
+    pub path: Vec<f64>,
+    pub base_altitude_meters: f64,
+    pub peak_altitude_meters: f64,
+    pub duration: f64,
+    pub eases_out: bool,
+    pub applies_heading: bool,
+    pub applies_pitch: bool,
+    /// What tells the flight from the ones asked for before it.
+    pub generation: u64,
+}
+
+/// How a model's flight along a path ended, and where it left the model.
+#[derive(uniffi::Record)]
+pub struct EngineSceneModelFlightEnd {
+    pub id: u64,
+    pub generation: u64,
+    /// True for a flight that reached the path's end.
+    pub finished: bool,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub altitude_meters: f64,
+    pub heading_degrees: f64,
+    pub pitch_degrees: f64,
+}
+
+/// The model a tap found, and where the frame drew it.
+#[derive(uniffi::Record)]
+pub struct EngineSceneModelHit {
+    pub id: u64,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+/// Where a flight along a path leaves a model: its latitude, longitude,
+/// altitude, heading and pitch at the path's end. The waypoints are
+/// latitudes and longitudes in degrees, one after the other. Nothing for
+/// a path with no way to go.
+#[uniffi::export]
+pub fn scene_model_path_end(path: Vec<f64>, base_altitude_meters: f64, peak_altitude_meters: f64) -> Option<Vec<f64>> {
+    map_renderer::PathAnimation::end(path.as_chunks::<2>().0, base_altitude_meters, peak_altitude_meters).map(Vec::from)
+}
+
 /// The line a flight of the camera takes over the Earth.
 #[derive(uniffi::Enum)]
 pub enum FlightRouteStyle {
@@ -438,6 +530,9 @@ pub struct FrameReport {
     pub resident_megabytes: f64,
     pub labels: u32,
     pub pins: u32,
+    /// The app's 3D models and the model archive's tiles the frame draws.
+    pub scene_models: u32,
+    pub model_tiles: u32,
     pub is_spherical: bool,
 }
 
@@ -718,6 +813,8 @@ impl ImmersiveMapEngine {
                         resident_megabytes: stats.tile_stats.resident_bytes as f64 / 1_048_576.0,
                         labels: (stats.labels_shown + stats.surface_names_shown) as u32,
                         pins: stats.pins_shown as u32,
+                        scene_models: stats.scene_models_shown as u32,
+                        model_tiles: stats.model_tiles.drawn as u32,
                         is_spherical: stats.spherical,
                     };
                     *self.last_frame.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(report);
@@ -1075,6 +1172,81 @@ impl ImmersiveMapEngine {
             })
             .collect();
         self.engine().set_pins(pins);
+    }
+
+    /// What reads the files of the app's 3D models: set before the models are.
+    pub fn set_model_files(&self, files: Arc<dyn EngineModelFiles>) {
+        self.engine().set_model_files(Arc::new(ModelFilesOfHost(files)));
+    }
+
+    /// The app's 3D models as they are now, all of them. A model the map
+    /// had glides to a new coordinate, takes its new orientation, scale
+    /// and altitude over the seconds `turns` names for it, flies along the
+    /// path `flights` gives it, and stops the flight it is on when it is
+    /// among `cancelled`. One that is not among `models` is gone.
+    pub fn set_scene_models(&self, models: Vec<EngineSceneModel>, turns: Vec<EngineSceneModelTurn>, flights: Vec<EngineSceneModelFlight>, cancelled: Vec<u64>) {
+        use map_renderer::camera_follow::PathCurve;
+        let models = models
+            .into_iter()
+            .map(|model| map_renderer::SceneModel {
+                id: model.id,
+                source: model.source,
+                latitude: model.latitude,
+                longitude: model.longitude,
+                altitude_meters: model.altitude_meters,
+                heading_degrees: model.heading_degrees,
+                pitch_degrees: model.pitch_degrees,
+                roll_degrees: model.roll_degrees,
+                scale: model.scale,
+                fit_diameter_meters: model.fit_diameter_meters,
+                cuts_into_ground: model.cuts_into_ground,
+            })
+            .collect();
+        let turns = turns.into_iter().map(|turn| (turn.id, turn.duration)).collect();
+        let flights = flights
+            .into_iter()
+            .map(|flight| {
+                let animation = map_renderer::PathAnimation {
+                    waypoints: flight.path.as_chunks::<2>().0.to_vec(),
+                    base_altitude_meters: flight.base_altitude_meters,
+                    peak_altitude_meters: flight.peak_altitude_meters,
+                    duration: flight.duration,
+                    curve: if flight.eases_out { PathCurve::EaseOut } else { PathCurve::Linear },
+                    applies_heading: flight.applies_heading,
+                    applies_pitch: flight.applies_pitch,
+                    generation: flight.generation,
+                };
+                (flight.id, animation)
+            })
+            .collect();
+        self.engine().set_scene_models(models, &turns, flights, &cancelled);
+    }
+
+    /// The flights of models along paths that ended since the last call.
+    pub fn scene_model_flight_ends(&self) -> Vec<EngineSceneModelFlightEnd> {
+        let ends = self.engine().scene_model_path_results();
+        ends.into_iter()
+            .map(|end| EngineSceneModelFlightEnd { id: end.id, generation: end.generation, finished: end.finished, latitude: end.latitude, longitude: end.longitude, altitude_meters: end.altitude_meters, heading_degrees: end.heading_degrees, pitch_degrees: end.pitch_degrees })
+            .collect()
+    }
+
+    /// The model the last frame drew at a point, in points from the view's
+    /// top left corner: the nearest one under it, what a tap there finds.
+    pub fn scene_model_at(&self, x: f64, y: f64) -> Option<EngineSceneModelHit> {
+        self.engine().scene_model_at(x, y).map(|hit| EngineSceneModelHit { id: hit.id, latitude: hit.coordinate[0], longitude: hit.coordinate[1] })
+    }
+
+    /// The files of the app's models being read, and the model archive's
+    /// tiles the last frame wanted that are not in yet: what a still of
+    /// the map waits for beside its tiles.
+    pub fn pending_model_count(&self) -> u32 {
+        let engine = self.engine();
+        (engine.pending_scene_models() + engine.pending_model_tiles()) as u32
+    }
+
+    /// Lets go of the models and the model tiles the last frame did not draw: the system is short of memory.
+    pub fn trim_models(&self) {
+        self.engine().trim_models();
     }
 
     /// The pin the last frame drew at a point, in points from the view's

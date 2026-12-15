@@ -65,6 +65,8 @@ use crate::shadows::{ShadowInput, ShadowWindows};
 use crate::settings::{CameraPadding, AttributionSettings, GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings};
 use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
+use crate::model_tiles::{ModelTileStats, ModelTilesSubsystem};
+use crate::scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit, SceneModelsSubsystem};
 use crate::screen::{ProjectionBasis, ScreenProjection};
 use crate::coverage_grid::CoverageGridSubsystem;
 use crate::layers::{Layer, LayerHit, LayersSubsystem};
@@ -346,6 +348,10 @@ pub struct FrameStats {
     pub layers_drawn: usize,
     pub layer_draws: usize,
     pub layers_pending: usize,
+    /// The app's models the frame draws.
+    pub scene_models_shown: usize,
+    /// The model archive's tiles: wanted, on their way, drawn, and the bytes they hold.
+    pub model_tiles: ModelTileStats,
 }
 
 pub struct MapEngine {
@@ -382,6 +388,15 @@ pub struct MapEngine {
     /// the file's `pins`, and the labels' fade times, in and out.
     pin_images: Option<Arc<dyn PinImages>>,
     pin_settings: (crate::settings::PinSettings, [f64; 2]),
+    /// The app's 3D models, made when the map first has one, and what reads their files.
+    scene_models: Option<SceneModelsSubsystem>,
+    model_files: Arc<dyn ModelFiles>,
+    /// The model archive's tiles, made by the first frame that draws from
+    /// the archive's zoom, the settings they are drawn by, and where they
+    /// are kept on disk and whether that is emptied first.
+    model_tiles: Option<ModelTilesSubsystem>,
+    model_archive: crate::settings::ModelArchiveSettings,
+    model_cache: (Option<std::path::PathBuf>, bool),
     /// The debug colour of ground no tile covers, `set_uncovered_color`.
     uncovered_color: Option<[f64; 4]>,
     starfield: StarfieldSubsystem,
@@ -656,6 +671,11 @@ impl MapEngine {
             pins: None,
             pin_images: None,
             pin_settings: pin_settings(settings),
+            scene_models: None,
+            model_files: Arc::new(DiskFiles),
+            model_tiles: None,
+            model_archive: settings.model_archive.clone(),
+            model_cache: (tiles.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch),
             uncovered_color: None,
             starfield,
             horizon,
@@ -867,6 +887,10 @@ impl MapEngine {
         if let Some(grid) = &mut self.tile_grid {
             grid.set_settings(&self.tile_grid_settings);
         }
+        self.model_archive = settings.model_archive.clone();
+        if let Some(tiles) = &mut self.model_tiles {
+            tiles.set_settings(&self.model_archive, self.scene.extrusion.rise_seconds);
+        }
     }
 
     /// Attaches the grid of tiles the app's user picks on, or takes it
@@ -1059,6 +1083,96 @@ impl MapEngine {
         }
     }
 
+    /// What reads the files of the app's models: the model itself and
+    /// what it names beside it. Without it they are read from the disk by
+    /// their paths. The models read so far stay.
+    pub fn set_model_files(&mut self, files: Arc<dyn ModelFiles>) {
+        self.model_files = files.clone();
+        if let Some(models) = &mut self.scene_models {
+            models.set_files(files);
+        }
+    }
+
+    /// The app's 3D models as they are now, all of them. A model the map
+    /// had moves to its new place over the seconds `turn_durations` names
+    /// for it (its coordinate over the default glide where it names
+    /// none), flies along the path `flights` gives it, and stops the
+    /// flight it is on when it is among `cancelled`. One that is not among
+    /// `models` is gone.
+    pub fn set_scene_models(&mut self, models: Vec<SceneModel>, turn_durations: &std::collections::HashMap<u64, f64>, flights: std::collections::HashMap<u64, PathAnimation>, cancelled: &[u64]) {
+        let time = self.time_seconds();
+        if self.scene_models.is_none() && !models.is_empty() {
+            let casters = self.flat_tiles.share_casters();
+            match SceneModelsSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.standing_bindings(), casters, self.model_files.clone()) {
+                Ok(made) => self.scene_models = Some(made),
+                Err(error) => {
+                    log::error!("the models were not made: {error}");
+                    return;
+                }
+            }
+        }
+        if let Some(subsystem) = &mut self.scene_models {
+            subsystem.set_models(models, turn_durations, flights, cancelled, time);
+        }
+    }
+
+    /// The flights of models along paths that ended since the last call:
+    /// where each model came to rest, and whether it flew its path to the end.
+    pub fn scene_model_path_results(&mut self) -> Vec<PathResult> {
+        self.scene_models.as_mut().map_or_else(Vec::new, SceneModelsSubsystem::take_path_results)
+    }
+
+    /// The model the last frame drew at a point, in points from the top
+    /// left as the gestures are: the nearest one the point's ray enters,
+    /// and for a model drawn small the one whose 44 point square holds the point.
+    pub fn scene_model_at(&self, x: f64, y: f64) -> Option<SceneModelHit> {
+        let scale = self.pixels_per_point;
+        self.scene_models.as_ref()?.model_at(x * scale, y * scale, crate::scene_models::MINIMUM_TOUCH_POINTS * scale)
+    }
+
+    /// The files of the app's models being read.
+    pub fn pending_scene_models(&self) -> usize {
+        self.scene_models.as_ref().map_or(0, SceneModelsSubsystem::pending)
+    }
+
+    /// The model archive's tiles the last frame wanted that are not in yet.
+    pub fn pending_model_tiles(&self) -> usize {
+        self.model_tiles.as_ref().map_or(0, ModelTilesSubsystem::pending)
+    }
+
+    /// Lets go of the models and the model tiles the last frame did not draw: the system is short of memory.
+    pub fn trim_models(&mut self) {
+        if let Some(models) = &mut self.scene_models {
+            models.trim();
+        }
+        if let Some(tiles) = &mut self.model_tiles {
+            tiles.trim();
+        }
+    }
+
+    /// The model archive's tiles, for a test that draws them its own way.
+    pub fn model_tiles_mut(&mut self) -> Option<&mut ModelTilesSubsystem> {
+        self.ensure_model_tiles();
+        self.model_tiles.as_mut()
+    }
+
+    /// Makes what draws the model archive's tiles, for a map that has an archive.
+    fn ensure_model_tiles(&mut self) {
+        if self.model_tiles.is_some() || self.model_archive.archive_url.is_none() {
+            return;
+        }
+        let casters = self.flat_tiles.share_casters();
+        let (cache_dir, clears) = self.model_cache.clone();
+        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.standing_bindings(), casters, &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
+            Ok(made) => self.model_tiles = Some(made),
+            Err(error) => {
+                log::error!("the model archive's tiles were not made: {error}");
+                // Not tried again with every frame.
+                self.model_archive.archive_url = None;
+            }
+        }
+    }
+
     /// The pin the last frame drew at a point, in points from the top left as the gestures are: what a tap there finds.
     pub fn pin_at(&self, x: f64, y: f64) -> Option<u64> {
         self.pins.as_ref()?.pin_at(x * self.pixels_per_point, y * self.pixels_per_point, self.height)
@@ -1189,7 +1303,11 @@ impl MapEngine {
 
     /// Whether tiles are on their way: the host draws again until they land.
     pub fn is_loading(&self) -> bool {
-        self.flat_tiles.is_loading() || self.tile_grid.as_ref().is_some_and(TileGridSubsystem::is_loading) || self.app_layers.as_ref().is_some_and(LayersSubsystem::is_loading)
+        self.flat_tiles.is_loading()
+            || self.tile_grid.as_ref().is_some_and(TileGridSubsystem::is_loading)
+            || self.scene_models.as_ref().is_some_and(SceneModelsSubsystem::is_loading)
+            || self.model_tiles.as_ref().is_some_and(ModelTilesSubsystem::is_loading)
+            || self.app_layers.as_ref().is_some_and(LayersSubsystem::is_loading)
     }
 
     /// How many tiles the map asked for that are not in yet.
@@ -1204,7 +1322,10 @@ impl MapEngine {
     /// it the tile is not asked for until the next gesture, and the map
     /// stands with its hole.
     pub fn retry_after(&mut self) -> Option<std::time::Duration> {
-        self.flat_tiles.retry_after()
+        // The models' files and the model archive's tiles wait out their pauses too.
+        let models = self.scene_models.as_ref().and_then(SceneModelsSubsystem::retry_after);
+        let model_tiles = self.model_tiles.as_ref().and_then(ModelTilesSubsystem::retry_after);
+        [self.flat_tiles.retry_after(), models, model_tiles].into_iter().flatten().min()
     }
 
     /// The network is back after being away, which the host hears from the
@@ -1213,14 +1334,15 @@ impl MapEngine {
     /// to half a minute offline. Returns whether there were any, and the
     /// host draws a frame then.
     pub fn network_returned(&mut self) -> bool {
-        self.flat_tiles.network_returned()
+        let model_tiles = self.model_tiles.as_mut().is_some_and(ModelTilesSubsystem::network_returned);
+        self.flat_tiles.network_returned() || model_tiles
     }
 
     /// Whether labels are fading in or out, buildings rising out of the
     /// ground, or pins moving: an animation, which the host draws at every vsync until it
     /// ends (not a little later, as it waits on loading tiles).
     pub fn is_fading(&self) -> bool {
-        self.animated_zoom.is_settling() || self.pins.as_ref().is_some_and(PinsSubsystem::is_animating) || self.flat_tiles.is_rising() || (self.draws_labels() && self.screen_labels.as_ref().is_some_and(ScreenLabelSubsystem::is_fading))
+        self.animated_zoom.is_settling() || self.pins.as_ref().is_some_and(PinsSubsystem::is_animating) || self.models_move() || self.flat_tiles.is_rising() || (self.draws_labels() && self.screen_labels.as_ref().is_some_and(ScreenLabelSubsystem::is_fading))
     }
 
     /// The drawable changed its size, in device pixels.
@@ -1674,7 +1796,12 @@ impl MapEngine {
     /// the fades' own rate (`RenderLoopSettings::label_fade_frames_per_second`).
     /// The pins' moves and the zoom's settling want every frame.
     pub fn is_fading_slowly(&self) -> bool {
-        self.is_fading() && !self.animated_zoom.is_settling() && !self.pins.as_ref().is_some_and(PinsSubsystem::is_animating) && !self.flat_tiles.is_rising()
+        self.is_fading() && !self.animated_zoom.is_settling() && !self.pins.as_ref().is_some_and(PinsSubsystem::is_animating) && !self.models_move() && !self.flat_tiles.is_rising()
+    }
+
+    /// Whether a model of the app moves, or a tile of the model archive comes up out of the ground.
+    fn models_move(&self) -> bool {
+        self.scene_models.as_ref().is_some_and(SceneModelsSubsystem::is_animating) || self.model_tiles.as_ref().is_some_and(ModelTilesSubsystem::is_rising)
     }
 
     /// A drag in the zoom zone, the bottom trailing corner of the view,
@@ -1734,6 +1861,10 @@ impl MapEngine {
 
     /// Draws a frame, and says whether the window took it.
     fn draw_frame(&mut self) -> Result<(FrameStats, bool), EngineError> {
+        // The model archive's tiles are made by the first frame that draws from their zoom.
+        if self.model_tiles.is_none() && self.model_archive.archive_url.is_some() && self.camera.planning_zoom() >= self.model_archive.minimum_zoom && !self.is_spherical() {
+            self.ensure_model_tiles();
+        }
         let input = ViewInput { camera_state: self.camera.camera_state(), planning_zoom: self.camera.planning_zoom(), draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights: None, center_offset_ndc: self.center_offset_ndc() };
         let Some(view) = self.view.resolve(&self.settings, &input) else { return Ok((FrameStats::default(), true)) };
         let mut stats = FrameStats { tiles: view.content.targets.len(), target_zoom: view.target_zoom, coverage_version: view.content.coverage_version, spherical: view.presentation.surface_mode == map_camera::SurfaceMode::Spherical, ..FrameStats::default() };
@@ -1790,7 +1921,15 @@ impl MapEngine {
         let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), animated_zoom, view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask };
         let projection = ScreenProjection::new(&context);
         let clear_color = frame_clear_color(globe_handover, &self.scene.space, self.camera.planning_zoom(), self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))).map(|value| value as f32);
-        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield, &mut self.flat_tiles, &mut self.ground_shadow_mask, &mut self.horizon];
+        let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield];
+        // Before the tiles, which read what of the models casts into the light's windows.
+        if let Some(models) = &mut self.scene_models {
+            subsystems.push(models);
+        }
+        if let Some(tiles) = &mut self.model_tiles {
+            subsystems.push(tiles);
+        }
+        subsystems.extend::<[&mut dyn RenderSubsystem; 3]>([&mut self.flat_tiles, &mut self.ground_shadow_mask, &mut self.horizon]);
         // After the tiles, which hand it the frame's label sources as they plan.
         if labels_enabled && let Some(labels) = &mut self.screen_labels {
             subsystems.push(labels);
@@ -1818,6 +1957,8 @@ impl MapEngine {
         stats.tile_stats = self.flat_tiles.stats();
         self.projection = Some(projection);
         stats.pins_shown = self.pins.as_ref().map_or(0, |pins| pins.drawn_count() as usize);
+        stats.scene_models_shown = self.scene_models.as_ref().map_or(0, SceneModelsSubsystem::drawn_count);
+        stats.model_tiles = self.model_tiles.as_ref().map_or_else(ModelTileStats::default, ModelTilesSubsystem::stats);
         (stats.grid_tiles, stats.grid_glyphs) = self.tile_grid.as_ref().map_or((0, 0), |grid| (grid.drawn_tiles(), grid.drawn_glyphs()));
         if let Some(layers) = self.app_layers.as_ref().filter(|layers| layers.has_layers()) {
             (stats.layers_drawn, stats.layer_draws, stats.layers_pending) = (layers.drawn_layers(), layers.draw_count(), layers.pending());

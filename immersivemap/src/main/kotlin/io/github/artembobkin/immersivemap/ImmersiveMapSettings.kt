@@ -989,6 +989,84 @@ class ImmersiveMapSettings private constructor(
         "tileGrid.selectableBounds" to (selectableBounds?.let { JSONObject().put("southWest", it.southWest.json()).put("northEast", it.northEast.json()).toString() } ?: NULL),
     )
 
+    // The models.
+
+    /**
+     * Loads the 3D models of the map's buildings from an archive of model
+     * tiles. A map shows the models of the hosted archive in the engine's
+     * style files, and this points it at another one:
+     *
+     *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
+     *         .modelArchive("https://tiles.example.com/models.pmtiles")
+     *
+     * `modelArchive(null)` turns the models off.
+     *
+     * The archive is one PMTiles v3 file whose tiles hold models ready for
+     * the GPU, at up to three levels of detail: the zoom 12 tiles the
+     * lightest, zoom 13 the middle ones, zoom 14 the models in full. It is
+     * read over HTTP range requests like the map's archive, and apart from
+     * it: the models of the tiles in view are requested as the camera
+     * moves, kept on disk once loaded, and released from memory when the
+     * camera has left them and the budget is passed. [headers] are added
+     * to every request, and a `file:` URL or a path reads the archive from
+     * the device.
+     *
+     * The models show on the flat map, one level of detail at a time by
+     * the camera zoom, drawn a little nearer than they stand so a model
+     * covers the map's own building under it.
+     *
+     * The source alone: how the models load and draw, the zooms of the
+     * levels among it, is [modelArchiveSettings], whichever order the two
+     * are written in.
+     */
+    fun modelArchive(archiveUrl: String?, headers: Map<String, String> = emptyMap()) = changed(
+        "modelArchive.archiveURL" to (archiveUrl?.json() ?: NULL),
+        "modelArchive.requestHeaders" to JSONObject(headers).toString(),
+    )
+
+    /**
+     * How the models of the model archive load and draw. A null is left
+     * as it is, and the values hold whichever archive [modelArchive]
+     * names, before or after it:
+     *
+     *     settings.modelArchiveSettings(depthBias = ImmersiveMapZoomCurve(14.0 to 0.08, 15.5 to 0.01))
+     *
+     * [memoryBudgetInBytes] is the GPU memory the loaded model tiles may
+     * hold and [diskCacheSizeInBytes] the quota of those kept on disk.
+     * [depthBias] draws the models nearer in depth than they stand, by a
+     * share of their distance from the camera, by the camera zoom, so a
+     * model covers the map's own building it stands in for, and a building
+     * well in front of it still covers the model: in the engine's style
+     * files 0.05 at zoom 14 and 0.01 from zoom 15.5.
+     *
+     * The zooms say which level of detail the camera sees. [minimumZoom]
+     * is the camera zoom the models draw from, at the lightest level, 14
+     * in the engine's style files. [mediumDetailZoom] is the zoom the
+     * middle level shows from, 15 in the engine's style files, and
+     * [highDetailZoom] the zoom the models show in full from, 16 there.
+     * [detailSwitchMargin] is how far back under a level's zoom the camera
+     * goes before the level before it returns, 0.15 of a zoom level in the
+     * engine's style files, so a camera resting on a level's zoom does not
+     * swap the two with every small move.
+     */
+    fun modelArchiveSettings(
+        memoryBudgetInBytes: Long? = null,
+        diskCacheSizeInBytes: Long? = null,
+        depthBias: ImmersiveMapZoomCurve? = null,
+        minimumZoom: Double? = null,
+        mediumDetailZoom: Double? = null,
+        highDetailZoom: Double? = null,
+        detailSwitchMargin: Double? = null,
+    ) = changed(
+        "modelArchive.memoryBudgetInBytes" to memoryBudgetInBytes?.coerceAtLeast(0)?.json(),
+        "modelArchive.diskCacheSizeInBytes" to diskCacheSizeInBytes?.coerceAtLeast(0)?.json(),
+        "modelArchive.depthBias" to depthBias?.json,
+        "modelArchive.minimumZoom" to minimumZoom?.json(),
+        "modelArchive.mediumDetailZoom" to mediumDetailZoom?.json(),
+        "modelArchive.highDetailZoom" to highDetailZoom?.json(),
+        "modelArchive.detailSwitchMargin" to detailSwitchMargin?.json(),
+    )
+
     // The picture.
 
     /**

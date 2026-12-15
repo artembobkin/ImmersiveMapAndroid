@@ -206,6 +206,28 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
 
     /**
+     * The 3D models the map shows, none with null: the app changes them
+     * through the controller. Main thread.
+     */
+    var sceneModels: ImmersiveMapSceneModelsController? = null
+        set(value) {
+            if (field === value) return
+            field?.let { old ->
+                old.detach(modelsChanged)
+                // The flights of its models are not seen to their ends.
+                render.post { old.flightsLost() }
+            }
+            field = value
+            if (isAttachedToWindow) value?.attach(modelsChanged)
+            main.post { selectionHandler.featureChanged() }
+            render.post {
+                shownModels = value
+                giveModels()
+            }
+            requestFrame()
+        }
+
+    /**
      * The grid of tiles the app's user picks tiles on, shown while a
      * controller is here and gone with null: the app reads and changes the
      * selected tiles through the controller. Main thread.
@@ -307,12 +329,39 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             return true
         }
     }
-    private val selectionHandler = SelectionHandler(listOf(pinSelection, layerSelection))
 
     /**
-     * What the map has selected: a tap on a pin or on a shape of a layer
-     * selects it, one on the bare map lets go of it, and the app selects
-     * and clears from code. Main thread.
+     * Called on the main thread for a tap on a 3D model. The model is
+     * found as the frame on screen drew it, so the tap follows it on the
+     * flat map, on the globe and along its flights, and a model behind the
+     * globe's horizon is not found. Of models one over another the nearest
+     * to the camera takes the tap, and a pin over a model takes it first.
+     * A model too small to aim at is found within 44 dp.
+     */
+    var onSceneModelTap: ((ImmersiveMapSceneModelTapEvent) -> Unit)? = null
+
+    /** The 3D models as a feature a tap picks from and the selection holds. A selected model looks as it did. */
+    private val modelSelection = object : SelectableMapFeature {
+        override fun owns(kind: ImmersiveMapSelection.Kind) = kind == ImmersiveMapSelection.Kind.sceneModel
+
+        override fun contains(selection: ImmersiveMapSelection) = sceneModels?.model(selection.objectId) != null
+
+        override fun setSelected(isSelected: Boolean, selection: ImmersiveMapSelection) = Unit
+
+        // The coordinate is where the frame drew the model the tap found.
+        override fun deliverTap(selection: ImmersiveMapSelection, coordinate: GeoCoordinate?, x: Float, y: Float): Boolean {
+            val listener = onSceneModelTap ?: return false
+            val model = sceneModels?.model(selection.objectId) ?: return false
+            listener(ImmersiveMapSceneModelTapEvent(model, coordinate ?: model.coordinate, x, y))
+            return true
+        }
+    }
+    private val selectionHandler = SelectionHandler(listOf(pinSelection, modelSelection, layerSelection))
+
+    /**
+     * What the map has selected: a tap on a pin, a 3D model or a shape of
+     * a layer selects it, one on the bare map lets go of it, and the app
+     * selects and clears from code. Main thread.
      */
     var selection: ImmersiveMapSelectionController?
         get() = selectionHandler.controller
@@ -711,6 +760,47 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
     }
 
+    /** The controller whose models the engine has. Render thread only. */
+    private var shownModels: ImmersiveMapSceneModelsController? = null
+
+    /** Whether the models changed since the engine took them: many changes in a row are taken once. */
+    private val modelsAwaited = AtomicBoolean(false)
+
+    /** The controller's models changed, on any thread. */
+    private val modelsChanged: () -> Unit = {
+        // The selected model may be gone.
+        main.post { selectionHandler.featureChanged() }
+        if (modelsAwaited.compareAndSet(false, true)) {
+            render.post {
+                modelsAwaited.set(false)
+                giveModels()
+            }
+            requestFrame()
+        }
+    }
+
+    /** What reads the models' files for the engine, made with the first model. */
+    private val modelFiles by lazy { SceneModelFiles(context) }
+
+    /** Whether the engine has [modelFiles]. Render thread only. */
+    private var gaveModelFiles = false
+
+    /** Gives the engine the models as they are now, with what was asked of them since. Render thread. */
+    private fun giveModels() {
+        val engine = engine ?: return
+        val controller = shownModels
+        if (controller == null) {
+            engine.setSceneModels(emptyList(), emptyList(), emptyList(), emptyList())
+            return
+        }
+        if (!gaveModelFiles) {
+            engine.setModelFiles(modelFiles)
+            gaveModelFiles = true
+        }
+        val snapshot = controller.snapshot()
+        engine.setSceneModels(snapshot.models, snapshot.turns, snapshot.flights, snapshot.cancelled)
+    }
+
     /** The controller whose grid the engine shows. Render thread only. */
     private var shownGrid: ImmersiveMapTileGridController? = null
 
@@ -810,6 +900,11 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             if (reportsDebug) reportDebug(engine, woke, frameTimeNanos)
             reportCamera(engine)
             reportAnnotations(engine)
+            // A map with no models of the app's has no flight of one to hear the end of.
+            shownModels?.let { models ->
+                val ends = engine.sceneModelFlightEnds()
+                if (ends.isNotEmpty()) models.flightsEnded(ends)
+            }
             if (gridAsksLabels) askGridLabels(engine)
             reportLayerFailures(engine)
             onFrame?.let { listener -> main.post { listener(tiles) } }
@@ -1043,6 +1138,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         // A new engine has the file's labels: it takes what the app's code set over them.
         if (labelsEnabled != null || labelLanguage != null) made.setLabels(labelsEnabled, labelLanguage)
         givePins(newController = true)
+        // The flights the engine before this one had went with it.
+        shownModels?.flightsLost()
+        gaveModelFiles = false
+        giveModels()
         giveGrid()
         // A new engine has none of the sources.
         givenSources.clear()
@@ -1115,6 +1214,11 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         pins?.addListener(pinsChanged)
         layers?.addListener(layersListener)
         context.registerComponentCallbacks(memoryCallbacks)
+        sceneModels?.let { models ->
+            models.attach(modelsChanged)
+            // What changed while the view was out of a window.
+            modelsChanged()
+        }
     }
 
     /** Asks for one frame at the next vsync. Any thread. */
@@ -1266,6 +1370,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         pins?.removeListener(pinsChanged)
         layers?.removeListener(layersListener)
         context.unregisterComponentCallbacks(memoryCallbacks)
+        sceneModels?.detach(modelsChanged)
         tileGrid?.detach(gridListener)
         unregisterTrim()
         inWindow = false
@@ -1277,6 +1382,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private val trim = object : ComponentCallbacks2 {
         override fun onTrimMemory(level: Int) {
             if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) releaseParkedEngine()
+            // The models no frame draws now are read again when one does.
+            render.post { engine?.trimModels() }
         }
 
         override fun onConfigurationChanged(newConfig: Configuration) = Unit
@@ -1322,8 +1429,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
         /**
          * A tap, or the gesture the tile grid picks by. A single tap on a
-         * pin is the app's ([onPinTap], [selection]), and so is one on a
-         * shape of a layer ([onLayerTap]). Then the grid is
+         * pin is the app's ([onPinTap], [selection]), and so is one on a 3D
+         * model under no pin ([onSceneModelTap]) or on a shape of a layer
+         * ([onLayerTap]). Then the grid is
          * asked, when the gesture is its own: a tile selected, deselected
          * or refused spends the tap and ends the map's selection. A single
          * tap nothing took is one on the bare map.
@@ -1338,6 +1446,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 val (pointX, pointY) = x / density.toDouble() to y / density.toDouble()
                 val pin = if (gesture == GRID_TAP) engine?.pinAt(pointX, pointY) else null
                 val shape = if (gesture == GRID_TAP && layerPicksWanted) engine?.layerShapeAt(pointX, pointY) else null
+                val model = if (gesture == GRID_TAP && shownModels != null) engine?.sceneModelAt(pointX, pointY) else null
                 val tile = if (grid != null) engine?.tileGridTileAt(pointX, pointY) else null
                 val rules = gridRules
                 if (gesture == GRID_DOUBLE_TAP && tile == null) {
@@ -1350,6 +1459,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 }
                 main.post {
                     if (pin != null && selectionHandler.tapObject(ImmersiveMapSelection(ImmersiveMapSelection.Kind.pin, pin.toLong()), x, y)) return@post
+                    if (model != null) {
+                        val hit = ImmersiveMapSelection(ImmersiveMapSelection.Kind.sceneModel, model.id.toLong())
+                        if (selectionHandler.tapObject(hit, x, y, GeoCoordinate(model.latitude, model.longitude))) return@post
+                    }
                     if (shape != null) {
                         val hit = ImmersiveMapSelection(ImmersiveMapSelection.Kind.layer(shape.layerId), shape.shapeId.toLong())
                         if (selectionHandler.tapObject(hit, x, y, GeoCoordinate(shape.latitude, shape.longitude))) return@post

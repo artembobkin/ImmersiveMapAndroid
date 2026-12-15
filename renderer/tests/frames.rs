@@ -36,7 +36,17 @@ fn settings_of(file: fn(&str) -> MapSettings) -> MapSettings {
     let archive = fixture_archive().unwrap_or_else(|| PathBuf::from("no-archive.pmtiles"));
     // With SMOOTH set every test draws its world in samples.
     let multisample_count = if std::env::var_os("SMOOTH").is_some() { 4 } else { 1 };
-    MapSettings { tile_source: TileArchiveLocation::File(archive), multisample_count, ..file("en") }
+    let mut settings = MapSettings { tile_source: TileArchiveLocation::File(archive), multisample_count, ..file("en") };
+    // The shipped files name the hosted archive of models: the tests draw without the network.
+    settings.model_archive.archive_url = None;
+    settings
+}
+
+/// The day's file as it ships, but for the hosted archive of models: the tests draw without the network.
+fn shipped_day() -> MapSettings {
+    let mut settings = MapSettings::day("en");
+    settings.model_archive.archive_url = None;
+    settings
 }
 
 /// The day's file, which the tests draw by.
@@ -1063,8 +1073,8 @@ impl map_renderer::SystemFonts for BoxFonts {
 fn the_style_file_says_where_the_glyphs_come_from() {
     use map_renderer::{GlyphChoice, LabelGlyphs};
     let fonts = std::sync::Arc::new(BoxFonts::default());
-    let system = MapSettings { label_glyphs: LabelGlyphs::System, ..MapSettings::day("en") };
-    let baked = MapSettings { label_glyphs: LabelGlyphs::Baked, ..MapSettings::day("en") };
+    let system = MapSettings { label_glyphs: LabelGlyphs::System, ..shipped_day() };
+    let baked = MapSettings { label_glyphs: LabelGlyphs::Baked, ..shipped_day() };
     let with_fonts = tile_settings().with_system_fonts(fonts);
     assert!(matches!(with_fonts.glyph_choice(&system), GlyphChoice::System(_)));
     assert!(matches!(with_fonts.glyph_choice(&baked), GlyphChoice::Baked));
@@ -1418,7 +1428,7 @@ fn frames_until_idle(engine: &mut MapEngine) {
 #[test]
 fn a_tile_that_failed_is_asked_for_again_when_its_pause_ends_or_the_network_returns() {
     // An archive that cannot be reached: every tile fails as it does offline.
-    let settings = MapSettings { tile_source: TileArchiveLocation::File(PathBuf::from("no-archive.pmtiles")), ..MapSettings::day("en") };
+    let settings = MapSettings { tile_source: TileArchiveLocation::File(PathBuf::from("no-archive.pmtiles")), ..shipped_day() };
     let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else {
         return;
     };
@@ -2116,4 +2126,395 @@ fn the_app_layers_lie_on_the_globe_and_through_the_unroll() {
     keep_frame(&engine.read_pixels().expect("an offscreen frame"), 1080, 1920, "layers-unroll");
     let zone = engine.point_for(57.3, 29.0).expect("in view");
     assert_eq!(engine.layer_shape_at(zone[0], zone[1]).map(|hit| hit.shape_id), Some(100));
+}
+
+/// The tower the web's tests draw too: a box of 4 by 12 by 4 metres with a picture on its walls.
+fn tower_file() -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/data/test-tower.gltf").to_string_lossy().into_owned()
+}
+
+fn tower(id: u64, latitude: f64, longitude: f64) -> map_renderer::SceneModel {
+    map_renderer::SceneModel { id, source: tower_file(), latitude, longitude, altitude_meters: 0.0, heading_degrees: 0.0, pitch_degrees: 0.0, roll_degrees: 0.0, scale: 1.0, fit_diameter_meters: None, cuts_into_ground: false }
+}
+
+/// Gives the engine the app's models, with no turn named and no flight.
+fn set_models(engine: &mut MapEngine, models: Vec<map_renderer::SceneModel>) {
+    engine.set_scene_models(models, &Default::default(), Default::default(), &[]);
+}
+
+/// Draws until the models' files are read and nothing moves, or fails after a minute.
+fn frame_with_models(engine: &mut MapEngine) -> map_renderer::FrameStats {
+    let started = Instant::now();
+    loop {
+        let stats = validated_frame(engine);
+        if !engine.is_loading() && !engine.is_fading() && engine.pending_scene_models() == 0 && engine.pending_model_tiles() == 0 && stats.tile_stats.landed == 0 {
+            return stats;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "the models did not land in a minute: {stats:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn the_apps_models_stand_on_the_plane_cast_their_shadows_and_take_a_tap() {
+    // The clock stands still, so what rises out of the ground stands at once.
+    let mut settings = day();
+    settings.scene.extrusion.rise_seconds = 0.0;
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
+    starless(&mut engine);
+    engine.set_frame_time(Some(10.0));
+    // Red Square tilted, close enough for a tower of twelve metres.
+    engine.set_camera_position(55.7539, 37.6208, 17.0, 0.5, 0.9).expect("Moscow");
+    frame_with_models(&mut engine);
+    let bare = engine.read_pixels().expect("offscreen");
+    assert_eq!(engine.scene_model_at(270.0, 480.0), None, "no model yet");
+
+    // Two towers: one as its file has it, one three times the size turned an eighth and sunk into a pit.
+    let large = map_renderer::SceneModel { scale: 3.0, heading_degrees: 45.0, altitude_meters: -9.0, cuts_into_ground: true, ..tower(2, 55.7541, 37.6211) };
+    set_models(&mut engine, vec![tower(1, 55.7539, 37.6208), large.clone()]);
+    validated_frame(&mut engine);
+    assert!(engine.is_loading(), "the file is read off the render thread");
+    let stats = frame_with_models(&mut engine);
+    assert_eq!(stats.scene_models_shown, 2, "{stats:?}");
+    let standing = engine.read_pixels().expect("offscreen");
+    keep_frame(&standing, 1080, 1920, "scene-models-plane");
+    let changed = differing_pixels(&bare, &standing);
+    eprintln!("pixels the models change: {changed}");
+    assert!(changed > 20_000, "the towers stand: {changed}");
+    // The same models draw the same frame, with nothing written again.
+    validated_frame(&mut engine);
+    assert!(standing == engine.read_pixels().expect("offscreen"), "a frame of the same models is the same frame");
+
+    // A tap on a tower finds it, the larger one over its whole height, and a tap beside them nothing.
+    let [x, y] = engine.point_for(55.7539, 37.6208).expect("on screen");
+    assert_eq!(engine.scene_model_at(x, y - 4.0).map(|hit| hit.id), Some(1));
+    let hit = engine.scene_model_at(x, y - 4.0).expect("the tower");
+    assert!((hit.coordinate[0] - 55.7539).abs() < 1e-9 && (hit.coordinate[1] - 37.6208).abs() < 1e-9);
+    let [x, y] = engine.point_for(55.7541, 37.6211).expect("on screen");
+    assert_eq!(engine.scene_model_at(x, y - 30.0).map(|hit| hit.id), Some(2));
+    assert_eq!(engine.scene_model_at(20.0, 900.0), None);
+
+    // The towers cast shadows: without the light's windows the ground beside them is lighter.
+    let mut scene = engine.scene_settings();
+    scene.shadows.is_enabled = false;
+    engine.set_scene_settings(scene.clone());
+    validated_frame(&mut engine);
+    let lit = engine.read_pixels().expect("offscreen");
+    let light = |pixel: &[u8]| pixel[..3].iter().map(|&value| u32::from(value)).sum::<u32>();
+    let darker = standing.chunks(4).zip(lit.chunks(4)).filter(|(shaded, lit)| light(shaded) + 12 < light(lit)).count();
+    eprintln!("pixels in the models' shadow: {darker}");
+    assert!(darker > 2_000, "the shadows lie: {darker}");
+    scene.shadows.is_enabled = true;
+    engine.set_scene_settings(scene);
+
+    // A model moved glides to its new place, and the frames keep coming while it does.
+    set_models(&mut engine, vec![tower(1, 55.7536, 37.6204), large.clone()]);
+    validated_frame(&mut engine);
+    assert!(engine.is_fading(), "gliding");
+    engine.set_frame_time(Some(20.0));
+    validated_frame(&mut engine);
+    assert!(!engine.is_fading(), "arrived");
+    let moved = engine.read_pixels().expect("offscreen");
+    assert!(differing_pixels(&standing, &moved) > 1_000, "the tower stands elsewhere");
+    let [x, y] = engine.point_for(55.7536, 37.6204).expect("on screen");
+    assert_eq!(engine.scene_model_at(x, y - 4.0).map(|hit| hit.id), Some(1));
+
+    // A flight along a path ends where the path does, and says so once.
+    let flight = map_renderer::PathAnimation { waypoints: vec![[55.7536, 37.6204], [55.7540, 37.6204], [55.7540, 37.6212]], base_altitude_meters: 0.0, peak_altitude_meters: 30.0, duration: 4.0, curve: map_renderer::camera_follow::PathCurve::Linear, applies_heading: true, applies_pitch: true, generation: 7 };
+    engine.set_scene_models(vec![tower(1, 55.7540, 37.6212), large.clone()], &Default::default(), [(1, flight)].into_iter().collect(), &[]);
+    validated_frame(&mut engine);
+    assert!(engine.is_fading(), "flying");
+    assert!(engine.scene_model_path_results().is_empty());
+    engine.set_frame_time(Some(22.0));
+    validated_frame(&mut engine);
+    keep_frame(&engine.read_pixels().expect("offscreen"), 1080, 1920, "scene-models-flight");
+    engine.set_frame_time(Some(25.0));
+    validated_frame(&mut engine);
+    let results = engine.scene_model_path_results();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(results[0].finished && results[0].id == 1 && results[0].generation == 7);
+    assert!((results[0].latitude - 55.7540).abs() < 1e-9 && (results[0].longitude - 37.6212).abs() < 1e-9, "{results:?}");
+    assert!((results[0].heading_degrees - 90.0).abs() < 1.0, "it ends flying east: {results:?}");
+    assert!(engine.scene_model_path_results().is_empty(), "said once");
+
+    // Without its models the map is as it was.
+    set_models(&mut engine, Vec::new());
+    let stats = frame_with_models(&mut engine);
+    assert_eq!(stats.scene_models_shown, 0);
+    assert!(bare == engine.read_pixels().expect("offscreen"), "the models are gone, their shadows with them");
+}
+
+#[test]
+fn the_apps_models_stand_on_the_globe_and_through_the_unroll() {
+    let Some(mut engine) = engine() else { return };
+    starless(&mut engine);
+    engine.set_frame_time(Some(10.0));
+    // The towers fitted to a size the globe shows: one under the camera, one on the far side.
+    let fitted = |id: u64, latitude: f64, longitude: f64| map_renderer::SceneModel { fit_diameter_meters: Some(900_000.0), ..tower(id, latitude, longitude) };
+    for (zoom, name) in [(2.5, "scene-models-globe"), (5.2, "scene-models-unroll"), (7.0, "scene-models-far-plane")] {
+        engine.set_camera_position(50.0, 30.0, zoom, 0.3, 0.5).expect("Europe");
+        set_models(&mut engine, Vec::new());
+        frame_with_models(&mut engine);
+        let bare = engine.read_pixels().expect("offscreen");
+        let size = if zoom > 6.0 { 60_000.0 } else if zoom > 5.0 { 200_000.0 } else { 900_000.0 };
+        let [latitude, longitude] = if zoom > 6.0 { [49.8, 30.5] } else if zoom > 5.0 { [49.0, 32.0] } else { [44.0, 38.0] };
+        set_models(&mut engine, vec![map_renderer::SceneModel { fit_diameter_meters: Some(size), ..fitted(1, 50.0, 30.0) }, map_renderer::SceneModel { heading_degrees: 30.0, fit_diameter_meters: Some(size), ..fitted(2, latitude, longitude) }, fitted(3, -50.0, -150.0)]);
+        let stats = frame_with_models(&mut engine);
+        let standing = engine.read_pixels().expect("offscreen");
+        keep_frame(&standing, 1080, 1920, name);
+        let changed = differing_pixels(&bare, &standing);
+        eprintln!("{name}: {} models, {changed} pixels", stats.scene_models_shown);
+        assert_eq!(stats.scene_models_shown, 2, "the two in view, and not the one behind the planet: {stats:?}");
+        assert!(changed > 1_500, "{name}: the towers stand: {changed}");
+        // The one under the camera takes a tap, and the one behind the planet none.
+        let [x, y] = engine.point_for(50.0, 30.0).expect("on screen");
+        assert_eq!(engine.scene_model_at(x, y - 6.0).map(|hit| hit.id), Some(1), "{name}");
+    }
+}
+
+/// A model tile of `zoom` holding boxes of the given footprints (in tile
+/// units, x east and y north from the tile's south west) and heights, each
+/// with a layer of the texture array of its own colour.
+fn model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 3])]) -> Vec<u8> {
+    use model_tile::writer::{Model, ModelTile, Texture};
+    use model_tile::ModelTileVertex;
+    let corners = |[x0, y0, x1, y1]: [f32; 4], height: f32| [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0], [x0, y0, height], [x1, y0, height], [x1, y1, height], [x0, y1, height]];
+    let (mut minimum, mut maximum) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for (footprint, height, _) in boxes {
+        for corner in corners(*footprint, *height) {
+            for axis in 0..3 {
+                minimum[axis] = minimum[axis].min(corner[axis]);
+                maximum[axis] = maximum[axis].max(corner[axis]);
+            }
+        }
+    }
+    let (mut vertices, mut indices, mut models) = (Vec::new(), Vec::new(), Vec::new());
+    for (layer, (footprint, height, _)) in boxes.iter().enumerate() {
+        let corners = corners(*footprint, *height);
+        // The four walls and the roof, each wound counter-clockwise seen from outside.
+        let faces: [([usize; 4], [f32; 3]); 5] = [([0, 1, 5, 4], [0.0, -1.0, 0.0]), ([1, 2, 6, 5], [1.0, 0.0, 0.0]), ([2, 3, 7, 6], [0.0, 1.0, 0.0]), ([3, 0, 4, 7], [-1.0, 0.0, 0.0]), ([4, 5, 6, 7], [0.0, 0.0, 1.0])];
+        let (first_index, first_vertex) = (indices.len() as u32, (vertices.len() / 16) as u32);
+        for (face, normal) in faces {
+            let base = (vertices.len() / 16) as u32;
+            for (corner, coordinate) in face.into_iter().zip([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]) {
+                let mut vertex = ModelTileVertex::new(normal, layer as u8, coordinate);
+                vertex.place(corners[corner], minimum, maximum);
+                vertex.append_to(&mut vertices);
+            }
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        models.push(Model { id: format!("box {layer}"), latitude: 0.0, longitude: 0.0, altitude_meters: 0.0, replaced_buildings: Vec::new(), first_index, index_count: 30, first_vertex, vertex_count: 20, bounds_minimum: corners[0], bounds_maximum: corners[6] });
+    }
+    // A layer a box, every block of one colour (ASTC's void extent), in two levels.
+    let block = |[red, green, blue]: [u8; 3]| {
+        let mut block = vec![0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        for channel in [red, green, blue, 255] {
+            block.extend((u16::from(channel) * 257).to_le_bytes());
+        }
+        block
+    };
+    let level = |blocks: usize| boxes.iter().map(|(_, _, color)| block(*color).repeat(blocks)).collect::<Vec<_>>();
+    let texture = Texture { width: 8, height: 8, block_edge: 4, layer_count: boxes.len(), levels: vec![level(4), level(1)] };
+    ModelTile { zoom, x, y, models, bounds_minimum: minimum, bounds_maximum: maximum, vertices, indices, texture }.serialized()
+}
+
+/// The tile of `zoom` a coordinate lies in.
+fn tile_at(zoom: u32, latitude: f64, longitude: f64) -> (u32, u32) {
+    let side = f64::from(1u32 << zoom);
+    let y = (1.0 - latitude.to_radians().tan().asinh() / std::f64::consts::PI) * 0.5 * side;
+    (((longitude + 180.0) / 360.0 * side) as u32, y as u32)
+}
+
+/// An archive of model tiles written where the tests keep their files:
+/// boxes of thirty metres round Red Square, at the zooms named.
+fn model_archive(name: &str, zooms: &[u32]) -> PathBuf {
+    let (latitude, longitude) = (55.7539f64, 37.6208f64);
+    let mut tiles = Vec::new();
+    for &zoom in zooms {
+        let side = f64::from(1u32 << zoom);
+        let (x, y) = tile_at(zoom, latitude, longitude);
+        // Where the square lies in its tile, in the tile's units: x east and y north from its south west corner.
+        let east = (((longitude + 180.0) / 360.0 * side).fract() * 4096.0) as f32;
+        let north = ((1.0 - ((1.0 - latitude.to_radians().tan().asinh() / std::f64::consts::PI) * 0.5 * side).fract()) * 4096.0) as f32;
+        // A unit of a finer tile is half the ground, and a finer level has more boxes, to tell the levels apart in a picture.
+        let unit = 90.0 * (1u32 << (zoom - 14)) as f32;
+        let count = 3 + (zoom - 14) as usize * 3;
+        let boxes: Vec<([f32; 4], f32, [u8; 3])> = (0..count)
+            .map(|at| {
+                let (column, row) = ((at % 3) as f32 - 1.0, (at / 3) as f32 - 0.5);
+                let (west, south) = (east + column * 2.0 * unit - unit * 0.5, north + row * 2.0 * unit - unit * 0.5);
+                ([west, south, west + unit, south + unit], unit * (1.0 + at as f32 * 0.4), [[200, 60, 50], [60, 150, 210], [230, 190, 60], [90, 180, 90], [170, 90, 200], [230, 230, 230]][at % 6])
+            })
+            .collect();
+        tiles.push(pmtiles::WriterTile { z: zoom as u8, x, y, data: model_tile_of(zoom, x, y, &boxes) });
+    }
+    let folder = std::env::temp_dir().join(format!("immersivemap-model-archives-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let path = folder.join(format!("{name}.pmtiles"));
+    std::fs::write(&path, pmtiles::write_archive(tiles, pmtiles::Compression::None, pmtiles::TileType::Unknown).expect("an archive")).expect("the archive written");
+    path
+}
+
+#[test]
+fn the_model_archives_tiles_draw_their_models_over_the_map() {
+    let archive = model_archive("levels", &[14, 15]);
+    let mut settings = day();
+    settings.model_archive.archive_url = Some(archive.to_string_lossy().into_owned());
+    settings.scene.extrusion.rise_seconds = 0.0;
+    let mut without = settings.clone();
+    without.model_archive.archive_url = None;
+    let Some(mut engine) = engine_drawing(&tile_settings(), &without) else { return };
+    starless(&mut engine);
+    engine.set_frame_time(Some(10.0));
+    // Red Square tilted, at the coarsest level's zoom.
+    engine.set_camera_position(55.7539, 37.6208, 14.6, 0.4, 0.9).expect("Moscow");
+    let stats = frame_with_models(&mut engine);
+    assert_eq!(stats.model_tiles.wanted, 0, "no archive, no tiles: {stats:?}");
+    let bare = engine.read_pixels().expect("offscreen");
+
+    // The archive set on the open map: its tile loads and its boxes stand.
+    engine.set_settings(&settings);
+    validated_frame(&mut engine);
+    assert!(engine.is_loading() || engine.pending_model_tiles() == 0, "the tiles load off the render thread");
+    let stats = frame_with_models(&mut engine);
+    assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (1, 0), "{stats:?}");
+    assert!(stats.model_tiles.wanted >= 9 && stats.model_tiles.resident_bytes > 0, "{stats:?}");
+    let coarse = engine.read_pixels().expect("offscreen");
+    keep_frame(&coarse, 1080, 1920, "model-tiles-low");
+    let changed = differing_pixels(&bare, &coarse);
+    eprintln!("pixels the model tile changes: {changed}");
+    assert!(changed > 20_000, "the boxes stand: {changed}");
+    // The same camera draws the same frame.
+    validated_frame(&mut engine);
+    assert!(coarse == engine.read_pixels().expect("offscreen"), "a frame of the same tiles is the same frame");
+
+    // The textures decoded as the tile loads, as on a GPU without ASTC, draw the same colours.
+    engine.model_tiles_mut().expect("the tiles").set_decodes_textures(true);
+    frame_with_models(&mut engine);
+    let decoded = engine.read_pixels().expect("offscreen");
+    let apart = coarse.chunks(4).zip(decoded.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3)).count();
+    assert!(apart < 500, "decoded or sampled, the same picture: {apart}");
+
+    // Their shadows lie on the ground.
+    let mut scene = engine.scene_settings();
+    scene.shadows.is_enabled = false;
+    engine.set_scene_settings(scene.clone());
+    engine.set_camera_position(55.7539, 37.6208, 15.6, 0.4, 0.9).expect("closer");
+    frame_with_models(&mut engine);
+    let lit = engine.read_pixels().expect("offscreen");
+    scene.shadows.is_enabled = true;
+    engine.set_scene_settings(scene);
+    let stats = frame_with_models(&mut engine);
+    // Closer, the finer level's tile draws in the coarser one's place.
+    assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (1, 0), "{stats:?}");
+    let fine = engine.read_pixels().expect("offscreen");
+    keep_frame(&fine, 1080, 1920, "model-tiles-medium");
+    let light = |pixel: &[u8]| pixel[..3].iter().map(|&value| u32::from(value)).sum::<u32>();
+    let darker = fine.chunks(4).zip(lit.chunks(4)).filter(|(shaded, lit)| light(shaded) + 12 < light(lit)).count();
+    eprintln!("pixels in the model tile's shadow: {darker}");
+    assert!(darker > 5_000, "the shadows lie: {darker}");
+
+    // The finest level was not baked: the archive's finest stands in for it.
+    engine.set_camera_position(55.7539, 37.6208, 16.4, 0.4, 0.9).expect("closer still");
+    let stats = frame_with_models(&mut engine);
+    assert_eq!(stats.model_tiles.drawn, 1, "{stats:?}");
+    keep_frame(&engine.read_pixels().expect("offscreen"), 1080, 1920, "model-tiles-high-missing");
+
+    // Below their zoom and on the globe they draw nothing, and ask for nothing.
+    engine.set_camera_position(55.7539, 37.6208, 13.5, 0.4, 0.9).expect("farther");
+    let stats = frame_with_models(&mut engine);
+    assert_eq!((stats.model_tiles.drawn, stats.model_tiles.wanted), (0, 0), "{stats:?}");
+
+    // A tile comes up out of the ground over the rise's time.
+    settings.scene.extrusion.rise_seconds = 2.0;
+    engine.set_settings(&settings);
+    let mut scene = engine.scene_settings();
+    scene.extrusion.rise_seconds = 2.0;
+    engine.set_scene_settings(scene);
+    engine.set_camera_position(55.7539, 37.6208, 14.6, 0.4, 0.9).expect("back");
+    // The tile may be read anew: its rise starts with the frame that first draws it.
+    let started = Instant::now();
+    while validated_frame(&mut engine).model_tiles.drawn == 0 {
+        assert!(started.elapsed() < Duration::from_secs(60), "the tile did not land in a minute");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    engine.set_frame_time(Some(11.0));
+    validated_frame(&mut engine);
+    assert!(engine.is_fading(), "rising");
+    let rising = engine.read_pixels().expect("offscreen");
+    keep_frame(&rising, 1080, 1920, "model-tiles-rising");
+    engine.set_frame_time(Some(14.0));
+    validated_frame(&mut engine);
+    assert!(!engine.is_fading(), "risen");
+    let risen = engine.read_pixels().expect("offscreen");
+    let apart = differing_pixels(&rising, &risen);
+    assert!(apart > 2_000, "halfway up is not all the way: {apart}");
+    let apart = coarse.chunks(4).zip(risen.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3)).count();
+    assert!(apart < 500, "risen, they stand as before: {apart}");
+
+    // The archive taken away, the map is as it was.
+    engine.set_settings(&without);
+    let stats = frame_with_models(&mut engine);
+    assert_eq!(stats.model_tiles.drawn, 0);
+    assert!(bare == engine.read_pixels().expect("offscreen"), "the models are gone, their shadows with them");
+    let _ = std::fs::remove_file(archive);
+}
+
+#[test]
+fn an_archive_that_is_not_there_leaves_the_map_drawing_and_is_asked_again() {
+    let mut settings = day();
+    settings.model_archive.archive_url = Some("/nonexistent/models.pmtiles".to_owned());
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
+    engine.set_camera_position(55.7539, 37.6208, 15.0, 0.0, 0.0).expect("Moscow");
+    let stats = frame_with_models(&mut engine);
+    // Every tile failed: none is on its way, and the engine says when to draw again.
+    assert!(stats.model_tiles.wanted > 0 && stats.model_tiles.pending == 0 && stats.model_tiles.drawn == 0, "{stats:?}");
+    let pause = engine.retry_after().expect("a tile waits to be asked for again");
+    // Five seconds after a first failure, and longer where the map's own tiles took so long that the pause passed once already.
+    assert!(pause <= Duration::from_secs(60), "{pause:?}");
+    assert!(engine.network_returned(), "the network's return asks at once");
+    validated_frame(&mut engine);
+    assert!(engine.pending_model_tiles() > 0);
+    frame_with_models(&mut engine);
+}
+
+/// The model archive of the fixtures, beside the map's.
+fn fixture_model_archive() -> Option<PathBuf> {
+    let path = fixture_archive()?.with_file_name("models.pmtiles");
+    path.is_file().then_some(path)
+}
+
+#[test]
+fn the_fixture_models_of_moscow_stand_among_its_buildings() {
+    let Some(archive) = fixture_model_archive() else {
+        eprintln!("no fixture models, the test is skipped");
+        return;
+    };
+    let mut settings = day();
+    settings.model_archive.archive_url = Some(archive.to_string_lossy().into_owned());
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
+    starless(&mut engine);
+    // The largest model of the fixture's tile 14/9904/5120, tilted.
+    use map_renderer::tiles::archive::{Archive, FileRanges};
+    let tile = Archive::of_model_tiles(Box::new(FileRanges::new(&archive))).tile(14, 9904, 5120).expect("the archive reads").expect("the fixture's tile");
+    let contents = model_tile::ModelTileContents::decode(&tile).expect("a model tile");
+    let model = contents.models.iter().max_by_key(|model| model.index_count).expect("a model");
+    eprintln!("the fixture's tile: {} models, {} vertices, textures {}x{} in {} layers of ASTC {}", contents.models.len(), contents.vertex_count, contents.texture.width, contents.texture.height, contents.texture.layer_count, contents.texture.block_edge);
+    // The middle of its box, from the tile's units: x east and y north of the tile's south west corner.
+    let side = f64::from(1u32 << 14);
+    let middle = |axis: usize| f64::from(model.bounds_minimum[axis] + model.bounds_maximum[axis]) * 0.5 / 4096.0;
+    let longitude = (9904.0 + middle(0)) / side * 360.0 - 180.0;
+    let latitude = (std::f64::consts::PI * (1.0 - 2.0 * (5121.0 - middle(1)) / side)).sinh().atan().to_degrees();
+    engine.set_camera_position(latitude, longitude, 16.2, 0.4, 0.9).expect("the fixture's model");
+    let started = Instant::now();
+    let stats = loop {
+        let stats = frame_with_tiles(&mut engine);
+        if engine.pending_model_tiles() == 0 {
+            break stats;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "{stats:?}");
+    };
+    keep_frame(&engine.read_pixels().expect("offscreen"), 1080, 1920, "model-tiles-fixture");
+    eprintln!("the fixture's model tiles: {:?}", stats.model_tiles);
+    assert!(stats.model_tiles.drawn > 0, "the fixture's models stand: {stats:?}");
 }

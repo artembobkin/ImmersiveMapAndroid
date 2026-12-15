@@ -152,6 +152,16 @@ impl PathMetrics {
         great_circle_point(self.waypoints[segment], self.waypoints[segment + 1], progress)
     }
 
+    /// How steeply what flies along the path climbs `fraction` of the way
+    /// along it, degrees up from level, by the altitudes `altitude` gives
+    /// in metres for a share of the way (`GeoPathMetrics.sample`'s pitch).
+    pub fn pitch_degrees(&self, fraction: f64, altitude: impl Fn(f64) -> f64) -> f64 {
+        let (fraction, arm) = (fraction.clamp(0.0, 1.0), self.derivative_fraction());
+        let (before, after) = ((fraction - arm).max(0.0), (fraction + arm).min(1.0));
+        let ground = (after - before) * self.total_angle * GROUND_RADIUS_METERS;
+        if ground > 0.0 { (altitude(after) - altitude(before)).atan2(ground).to_degrees() } else { 0.0 }
+    }
+
     /// The course of the path `fraction` of the way along it, degrees clockwise from north.
     pub fn heading_degrees(&self, fraction: f64) -> f64 {
         let (fraction, arm) = (fraction.clamp(0.0, 1.0), self.derivative_fraction());

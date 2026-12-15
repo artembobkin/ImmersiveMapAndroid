@@ -12,7 +12,7 @@ use map_camera::settings::{BoundsEdgeBehavior, CameraBounds, PullCurve};
 use map_camera::{CameraSettings, PresentationSettings};
 use map_style::style::default::{ProtomapsBasemapMapStyle, ProtomapsBasemapTheme};
 use map_style::style::{Attribution, AttributionCredit};
-use map_style::support::{LabelFallbackPolicy, LabelLanguage};
+use map_style::support::{LabelFallbackPolicy, LabelLanguage, ZoomCurve};
 use serde::Deserialize;
 
 /// The style files the engines ship.
@@ -206,6 +206,85 @@ pub struct TileLoadingSettings {
     pub disk_bytes: u64,
 }
 
+/// The archive of 3D models drawn over the map in place of some of its
+/// buildings, and how they are loaded and drawn: the style file's
+/// `modelArchive`. The models are streamed as tiles, a level of detail in
+/// the tiles of each of the zooms 14, 15 and 16 (`model_tiles`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelArchiveSettings {
+    /// The PMTiles archive of model tiles (`archiveURL`): an address, or
+    /// the path of a file. `None` is a map without models.
+    pub archive_url: Option<String>,
+    /// What every request for the archive carries (`requestHeaders`).
+    pub request_headers: Vec<(String, String)>,
+    /// The GPU memory the loaded tiles may hold (`memoryBudgetInBytes`).
+    /// The tiles in view stay whatever they cost, and the ones left behind
+    /// stay until the total passes this, the longest unused going first.
+    pub memory_budget_in_bytes: u64,
+    /// The bytes of model tiles kept on disk (`diskCacheSizeInBytes`), zero for none.
+    pub disk_cache_size_in_bytes: u64,
+    /// How much nearer in depth than it stands a model is drawn, a share
+    /// of its distance from the eye, by the camera's zoom (`depthBias`):
+    /// what puts a model over the map's own building where the two share a wall.
+    pub depth_bias: ZoomCurve,
+    /// The zoom the models are drawn from (`minimumZoom`).
+    pub minimum_zoom: f64,
+    /// The zooms the middle and the finest levels of detail are shown from.
+    pub medium_detail_zoom: f64,
+    pub high_detail_zoom: f64,
+    /// How far under its zoom a level stays once shown (`detailSwitchMargin`).
+    pub detail_switch_margin: f64,
+}
+
+impl ModelArchiveSettings {
+    /// The most a model is drawn nearer by: past it a model would show through what stands before it.
+    pub const MAXIMUM_DEPTH_BIAS: f64 = 0.25;
+
+    /// The depth bias at a zoom, within what the engine draws with.
+    pub fn depth_bias_at(&self, zoom: f64) -> f64 {
+        let bias = self.depth_bias.value_f64(zoom);
+        if bias.is_finite() { bias.clamp(0.0, ModelArchiveSettings::MAXIMUM_DEPTH_BIAS) } else { 0.0 }
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelArchiveRepr {
+    #[serde(rename = "archiveURL")]
+    archive_url: Option<String>,
+    #[serde(rename = "requestHeaders")]
+    request_headers: std::collections::BTreeMap<String, String>,
+    #[serde(rename = "memoryBudgetInBytes")]
+    memory_budget_in_bytes: f64,
+    #[serde(rename = "diskCacheSizeInBytes")]
+    disk_cache_size_in_bytes: f64,
+    #[serde(rename = "depthBias")]
+    depth_bias: ZoomCurve,
+    #[serde(rename = "minimumZoom")]
+    minimum_zoom: f64,
+    #[serde(rename = "mediumDetailZoom")]
+    medium_detail_zoom: f64,
+    #[serde(rename = "highDetailZoom")]
+    high_detail_zoom: f64,
+    #[serde(rename = "detailSwitchMargin")]
+    detail_switch_margin: f64,
+}
+
+impl From<ModelArchiveRepr> for ModelArchiveSettings {
+    fn from(repr: ModelArchiveRepr) -> ModelArchiveSettings {
+        ModelArchiveSettings {
+            archive_url: repr.archive_url.filter(|url| !url.is_empty()),
+            request_headers: repr.request_headers.into_iter().collect(),
+            memory_budget_in_bytes: repr.memory_budget_in_bytes.max(0.0) as u64,
+            disk_cache_size_in_bytes: repr.disk_cache_size_in_bytes.max(0.0) as u64,
+            depth_bias: repr.depth_bias,
+            minimum_zoom: repr.minimum_zoom,
+            medium_detail_zoom: repr.medium_detail_zoom,
+            high_detail_zoom: repr.high_detail_zoom,
+            detail_switch_margin: repr.detail_switch_margin,
+        }
+    }
+}
+
 /// Everything the renderer draws by, as one style file states it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapSettings {
@@ -265,6 +344,8 @@ pub struct MapSettings {
     pub pins: PinSettings,
     /// The grid of tiles an app's user picks tiles on (`tileGrid`), drawn when the app attaches one.
     pub tile_grid: TileGridSettings,
+    /// The archive of 3D models and how they are drawn (`modelArchive`).
+    pub model_archive: ModelArchiveSettings,
 }
 
 /// How the far rings' ground, drawn from pictures of its tiles, reads them
@@ -513,6 +594,7 @@ struct SettingsRepr {
     scene: SceneSettings,
     pins: PinSettings,
     tile_grid: TileGridRepr,
+    model_archive: ModelArchiveRepr,
     attribution: AttributionRepr,
     controls: ControlsRepr,
 }
@@ -991,6 +1073,7 @@ impl MapSettings {
             },
             pins: repr.pins,
             tile_grid: repr.tile_grid.into(),
+            model_archive: repr.model_archive.into(),
         })
     }
 
@@ -1246,6 +1329,16 @@ mod tests {
             ("camera.bearingFollowEnabled", "false"),
             ("camera.bearingFollowHalfLife", "0.1"),
             ("tiles.network.tileRequestHeaders", r#"{"Authorization":"Bearer of-a-test"}"#),
+            ("modelArchive.archiveURL", r#""https://example.org/models.pmtiles""#),
+            ("modelArchive.archiveURL", "null"),
+            ("modelArchive.requestHeaders", r#"{"Authorization":"Bearer of-a-test"}"#),
+            ("modelArchive.memoryBudgetInBytes", "1048576"),
+            ("modelArchive.diskCacheSizeInBytes", "0"),
+            ("modelArchive.depthBias", curve),
+            ("modelArchive.minimumZoom", "13"),
+            ("modelArchive.mediumDetailZoom", "15.5"),
+            ("modelArchive.highDetailZoom", "16.5"),
+            ("modelArchive.detailSwitchMargin", "0.2"),
             ("tiles.parsing.maximumConcurrentParses", "2"),
             ("tiles.cache.clearDiskCachesOnLaunch", "true"),
             ("tiles.cache.preparedTileCacheEnabled", "false"),
@@ -1326,6 +1419,12 @@ mod tests {
         assert_eq!((badge.is_visible, badge.size, badge.position, badge.margin), (false, AttributionSize::Large, AttributionPosition::TopCenter, 12.0));
         assert_eq!((badge.text_color, badge.shows_engine_credit, badge.scroll_speed), (Some([0.1, 0.2, 0.3, 0.5]), false, 45.0));
         assert_eq!(badge.attribution_override, Some(Attribution::new(vec![AttributionCredit::in_zooms("© A survey", 2.0..9.0)], None)));
+        let models = &settings.model_archive;
+        assert_eq!((models.archive_url.as_deref(), models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (None, 1_048_576, 0));
+        assert_eq!(models.request_headers, [("Authorization".to_owned(), "Bearer of-a-test".to_owned())]);
+        assert_eq!((models.minimum_zoom, models.medium_detail_zoom, models.high_detail_zoom, models.detail_switch_margin), (13.0, 15.5, 16.5, 0.2));
+        // The curve of the test runs to one, and a model is drawn nearer by a quarter of its distance at most.
+        assert_eq!((models.depth_bias_at(3.0), models.depth_bias_at(9.0)), (0.25, 0.25));
         let loading = &settings.tile_loading;
         assert_eq!(loading.request_headers, [("Authorization".to_owned(), "Bearer of-a-test".to_owned())]);
         assert_eq!((loading.maximum_concurrent_loads, loading.keeps_on_disk, loading.clears_disk_on_launch, loading.disk_time_to_live, loading.disk_bytes), (2, false, true, 3600.0, 1_048_576));
@@ -1374,6 +1473,17 @@ mod tests {
         assert_eq!(bounds.south_west, [55.57, 37.36]);
         assert_eq!(bounds.edge_behavior, BoundsEdgeBehavior::Elastic { maximum_stretch: 120.0, pull_half_life: 0.25, pull_progression: 2.0 });
         assert_eq!(example.tile_source, TileArchiveLocation::Url("https://example.com/planet.pmtiles".to_owned()));
+    }
+
+    /// The shipped files name the hosted archive of models, drawn from zoom 14 in three levels.
+    #[test]
+    fn the_shipped_files_draw_the_hosted_models() {
+        let models = MapSettings::day("en").model_archive;
+        assert_eq!(models.archive_url.as_deref(), Some(crate::model_tiles::source::HOSTED_ARCHIVE_URL));
+        assert_eq!((models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (134_217_728, 536_870_912));
+        assert_eq!((models.minimum_zoom, models.medium_detail_zoom, models.high_detail_zoom, models.detail_switch_margin), (14.0, 15.0, 16.0, 0.15));
+        assert!((models.depth_bias_at(14.0) - 0.05).abs() < 1e-6 && (models.depth_bias_at(17.0) - 0.01).abs() < 1e-6);
+        assert_eq!(MapSettings::night("en").model_archive, models);
     }
 
     #[test]

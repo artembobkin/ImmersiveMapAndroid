@@ -67,13 +67,26 @@ enum Work {
     Clear,
     /// `size` texels at `at` of a layer, tightly packed.
     Copy { staging: RawBuffer, layer: u32, at: [u32; 2], size: [u32; 2] },
+    /// A new image filled whole, every level of every layer from one buffer.
+    Fill { staging: RawBuffer, regions: Vec<vk::BufferImageCopy> },
+}
+
+/// The texels of one level of one layer in the bytes an image is filled from (`Image::sampled_levels`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LevelTexels {
+    pub level: u32,
+    pub layer: u32,
+    /// Where they start in the bytes.
+    pub offset: u64,
+    /// The level's size, texels.
+    pub size: [u32; 2],
 }
 
 impl Upload {
     pub fn staging(self) -> Option<RawBuffer> {
         match self.work {
             Work::Clear => None,
-            Work::Copy { staging, .. } => Some(staging),
+            Work::Copy { staging, .. } | Work::Fill { staging, .. } => Some(staging),
         }
     }
 
@@ -179,6 +192,30 @@ impl Image {
         if let Some(texels) = texels {
             image.write(name, [0, 0], [width, height], texels)?;
         }
+        Ok(image)
+    }
+
+    /// An image the fragment shaders sample with its smaller levels, one
+    /// layer or an array of them, filled whole from `texels`: `levels`
+    /// says where each level of each layer lies in them. The format may be
+    /// a compressed one, its blocks as the format lays them out. Any thread
+    /// may, and the next frame draws with it.
+    pub fn sampled_levels(device: &Arc<Device>, name: &str, format: vk::Format, (width, height): (u32, u32), layers: Option<u32>, texels: &[u8], levels: &[LevelTexels]) -> Result<Image, VulkanError> {
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let view = if layers.is_some() { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
+        let level_count = levels.iter().map(|level| level.level + 1).max().unwrap_or(1);
+        let image = Image::layered(device, name, format, (width, height, layers.unwrap_or(1), level_count), usage, view, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
+        let staging = RawBuffer::staging(device, name, texels)?;
+        let regions = levels
+            .iter()
+            .map(|level| {
+                vk::BufferImageCopy::default()
+                    .buffer_offset(level.offset)
+                    .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(image.0.aspects).mip_level(level.level).base_array_layer(level.layer).layer_count(1))
+                    .image_extent(vk::Extent3D { width: level.size[0], height: level.size[1], depth: 1 })
+            })
+            .collect();
+        device.upload([Upload { image: image.raw(), aspects: image.0.aspects, work: Work::Fill { staging, regions } }]);
         Ok(image)
     }
 
@@ -357,10 +394,10 @@ pub(super) fn record_uploads(device: &Device, commands: vk::CommandBuffer) {
     let mut images: Vec<(vk::Image, vk::ImageAspectFlags, bool)> = Vec::new();
     for upload in &uploads {
         if !images.iter().any(|(image, ..)| *image == upload.image) {
-            images.push((upload.image, upload.aspects, matches!(upload.work, Work::Clear)));
+            images.push((upload.image, upload.aspects, matches!(upload.work, Work::Clear | Work::Fill { .. })));
         }
     }
-    let range = |aspects| vk::ImageSubresourceRange::default().aspect_mask(aspects).level_count(1).layer_count(vk::REMAINING_ARRAY_LAYERS);
+    let range = |aspects| vk::ImageSubresourceRange::default().aspect_mask(aspects).level_count(vk::REMAINING_MIP_LEVELS).layer_count(vk::REMAINING_ARRAY_LAYERS);
     let barrier = |image, aspects, from: (vk::ImageLayout, vk::AccessFlags), to: (vk::ImageLayout, vk::AccessFlags)| {
         vk::ImageMemoryBarrier::default()
             .image(image)
@@ -399,6 +436,7 @@ pub(super) fn record_uploads(device: &Device, commands: vk::CommandBuffer) {
                         .image_extent(vk::Extent3D { width: size[0], height: size[1], depth: 1 });
                     raw.cmd_copy_buffer_to_image(commands, staging.raw, upload.image, written.0, &[copy]);
                 }
+                Work::Fill { staging, regions } => raw.cmd_copy_buffer_to_image(commands, staging.raw, upload.image, written.0, regions),
             }
         }
         let given: Vec<_> = images.iter().map(|&(image, aspects, _)| barrier(image, aspects, written, sampled)).collect();
@@ -435,13 +473,21 @@ impl Sampler {
         Sampler::new(device, None, Some(anisotropy.clamp(1, device.capabilities.maximum_anisotropy) as f32))
     }
 
+    /// Reads between an image's levels, the image repeated past its edges: a model's material.
+    pub fn repeating(device: &Arc<Device>) -> Result<Sampler, VulkanError> {
+        Sampler::made(device, None, Some(1.0), vk::SamplerAddressMode::REPEAT)
+    }
+
     /// Compares the depths it reads with the shader's: less or equal passes.
     pub fn comparison(device: &Arc<Device>) -> Result<Sampler, VulkanError> {
         Sampler::new(device, Some(vk::CompareOp::LESS_OR_EQUAL), None)
     }
 
     fn new(device: &Arc<Device>, compare: Option<vk::CompareOp>, levels: Option<f32>) -> Result<Sampler, VulkanError> {
-        let edge = vk::SamplerAddressMode::CLAMP_TO_EDGE;
+        Sampler::made(device, compare, levels, vk::SamplerAddressMode::CLAMP_TO_EDGE)
+    }
+
+    fn made(device: &Arc<Device>, compare: Option<vk::CompareOp>, levels: Option<f32>, edge: vk::SamplerAddressMode) -> Result<Sampler, VulkanError> {
         let info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
             .min_filter(vk::Filter::LINEAR)

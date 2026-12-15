@@ -137,6 +137,9 @@ data class ImmersiveMapRenderedFrame(
  * [onPinTap] is called for a tap on one. [camera] moves the camera from
  * the app's code, flights among its moves, and hears where it stands.
  * [selection] is what the map has selected: a tap on a pin selects it.
+ * [sceneModels] are the 3D models the map shows, changed through their
+ * controller ([ImmersiveMapSceneModelsController]), and [onSceneModelTap]
+ * is called for a tap on one.
  *
  * [cameraPosition] is where the camera stands when the map appears, and
  * null starts it where the style file's map starts. [cameraControls]
@@ -176,6 +179,8 @@ fun ImmersiveMap(
     tourVideoRecorder: ImmersiveMapTourVideoRecorder? = null,
     layers: ImmersiveMapLayersController? = null,
     onLayerTap: ((ImmersiveMapLayerTapEvent) -> Unit)? = null,
+    sceneModels: ImmersiveMapSceneModelsController? = null,
+    onSceneModelTap: ((ImmersiveMapSceneModelTapEvent) -> Unit)? = null,
     onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
@@ -217,6 +222,8 @@ fun ImmersiveMap(
                 view.annotations = annotations?.coordinates
                 view.onPinTap = onPinTap
                 view.pins = pins
+                view.onSceneModelTap = onSceneModelTap
+                view.sceneModels = sceneModels
                 view.cameraController = camera
                 view.selection = selection
                 view.tileGrid = tileGrid
@@ -235,6 +242,8 @@ fun ImmersiveMap(
                 view.layers = null
                 view.onLayerTap = null
                 view.pins = null
+                view.sceneModels = null
+                view.onSceneModelTap = null
                 view.annotations = null
                 view.onFrame = null
                 view.onFrameRendered = null
@@ -275,9 +284,11 @@ fun ImmersiveMap(
     tourVideoRecorder: ImmersiveMapTourVideoRecorder? = null,
     layers: ImmersiveMapLayersController? = null,
     onLayerTap: ((ImmersiveMapLayerTapEvent) -> Unit)? = null,
+    sceneModels: ImmersiveMapSceneModelsController? = null,
+    onSceneModelTap: ((ImmersiveMapSceneModelTapEvent) -> Unit)? = null,
     onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) = ImmersiveMap(
     remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, camera, selection,
-    cameraPosition, cameraControls, cameraControlsMaximumPitch, annotations, tileGrid, tourVideoRecorder, layers, onLayerTap, onFrameRendered, onFrame,
+    cameraPosition, cameraControls, cameraControlsMaximumPitch, annotations, tileGrid, tourVideoRecorder, layers, onLayerTap, sceneModels, onSceneModelTap, onFrameRendered, onFrame,
 )
