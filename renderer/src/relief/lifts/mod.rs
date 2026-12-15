@@ -1,0 +1,14 @@
+// Copyright (c) 2025-2026 Artem Bobkin.
+// SPDX-License-Identifier: MIT
+
+//! What rises with the ground (the web's `tile/relief/lifts/`): the heights
+//! a ground tile rises by (`ground_relief`), the lift of one tile's ground
+//! under a point (`ground_relief_tile_lift`) and the datum the camera's
+//! point sets (`ground_relief_camera_lift`).
+
+pub mod ground_relief;
+pub mod ground_relief_camera_lift;
+pub mod ground_relief_tile_lift;
+
+pub use ground_relief::{GroundRelief, GroundReliefPlacement};
+pub use ground_relief_tile_lift::GroundReliefTileLift;

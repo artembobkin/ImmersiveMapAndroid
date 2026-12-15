@@ -5,12 +5,17 @@
 //! out as the web's `tile/relief/` is, with its names in snake case. The
 //! terrain tiles, their loads and their memory are the `store`'s, what a
 //! frame asks the store for is the `demand`'s, and the settings they are
-//! made by are in `settings`. The store reaches the GPU through
+//! made by are in `settings`. The relief as one frame draws it is the
+//! `frame`'s, what rises with the ground the `lifts`', and
+//! `ground_relief_runtime` drives them in the frame's order. The store reaches the GPU through
 //! `store::GroundReliefTextures` alone, and the terrain through
 //! `store::GroundReliefTerrainSource`, which the map's tile workers serve
 //! (`store::GroundReliefURLTerrainSource`).
 
 pub mod demand;
+pub mod frame;
+pub mod ground_relief_runtime;
+pub mod lifts;
 pub mod settings;
 pub mod store;
 #[cfg(test)]
