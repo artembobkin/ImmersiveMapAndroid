@@ -145,6 +145,14 @@ data class ImmersiveMapCameraSnapshot(
     /** Whether the map under the camera is the globe, and not the flat map. */
     val isSphericalSurfaceActive: Boolean,
     /**
+     * The zoom the map is planned by: the zoom of the tiles, the rings and
+     * the relief's thresholds. It moves only with a zoom set on purpose, a
+     * gesture or a position, while the position's zoom, the camera's own,
+     * also follows the ground relief under the point the camera looks at
+     * through a drag. Equal to it off the relief.
+     */
+    val planningZoom: Double,
+    /**
      * How many metres of ground one dp of the map's view spans at the
      * point the camera looks at, on the globe and on the flat map alike.
      * Null while the view has no size.

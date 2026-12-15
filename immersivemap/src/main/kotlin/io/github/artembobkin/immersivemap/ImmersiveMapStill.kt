@@ -286,7 +286,7 @@ class ImmersiveMapStillRecorder(context: Context) {
     }
 
     /**
-     * Draws until the scene has stopped changing: no tile or model on its way and
+     * Draws until the scene has stopped changing: no tile, terrain tile or model on its way and
      * no fade, rise or move going on. The scene's time goes on by a step
      * with every pass, so the fades end in a handful of frames.
      */
@@ -298,7 +298,7 @@ class ImmersiveMapStillRecorder(context: Context) {
             engine.setFrameTime(passes * SCENE_TIME_STEP)
             if (engine.render() < 0) throw ImmersiveMapStillCaptureException.RenderFrameFailure()
             passes += 1
-            val waits = engine.pendingTileCount() > 0u || engine.pendingLayerMeshes() > 0u || engine.pendingModelCount() > 0u
+            val waits = engine.pendingTileCount() > 0u || engine.pendingTerrainTileCount() > 0u || engine.pendingLayerMeshes() > 0u || engine.pendingModelCount() > 0u
             if (!waits && !engine.isFading()) return
             if (passes >= MINIMUM_SETTLE_PASSES && started.elapsedNow() >= timeout) return
             if (passes >= MAXIMUM_SETTLE_PASSES) return

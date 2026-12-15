@@ -443,6 +443,101 @@ class ImmersiveMapSettings private constructor(
     /** The flattening from the tileset's deepest zoom again, as the engine's style files have it. */
     fun groundFlatteningFromDeepestZoom() = changed("tiles.groundFlattening.fromTileZoom" to NULL)
 
+    /**
+     * The flattened ground raised by the terrain of [terrain], with the
+     * values of the relief set in place. Off in the engine's style files:
+     * `isEnabled = true` raises the ground on Mapterhorn's open terrain
+     * unless the settings name another. [exaggeration] scales the heights.
+     * The relief rises out of the plane as the zoom crosses [appearZoom]
+     * and collapses back past [collapseZoom], over [transitionSeconds]
+     * (0 switches at once). Where the source has no terrain tile at the
+     * zoom the near ring reads (Mapterhorn past zoom 12, without a
+     * country's lidar) the relief collapses as it does past
+     * [collapseZoom], unless [collapsesWhereTerrainIsMissing] is false.
+     * [cameraTerrainZoom] is the zoom of the terrain the camera flies
+     * over and is kept on, [displacementMaximumZoom] the finest terrain
+     * the ground's vertices rise by (a finer one only shades the slopes).
+     * [maximumConcurrentLoads] terrain tiles load at once, the frame's
+     * nearest first, at least one, and [releasedCacheBytes] of the
+     * terrain the frame stops reading is kept for a zoom or a pan back,
+     * 50 MB in the engine's style files. [cameraClearanceMetres] is the
+     * height the camera keeps over a ridge between it and the point it
+     * looks at, 0 in the engine's style files. The mountains cast their
+     * shadows ([shadows]) unless [castsShadows] is false. Null leaves a
+     * value as it is:
+     *
+     *     settings
+     *         .groundFlattening(grid = 64)
+     *         .groundRelief(isEnabled = true, exaggeration = 2f, appearZoom = 11.0, cameraTerrainZoom = 12)
+     *
+     * The relief is as fine as the flattening's grid.
+     */
+    fun groundRelief(
+        isEnabled: Boolean? = null,
+        exaggeration: Float? = null,
+        appearZoom: Double? = null,
+        collapseZoom: Double? = null,
+        collapsesWhereTerrainIsMissing: Boolean? = null,
+        transitionSeconds: Double? = null,
+        cameraTerrainZoom: Int? = null,
+        displacementMaximumZoom: Int? = null,
+        maximumConcurrentLoads: Int? = null,
+        releasedCacheBytes: Long? = null,
+        cameraClearanceMetres: Float? = null,
+        castsShadows: Boolean? = null,
+    ) = changed(
+        "tiles.groundRelief.isEnabled" to isEnabled?.json(),
+        "tiles.groundRelief.exaggeration" to exaggeration?.json(),
+        "tiles.groundRelief.appearZoom" to appearZoom?.json(),
+        "tiles.groundRelief.collapseZoom" to collapseZoom?.json(),
+        "tiles.groundRelief.collapsesWhereTerrainIsMissing" to collapsesWhereTerrainIsMissing?.json(),
+        "tiles.groundRelief.transitionSeconds" to transitionSeconds?.coerceAtLeast(0.0)?.json(),
+        "tiles.groundRelief.cameraTerrainZoom" to cameraTerrainZoom?.coerceAtLeast(0)?.json(),
+        "tiles.groundRelief.displacementMaximumZoom" to displacementMaximumZoom?.coerceAtLeast(0)?.json(),
+        "tiles.groundRelief.maximumConcurrentLoads" to maximumConcurrentLoads?.coerceAtLeast(1)?.json(),
+        "tiles.groundRelief.releasedCacheBytes" to releasedCacheBytes?.coerceAtLeast(0)?.json(),
+        "tiles.groundRelief.cameraClearanceMetres" to cameraClearanceMetres?.json(),
+        "tiles.groundRelief.castsShadows" to castsShadows?.json(),
+    )
+
+    /**
+     * Where the ground relief reads its heights from: terrain tiles at a
+     * URL template, in an encoding, with the credit their license asks
+     * for. Mapterhorn's open terrain in the engine's style files. The
+     * source alone: the relief is turned on and drawn by [groundRelief],
+     * whichever order the two are written in.
+     *
+     *     settings
+     *         .terrain(ImmersiveMapTerrainSource("https://terrain.example.com/{z}/{x}/{y}.png", ImmersiveMapGroundReliefEncoding.MAPBOX, "© Example Terrain"))
+     *         .groundRelief(isEnabled = true)
+     */
+    fun terrain(source: ImmersiveMapTerrainSource) = changed("tiles.groundRelief.source" to source.json())
+
+    /**
+     * How the country around the point the camera looks at is read as
+     * mountains or a plain, the reading `onTerrainSurroundingsChange`
+     * reports ([ImmersiveMapTerrainSurroundings]): the radius of the disc
+     * of terrain read around the point, at least a metre, the spans of its
+     * heights under which it is a plain and from which it is mountains
+     * (the band between them the kind's hysteresis), and how long the
+     * reading takes to go half the way to a new one, in seconds (0 follows
+     * at once). 4000, 150, 600 and 0.5 in the engine's style files. Null
+     * leaves a value as it is:
+     *
+     *     settings.terrainSurroundings(sampleRadiusMetres = 6000f, mountainsAboveMetres = 800f)
+     */
+    fun terrainSurroundings(
+        sampleRadiusMetres: Float? = null,
+        plainBelowMetres: Float? = null,
+        mountainsAboveMetres: Float? = null,
+        smoothingHalfLife: Double? = null,
+    ) = changed(
+        "tiles.groundRelief.surroundings.sampleRadiusMetres" to sampleRadiusMetres?.coerceAtLeast(1f)?.json(),
+        "tiles.groundRelief.surroundings.plainBelowMetres" to plainBelowMetres?.coerceAtLeast(0f)?.json(),
+        "tiles.groundRelief.surroundings.mountainsAboveMetres" to mountainsAboveMetres?.coerceAtLeast(0f)?.json(),
+        "tiles.groundRelief.surroundings.smoothingHalfLife" to smoothingHalfLife?.coerceAtLeast(0.0)?.json(),
+    )
+
     // The credits.
 
     /**
@@ -775,6 +870,63 @@ class ImmersiveMapSettings private constructor(
     )
 
     /**
+     * The air over the mountains, the same values as [groundFog]: the
+     * frame draws the air between the plain's ([groundFog]) and this one by
+     * how mountainous the country around the camera reads
+     * (`onTerrainSurroundingsChange`, tuned with [terrainSurroundings]), so
+     * a pan from a plain into a range fades one air into the other. The
+     * engine's style files have a mountain air. A null leaves a value as
+     * it is:
+     *
+     *     settings.mountainGroundFog(
+     *         densityPerKilometer = ImmersiveMapZoomCurve(7.0 to 0.02, 12.0 to 0.02, 16.0 to 1.4, 22.0 to 6.0, interpolation = ImmersiveMapCurveInterpolation.Geometric),
+     *         baseAltitudeMeters = 1500f,
+     *     )
+     *
+     * With every value given the mountain air is set whole. With some, the
+     * others stay as the style file has them, and nothing changes where
+     * the file has no mountain air ([noMountainGroundFog]).
+     */
+    fun mountainGroundFog(
+        isEnabled: Boolean = true,
+        densityPerKilometer: ImmersiveMapZoomCurve? = null,
+        heightMeters: ImmersiveMapZoomCurve? = null,
+        startDistanceMeters: ImmersiveMapZoomCurve? = null,
+        startSoftnessMeters: ImmersiveMapZoomCurve? = null,
+        color: ImmersiveMapRGBCurve? = null,
+        maximumOpacity: ImmersiveMapZoomCurve? = null,
+        veilsBuildings: Boolean? = null,
+        takesSkyColor: Boolean? = null,
+        heightsFromSeaLevel: Boolean? = null,
+        baseAltitudeMeters: Float? = null,
+    ): ImmersiveMapSettings {
+        val values = listOf(
+            "isEnabled" to isEnabled.json(),
+            "densityPerKilometer" to densityPerKilometer?.json,
+            "heightMeters" to heightMeters?.json,
+            "startDistanceMeters" to startDistanceMeters?.json,
+            "startSoftnessMeters" to startSoftnessMeters?.json,
+            "color" to color?.json,
+            "maximumOpacity" to maximumOpacity?.json,
+            "veilsBuildings" to veilsBuildings?.json(),
+            "takesSkyColor" to takesSkyColor?.json(),
+            "heightsFromSeaLevel" to heightsFromSeaLevel?.json(),
+            "baseAltitudeMeters" to baseAltitudeMeters?.json(),
+        )
+        val parts = MOUNTAIN_FOG_VALUES.map { "scene.mountainGroundFog?.$it" }.toTypedArray()
+        if (values.all { it.second != null }) {
+            // Set whole, the air is not also patched by an earlier modifier's part.
+            val whole = values.joinToString(",", "{", "}") { (name, value) -> "${JSONObject.quote(name)}:$value" }
+            return without(*parts).changed("scene.mountainGroundFog" to whole)
+        }
+        return changed(*values.map { (name, value) -> "scene.mountainGroundFog?.$name" to value }.toTypedArray())
+    }
+
+    /** One air everywhere: the plain's ([groundFog]) over the mountains too. */
+    fun noMountainGroundFog() =
+        changed("scene.mountainGroundFog" to NULL).without(*MOUNTAIN_FOG_VALUES.map { "scene.mountainGroundFog?.$it" }.toTypedArray())
+
+    /**
      * The sun on the globe on or off, the place on the Earth it stands
      * over, how dark the night side is, how soft the line between day and
      * night, and the colour of the night, each by the zoom.
@@ -1101,6 +1253,12 @@ class ImmersiveMapSettings private constructor(
     companion object {
         /** The value of a setting the file states as none. */
         private const val NULL = "null"
+
+        /** The values of a ground fog, as the file names them. */
+        private val MOUNTAIN_FOG_VALUES = listOf(
+            "isEnabled", "densityPerKilometer", "heightMeters", "startDistanceMeters", "startSoftnessMeters", "color",
+            "maximumOpacity", "veilsBuildings", "takesSkyColor", "heightsFromSeaLevel", "baseAltitudeMeters",
+        )
 
         /** The cells a side a flattened tile's grid may have. */
         private val GROUND_GRID_RANGE = 1..256

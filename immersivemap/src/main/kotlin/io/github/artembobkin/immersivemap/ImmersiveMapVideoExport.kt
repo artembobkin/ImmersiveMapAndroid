@@ -418,8 +418,8 @@ class ImmersiveMapTourVideoRecorder {
 
     /**
      * Settles the scene before the first frame: draws frames that are not
-     * kept, the scene's time going on so the fades end, until no tile is
-     * on its way and nothing fades or moves, or the time is up. The
+     * kept, the scene's time going on so the fades end, until no tile,
+     * terrain tile or model is on its way and nothing fades or moves, or the time is up. The
      * scene's time it ended at.
      */
     private suspend fun preroll(engine: ImmersiveMapEngine, timeout: Duration): Double {
@@ -430,7 +430,7 @@ class ImmersiveMapTourVideoRecorder {
             sceneTime += PREROLL_SCENE_STEP
             engine.setFrameTime(sceneTime)
             if (engine.render() < 0) throw ImmersiveMapVideoExportException.RenderFrameFailure()
-            val waits = engine.pendingTileCount() > 0u || engine.pendingModelCount() > 0u
+            val waits = waitsForTiles(engine)
             if (!waits && !engine.isFading()) break
             if (SystemClock.elapsedRealtime() >= deadline) break
             if (waits) delay(TILE_WAIT_MILLIS)
@@ -441,14 +441,23 @@ class ImmersiveMapTourVideoRecorder {
     /** Draws the frame, and again as its tiles land, the scene's time held, until none is on its way or the time is up. */
     private suspend fun renderSettled(engine: ImmersiveMapEngine, timeout: Duration) {
         if (engine.render() < 0) throw ImmersiveMapVideoExportException.RenderFrameFailure()
-        if (engine.pendingTileCount() == 0u && engine.pendingModelCount() == 0u) return
+        if (!waitsForTiles(engine)) return
         val deadline = SystemClock.elapsedRealtime() + timeout.inWholeMilliseconds
-        while ((engine.pendingTileCount() > 0u || engine.pendingModelCount() > 0u) && SystemClock.elapsedRealtime() < deadline) {
+        while (waitsForTiles(engine) && SystemClock.elapsedRealtime() < deadline) {
             checkCancelled()
             delay(TILE_WAIT_MILLIS)
             if (engine.render() < 0) throw ImmersiveMapVideoExportException.RenderFrameFailure()
         }
     }
+
+    /**
+     * Whether a tile of the map, of the relief's terrain or of the models
+     * is still on its way. On the relief a tile is placed with its terrain
+     * or not at all, so a frame taken before the terrain is in has its
+     * ground missing there.
+     */
+    private fun waitsForTiles(engine: ImmersiveMapEngine): Boolean =
+        engine.pendingTileCount() > 0u || engine.pendingTerrainTileCount() > 0u || engine.pendingModelCount() > 0u
 
     /** The annotations' pictures at the video's scale, each with its corner's place from its coordinate. */
     private fun framePictures(annotations: AnnotationPictures, density: Float): List<FramePicture> {

@@ -340,6 +340,28 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      */
     var onSceneModelTap: ((ImmersiveMapSceneModelTapEvent) -> Unit)? = null
 
+    /**
+     * Called on the main thread when the country around the point the
+     * camera looks at changes between mountains and a plain, or in how
+     * mountainous it reads ([ImmersiveMapTerrainSurroundings]): with the
+     * first frame, then with every change, and with null when the map
+     * leaves the terrain (the relief disabled, collapsed by the zoom, or the
+     * globe on screen). For the effects an app turns on in the mountains,
+     * a mountain air for one. The reading is tuned with
+     * [ImmersiveMapSettings.terrainSurroundings]. A listener set anew hears
+     * the reading of the moment with the next frame. Main thread.
+     */
+    @Volatile
+    var onTerrainSurroundingsChange: ((ImmersiveMapTerrainSurroundings?) -> Unit)? = null
+        set(value) {
+            val hearsAnew = field == null && value != null
+            field = value
+            if (hearsAnew) {
+                render.post { engine?.forgetReportedTerrainSurroundings() }
+                requestFrame()
+            }
+        }
+
     /** The 3D models as a feature a tap picks from and the selection holds. A selected model looks as it did. */
     private val modelSelection = object : SelectableMapFeature {
         override fun owns(kind: ImmersiveMapSelection.Kind) = kind == ImmersiveMapSelection.Kind.sceneModel
@@ -556,10 +578,18 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val snapshot = ImmersiveMapCameraSnapshot(
             ImmersiveMapCameraPosition(at[0], at[1], at[2], at[3].toFloat(), at[4].toFloat()),
             now.maximumAbsoluteBearing.toFloat(), now.minimumPitch.toFloat(), now.maximumPitch.toFloat(),
-            now.isSpherical, now.metersPerPoint, now.globeRadiusScale,
+            now.isSpherical, now.planningZoom, now.metersPerPoint, now.globeRadiusScale,
             ImmersiveMapCameraPadding(now.padding[0], now.padding[1], now.padding[2], now.padding[3]),
         )
         main.post { controller.moved(snapshot) }
+    }
+
+    /** Tells the app of a change in the country around the camera, while it listens. Render thread. */
+    private fun reportTerrainSurroundings(engine: ImmersiveMapEngine) {
+        val listener = onTerrainSurroundingsChange ?: return
+        val change = engine.takeTerrainSurroundingsChange() ?: return
+        val surroundings = change.surroundings?.let(::ImmersiveMapTerrainSurroundings)
+        main.post { listener(surroundings) }
     }
 
     /** Puts the camera at a position at once: a flight ends unlanded. */
@@ -893,13 +923,17 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             onFrameRendered?.let { listener ->
                 // The frame shows at the refresh after the one that called for it.
                 val refresh = (NANOS_PER_SECOND / (display?.refreshRate?.takeIf { it > 0f } ?: DEFAULT_REFRESH_RATE)).toLong()
-                val frame = ImmersiveMapRenderedFrame(frameIndex, (System.nanoTime() - woke).nanoseconds, frameTimeNanos + refresh, tiles.coerceAtLeast(0), engine.pendingTileCount().toInt())
+                val frame = ImmersiveMapRenderedFrame(
+                    frameIndex, (System.nanoTime() - woke).nanoseconds, frameTimeNanos + refresh, tiles.coerceAtLeast(0),
+                    engine.pendingTileCount().toInt(), engine.pendingTerrainTileCount().toInt(),
+                )
                 main.post { listener(frame) }
             }
             frameIndex += 1
             if (reportsDebug) reportDebug(engine, woke, frameTimeNanos)
             reportCamera(engine)
             reportAnnotations(engine)
+            reportTerrainSurroundings(engine)
             // A map with no models of the app's has no flight of one to hear the end of.
             shownModels?.let { models ->
                 val ends = engine.sceneModelFlightEnds()

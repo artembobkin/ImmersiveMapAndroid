@@ -61,6 +61,7 @@ import io.github.artembobkin.immersivemap.ImmersiveMapCameraPosition
 import io.github.artembobkin.immersivemap.ImmersiveMapGeoPath
 import io.github.artembobkin.immersivemap.ImmersiveMapLayer
 import io.github.artembobkin.immersivemap.ImmersiveMapLayersController
+import io.github.artembobkin.immersivemap.ImmersiveMapTerrainSurroundings
 import io.github.artembobkin.immersivemap.ImmersiveMapNotices
 import io.github.artembobkin.immersivemap.ImmersiveMapPathAnimationCurve
 import io.github.artembobkin.immersivemap.ImmersiveMapPin
@@ -142,6 +143,9 @@ class MainActivity : ComponentActivity() {
             val layers = remember { ImmersiveMapLayersController().apply { register("moscow", DEMO_SHAPES, identity = "1") } }
             var layered by remember { mutableStateOf(false) }
             var tappedShape by remember { mutableStateOf<Long?>(null) }
+            // The ground relief on the style file's own terrain, and what the country around the camera reads as.
+            var relief by remember { mutableStateOf(false) }
+            var surroundings by remember { mutableStateOf<ImmersiveMapTerrainSurroundings?>(null) }
             selection.onMapBackgroundTap = { x, y ->
                 val coordinate = camera.coordinateAt(x, y)
                 if (pinned && coordinate != null) pins.add(ImmersiveMapPin(1000L + dropped, coordinate, numberPicture(++dropped)))
@@ -150,8 +154,9 @@ class MainActivity : ComponentActivity() {
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF2B1055), Color(0xFFD76D77))))) {
                 // The map is drawn by a style file, the day's or the night's the library ships,
                 // with what the buttons set over it.
-                val settings = remember(debug, night, smooth, clearSpace, fxaa) {
+                val settings = remember(debug, night, smooth, clearSpace, fxaa, relief) {
                     ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).debugPanel(debug).msaa(smooth).fxaa(fxaa).transparentSpace(clearSpace)
+                        .groundRelief(isEnabled = relief)
                         // The grid, when it is on, is the tiles of one zoom.
                         .tileGridSettings(zoomRange = 14..14)
                 }
@@ -169,7 +174,7 @@ class MainActivity : ComponentActivity() {
                 }
                 // A tap on a pin selects it, and one on the bare map lets it go and, with the pins on, drops a pin there.
                 // Off the screen and back: the map that left is taken over warm (`viewReuse`).
-                if (mounted) ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, layers = layers, onLayerTap = { tappedShape = it.shapeId }, sceneModels = models, onSceneModelTap = { tap -> models.setOrientation(tap.model.id, headingDegrees = tap.model.headingDegrees + 90.0) }, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
+                if (mounted) ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, layers = layers, onLayerTap = { tappedShape = it.shapeId }, sceneModels = models, onSceneModelTap = { tap -> models.setOrientation(tap.model.id, headingDegrees = tap.model.headingDegrees + 90.0) }, onTerrainSurroundingsChange = { surroundings = it }, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)
@@ -291,6 +296,11 @@ class MainActivity : ComponentActivity() {
                             layers.clear()
                         }
                     }) { Text(if (!layered) "Layers" else tappedShape?.let { "No layers (shape $it)" } ?: "No layers") }
+                    FilledTonalButton(onClick = {
+                        relief = !relief
+                        // The Matterhorn from the Zermatt side, its camera looking southwest at the peak.
+                        if (relief) camera.fly(ImmersiveMapCameraPosition(45.976, 7.658, zoom = 12.5, bearing = 2.4f, pitch = 1.1f), options = ImmersiveMapCameraFlightOptions(4.seconds, altitudeStyle = ImmersiveMapCameraFlightAltitudeStyle.OVERVIEW_FIRST))
+                    }) { Text(if (!relief) "Terrain" else surroundings?.let { "No terrain (${it.kind.name.lowercase()})" } ?: "No terrain") }
                     FilledTonalButton(onClick = { clearSpace = !clearSpace }) { Text(if (clearSpace) "Space" else "Clear space") }
                     FilledTonalButton(onClick = { fxaa = !fxaa }) { Text(if (fxaa) "No FXAA" else "FXAA") }
                     FilledTonalButton(onClick = { notices = true }) { Text("Notices") }

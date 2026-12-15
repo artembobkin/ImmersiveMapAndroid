@@ -88,7 +88,7 @@ internal fun BoxScope.ImmersiveMapCameraControlsOverlay(controller: ImmersiveMap
         onDispose { controller.controlsListener = null }
     }
     // Before the map's first frame the camera is taken as free to turn, and to tilt as far as the app said.
-    val heard = live ?: ImmersiveMapCameraSnapshot(ImmersiveMapCameraPosition(0.0, 0.0, 0.0), PI.toFloat(), 0f, maximumPitch ?: 0f, false, null, 0.0)
+    val heard = live ?: ImmersiveMapCameraSnapshot(ImmersiveMapCameraPosition(0.0, 0.0, 0.0), PI.toFloat(), 0f, maximumPitch ?: 0f, false, 0.0, null, 0.0)
     val ceiling = maximumPitch?.coerceIn(heard.minimumPitch, heard.maximumPitch) ?: heard.maximumPitch
     val snapshot = heard.copy(maximumPitch = ceiling)
     ImmersiveMapCameraControlPanel(

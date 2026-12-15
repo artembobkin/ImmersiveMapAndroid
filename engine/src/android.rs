@@ -448,6 +448,8 @@ pub struct CameraSnapshot {
     pub minimum_pitch: f64,
     pub maximum_pitch: f64,
     pub is_spherical: bool,
+    /// The zoom the map is planned by: the tiles', the rings' and the relief's thresholds'.
+    pub planning_zoom: f64,
     /// Metres of ground a point of the view spans at the point the camera looks at.
     pub meters_per_point: Option<f64>,
     /// The globe's size on the screen, which the scale of the ground goes by.
@@ -1191,6 +1193,7 @@ impl ImmersiveMapEngine {
             minimum_pitch: snapshot.minimum_pitch,
             maximum_pitch: snapshot.maximum_pitch,
             is_spherical: snapshot.is_spherical,
+            planning_zoom: self.engine().planning_zoom(),
             meters_per_point: snapshot.meters_per_point,
             globe_radius_scale: snapshot.globe_radius_scale,
             padding: vec![snapshot.padding.top, snapshot.padding.left, snapshot.padding.bottom, snapshot.padding.right],

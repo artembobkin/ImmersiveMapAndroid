@@ -105,6 +105,9 @@ fun rememberImmersiveMapState(): ImmersiveMapState = remember { ImmersiveMapStat
  * render thread's time from the frame's wakeup to that hand-over.
  * [visibleTileCount] is the tiles the frame draws, zero before the first
  * are asked for, and [pendingTileCount] those asked for and not in yet.
+ * [pendingTerrainTileCount] is the terrain tiles the frame wants that have
+ * not arrived: on the relief a tile is placed with its terrain or not at
+ * all, so the ground is empty where terrain waits.
  */
 data class ImmersiveMapRenderedFrame(
     /** Counts the frames drawn since the map's view was made. */
@@ -113,9 +116,10 @@ data class ImmersiveMapRenderedFrame(
     val targetPresentationNanos: Long,
     val visibleTileCount: Int,
     val pendingTileCount: Int,
+    val pendingTerrainTileCount: Int = 0,
 ) {
-    /** Whether anything the frame wants is still on its way. A frame with no tiles yet is not a drawn map either: check [visibleTileCount] too. */
-    val hasPendingWork: Boolean get() = pendingTileCount > 0
+    /** Whether anything the frame wants is still on its way, map tiles or terrain. A frame with no tiles yet is not a drawn map either: check [visibleTileCount] too. */
+    val hasPendingWork: Boolean get() = pendingTileCount > 0 || pendingTerrainTileCount > 0
 }
 
 /**
@@ -139,7 +143,10 @@ data class ImmersiveMapRenderedFrame(
  * [selection] is what the map has selected: a tap on a pin selects it.
  * [sceneModels] are the 3D models the map shows, changed through their
  * controller ([ImmersiveMapSceneModelsController]), and [onSceneModelTap]
- * is called for a tap on one.
+ * is called for a tap on one. [onTerrainSurroundingsChange] is called when
+ * the country around the point the camera looks at changes between
+ * mountains and a plain, or in how mountainous it reads
+ * ([ImmersiveMapView.onTerrainSurroundingsChange]).
  *
  * [cameraPosition] is where the camera stands when the map appears, and
  * null starts it where the style file's map starts. [cameraControls]
@@ -181,6 +188,7 @@ fun ImmersiveMap(
     onLayerTap: ((ImmersiveMapLayerTapEvent) -> Unit)? = null,
     sceneModels: ImmersiveMapSceneModelsController? = null,
     onSceneModelTap: ((ImmersiveMapSceneModelTapEvent) -> Unit)? = null,
+    onTerrainSurroundingsChange: ((ImmersiveMapTerrainSurroundings?) -> Unit)? = null,
     onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
@@ -223,6 +231,7 @@ fun ImmersiveMap(
                 view.onPinTap = onPinTap
                 view.pins = pins
                 view.onSceneModelTap = onSceneModelTap
+                view.onTerrainSurroundingsChange = onTerrainSurroundingsChange
                 view.sceneModels = sceneModels
                 view.cameraController = camera
                 view.selection = selection
@@ -244,6 +253,7 @@ fun ImmersiveMap(
                 view.pins = null
                 view.sceneModels = null
                 view.onSceneModelTap = null
+                view.onTerrainSurroundingsChange = null
                 view.annotations = null
                 view.onFrame = null
                 view.onFrameRendered = null
@@ -286,9 +296,10 @@ fun ImmersiveMap(
     onLayerTap: ((ImmersiveMapLayerTapEvent) -> Unit)? = null,
     sceneModels: ImmersiveMapSceneModelsController? = null,
     onSceneModelTap: ((ImmersiveMapSceneModelTapEvent) -> Unit)? = null,
+    onTerrainSurroundingsChange: ((ImmersiveMapTerrainSurroundings?) -> Unit)? = null,
     onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) = ImmersiveMap(
     remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, camera, selection,
-    cameraPosition, cameraControls, cameraControlsMaximumPitch, annotations, tileGrid, tourVideoRecorder, layers, onLayerTap, sceneModels, onSceneModelTap, onFrameRendered, onFrame,
+    cameraPosition, cameraControls, cameraControlsMaximumPitch, annotations, tileGrid, tourVideoRecorder, layers, onLayerTap, sceneModels, onSceneModelTap, onTerrainSurroundingsChange, onFrameRendered, onFrame,
 )
