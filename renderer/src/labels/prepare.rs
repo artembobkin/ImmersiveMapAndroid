@@ -24,12 +24,13 @@
 
 use map_camera::CameraState;
 use map_frame::collisions::{LabelCollisionSolver, ROAD_ITEM_STRIDE};
-use map_frame::road_labels::{self, GLYPH_FLOATS, RoadBoxes, RoadLabelFrame, RoadLabelScratch};
+use map_frame::road_labels::{self, GLYPH_FLOATS, PointLifts, RoadBoxes, RoadLabelFrame, RoadLabelScratch};
 use map_geo::{FlatRenderState, GlobeUniform};
 
 use super::cache::{BaseLabelCache, LabelSource, record, same_sources};
 use super::road::{self, RoadLabelCache};
-use super::projection::{GlobeLabelFrame, LabelProjectionFrame, LabelProjectionOutputs, project_flat_labels, project_globe_labels};
+use super::projection::{GlobeLabelFrame, LabelGround, LabelProjectionFrame, LabelProjectionOutputs, project_flat_labels, project_globe_labels};
+use crate::relief::lifts::GroundHeights;
 use crate::globe::GlobeFrameConstants;
 use super::visibility::{self, ACTIVE_ALPHA_THRESHOLD, DEFAULT_DISTANCE_RULES, LabelFrameColumns, LocalDetailReach};
 use super::working_set::{BaseLabelFadeState, LabelActiveSpans};
@@ -82,6 +83,21 @@ pub struct LabelFrameInput<'a> {
     /// How far the buildings over each point have risen: the labels on the
     /// roofs stand on them (`BuildingRiseCoverage`).
     pub building_rise: &'a crate::tiles::buildings::BuildingRiseCoverage,
+    /// The ground relief of a map with it on (`ground` reads it while the
+    /// flat map is on it): the anchors and the road paths ride the ground of their tile.
+    pub ground: Option<&'a GroundHeights>,
+}
+
+impl LabelFrameInput<'_> {
+    /// The ground relief while the flat map is on it.
+    fn ground(&self) -> Option<&GroundHeights> {
+        self.ground.filter(|ground| self.flat && ground.is_active())
+    }
+
+    /// The grid a road name's path of a tile of `tile_zoom` is cut at, `None` without the relief.
+    fn path_step(&self, tile_zoom: i32) -> Option<f64> {
+        self.ground?.path_step(tile_zoom)
+    }
 }
 
 /// Floats per road glyph record (`RoadGlyphRecord` in `label-text.wgsl`):
@@ -93,7 +109,7 @@ pub const ROAD_GLYPH_FLOATS: usize = 8;
 const ROAD_PRIORITY_BASE: i32 = 1_000_000_000;
 
 /// Everything the projection is a function of.
-type CameraFingerprint = [f64; 14];
+type CameraFingerprint = [f64; 15];
 
 fn camera_fingerprint(frame: &LabelFrameInput) -> CameraFingerprint {
     let state = &frame.camera_state;
@@ -114,6 +130,8 @@ fn camera_fingerprint(frame: &LabelFrameInput) -> CameraFingerprint {
         // The labels on the roofs rise with the buildings.
         frame.building_rise.signature(),
         frame.flat_render_state.render_map_size,
+        // The labels on the relief are placed again when its terrain, its datum or its rise changes.
+        frame.ground().map_or(0.0, |ground| (ground.signature() >> 12) as f64),
     ]
 }
 
@@ -153,6 +171,8 @@ pub struct BaseLabelPrepare {
     local_suppressed: Vec<u8>,
     screen_visible: Vec<u8>,
     anchors: Vec<[f32; 3]>,
+    on_roofs: Vec<u8>,
+    behind_terrain: Vec<u8>,
     perspective_scales: Vec<f32>,
     centers: Vec<f32>,
     half_sizes_px: Vec<f32>,
@@ -191,6 +211,8 @@ impl BaseLabelPrepare {
             local_suppressed: Default::default(),
             screen_visible: Default::default(),
             anchors: Default::default(),
+            on_roofs: Default::default(),
+            behind_terrain: Default::default(),
             perspective_scales: Default::default(),
             centers: Default::default(),
             half_sizes_px: Default::default(),
@@ -237,6 +259,16 @@ impl BaseLabelPrepare {
         &self.anchors
     }
 
+    /// 1 where a label stands on a roof, index-aligned with the set.
+    pub fn on_roofs(&self) -> &[u8] {
+        &self.on_roofs
+    }
+
+    /// 1 where the raised ground hides a label from the eye, index-aligned with the set.
+    pub fn behind_terrain(&self) -> &[u8] {
+        &self.behind_terrain
+    }
+
     /// The labels' fades, index-aligned with the set.
     pub fn alphas(&self) -> &[f32] {
         &self.fade.current_alphas
@@ -264,6 +296,8 @@ impl BaseLabelPrepare {
             self.local_suppressed = vec![0; count];
             self.screen_visible = vec![0; count];
             self.anchors = vec![[0.0; 3]; count];
+            self.on_roofs = vec![0; count];
+            self.behind_terrain = vec![0; count];
             self.perspective_scales = vec![1.0; count];
             self.centers = vec![0.0; count * 2];
             self.half_sizes_px = vec![0.0; count * 2];
@@ -272,7 +306,7 @@ impl BaseLabelPrepare {
             self.collision_visible = vec![0; count];
             self.target_visible = vec![0; count];
             self.solved_pixels_per_point = 0.0;
-            let road_change = self.road.synchronize(if self.settings.road_names { frame.sources } else { &[] });
+            let road_change = self.road.synchronize(if self.settings.road_names { frame.sources } else { &[] }, |zoom| frame.path_step(zoom));
             self.road_fade.rebind(&road_change, frame.time_seconds);
             self.road_collision_visible = vec![0; road_change.count];
             self.road_target_visible = vec![0; road_change.count];
@@ -342,7 +376,13 @@ impl BaseLabelPrepare {
                 record.placement.hide_all();
                 continue;
             }
-            road_labels::place(&record.geometry, origin, &projection, maximum_depth, None, &mut self.road_scratch, &mut record.placement);
+            // The names ride the ground relief of their tile, where its terrain is in: the terrain's metres under the points kept on the record.
+            let lift = frame.ground().and_then(|ground| ground.tile_lift(t, record.owner.wrap));
+            if let Some(lift) = &lift {
+                record.update_relief_metres(lift);
+            }
+            let lifts = lift.map(|lift| PointLifts { metres: &record.relief_metres, datum_metres: lift.datum_metres(), units_per_metre: lift.rise_per_metre() });
+            road_labels::place(&record.geometry, origin, &projection, maximum_depth, lifts, &mut self.road_scratch, &mut record.placement);
         }
     }
 
@@ -450,9 +490,10 @@ impl BaseLabelPrepare {
             minimum_perspective_scale: self.settings.perspective_minimum_scale.clamp(0.0, 1.0),
             maximum_distance_scale: distance_scale,
         };
-        let mut out = LabelProjectionOutputs { horizon_visible: &mut self.horizon_visible, perspective_scales: &mut self.perspective_scales, anchors: &mut self.anchors };
+        let mut out = LabelProjectionOutputs { horizon_visible: &mut self.horizon_visible, perspective_scales: &mut self.perspective_scales, anchors: &mut self.anchors, on_roofs: &mut self.on_roofs, behind_terrain: &mut self.behind_terrain };
         if frame.flat {
-            project_flat_labels(&mut self.cache, &projection, &frame.flat_render_state, frame.building_rise, spans, &mut out);
+            let ground = frame.ground().map(|heights| LabelGround { heights, eye: frame.eye });
+            project_flat_labels(&mut self.cache, &projection, &frame.flat_render_state, frame.building_rise, ground.as_ref(), spans, &mut out);
         } else {
             // The sphere's frame constants; its world matrix does not depend on the camera.
             let constants = GlobeFrameConstants::new(&frame.globe, &map_geo::matrix::IDENTITY);

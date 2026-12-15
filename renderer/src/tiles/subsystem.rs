@@ -60,6 +60,7 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use map_frame::planner::{self, NoRelief, Placement, PlannerInput, Rules, Slot, T};
+use map_frame::view::View;
 
 use super::relief::{self, LiftKey, ReliefPasses, TileRelief};
 use crate::relief::frame::ground_relief_gpu::ReliefBinding;
@@ -339,6 +340,8 @@ struct CasterSource {
     by_quarters: bool,
     /// Its buildings' lifts on the relief, `None` on the plane.
     lifts: Option<LiftKey>,
+    /// The lowest and the highest its buildings stand to, in world units.
+    heights: [f64; 2],
 }
 
 /// One tile's buildings into a window of the light: the tile, its quarters, its record and its lifts.
@@ -411,6 +414,8 @@ pub struct FlatTilesSubsystem {
     label_sources: Option<SharedLabelSources>,
     /// Where the frame's building rise goes for the labels on the roofs.
     building_rise: Option<buildings::SharedBuildingRise>,
+    /// The frame's relief as what is placed on the ground reads it, filled while the relief is on.
+    ground: crate::relief::lifts::SharedGroundHeights,
     /// The atlas of the system's glyphs, when the text is set with the host's fonts.
     pipelines: FlatTilePipelines,
     loader: TileLoader,
@@ -816,6 +821,7 @@ impl FlatTilesSubsystem {
             device: device.clone(),
             label_sources: None,
             building_rise: None,
+            ground: Default::default(),
             pipelines,
             loader,
             resident: HashMap::new(),
@@ -979,6 +985,21 @@ impl FlatTilesSubsystem {
         self.relief.is_some()
     }
 
+    /// The relief the frame draws by, settled once its coverage is
+    /// resolved and before anything of the frame is drawn
+    /// (`TileRelief::settle_frame`), and shared with what is placed on the ground.
+    pub fn settle_relief(&mut self, view: &View<'_>, planning_zoom: f64) {
+        let Some(relief) = &mut self.relief else { return };
+        let on_plane = view.presentation.surface_mode == SurfaceMode::Flat;
+        relief.settle_frame(view, on_plane, planning_zoom);
+        relief.share_heights(&mut self.ground.lock().expect("the ground heights"), view.target_zoom, view.presentation.flat);
+    }
+
+    /// The table the frame's relief is shared into, `None` without the relief.
+    pub fn ground_heights(&self) -> Option<&crate::relief::lifts::SharedGroundHeights> {
+        self.relief.as_ref().map(|_| &self.ground)
+    }
+
     /// The ground relief of `settings` from now on: made when it is turned
     /// on, let go when it is turned off, changed in place else. Turning it
     /// on or off parses the tiles again, as `set_style` does.
@@ -991,6 +1012,8 @@ impl FlatTilesSubsystem {
             }
             (_, false) => self.relief = None,
         }
+        // A new relief's store counts its versions afresh: its terrain is taken anew.
+        self.ground.lock().expect("the ground heights").release();
         let ground_relief_tile_zoom = crate::relief::settings::ground_relief_parse_tile_zoom(&settings.ground_relief);
         let parse = ParseSettings { ground_relief_tile_zoom, ..self.loader.parse_settings() };
         self.set_parse_settings(parse);
@@ -1568,11 +1591,13 @@ impl FlatTilesSubsystem {
                 coverage.add(placement.tile, placement.quarters, self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds));
             }
             let [ox, oy, size] = flat.tile_origin_and_size(placement.tile.x, placement.tile.y, placement.tile.z, placement.wrap);
-            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, ceiling, placement.quarters, extruded.by_quarters());
+            // On the relief the buildings stand between their lowest and their highest lift.
+            let heights = lifts.and_then(|key| self.relief.as_ref()?.lift_span(&key)).map_or([0.0, ceiling], |[low, high]| [low.min(0.0), high.max(0.0) + ceiling]);
+            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, heights, placement.quarters, extruded.by_quarters());
             // Kept off zero while the tile draws: the roofs' normals come out of the scaled matrix.
             let height_scale = self.rise.height_scale(&buildings::square(placement.tile, placement.wrap), context.time_seconds).max(0.001);
             // Out of view it may still cast into it.
-            self.caster_sources.push(CasterSource { tile: key(placement.tile), square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, quarters: placement.quarters, by_quarters: extruded.by_quarters(), lifts });
+            self.caster_sources.push(CasterSource { tile: key(placement.tile), square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, quarters: placement.quarters, by_quarters: extruded.by_quarters(), lifts, heights });
             if quarters == 0 {
                 continue;
             }
@@ -1638,7 +1663,7 @@ impl FlatTilesSubsystem {
                 continue;
             };
             let [ox, oy, size] = flat.tile_origin_and_size(placement.tile.x, placement.tile.y, placement.tile.z, placement.wrap);
-            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, ceiling, placement.quarters, trees.quarter_starts.len() == buildings::QUARTER_COUNT + 1);
+            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, [0.0, ceiling], placement.quarters, trees.quarter_starts.len() == buildings::QUARTER_COUNT + 1);
             if quarters == 0 {
                 continue;
             }
@@ -1727,7 +1752,6 @@ impl FlatTilesSubsystem {
         self.caster_passes = [None; 2];
         let Some(shadows) = context.shadows else { return };
         let flat = &context.view.presentation.flat;
-        let ceiling = buildings::standing_ceiling(flat.render_map_size);
         // What the terrain casts from, and what the buildings' lifts stand them at.
         let on_terrain = self.relief.as_ref().filter(|tiles| tiles.is_active());
         let relief_signature = on_terrain.map(|tiles| (tiles.shadow_signature(), tiles.lift_signature()));
@@ -1738,7 +1762,7 @@ impl FlatTilesSubsystem {
             for source in &self.caster_sources {
                 let [ox, oy, size] = source.square;
                 // What lies outside the window's square in the light's view casts outside it too.
-                let quarters = buildings::visible_quarters(&window.light_projection_view, ox, oy, size, ceiling, source.quarters, source.by_quarters);
+                let quarters = buildings::visible_quarters(&window.light_projection_view, ox, oy, size, source.heights, source.quarters, source.by_quarters);
                 if quarters == 0 {
                     continue;
                 }
@@ -2240,10 +2264,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         let view = context.view;
         let far_targets = view.content.targets.iter().filter(|target| target.raster_size.is_some()).count();
         let on_plane = view.presentation.surface_mode == SurfaceMode::Flat;
-        // The relief the frame draws by, settled once its coverage is resolved.
-        if let Some(relief) = &mut self.relief {
-            relief.settle_frame(view, on_plane, context.planning_zoom);
-        }
+        // The relief the frame draws by was settled before the frame's drawing began (`settle_relief`).
         let on_terrain = on_plane && self.relief.as_ref().is_some_and(TileRelief::is_active);
         let pictured = self.pictures_far_rings;
         let targets: Vec<(Slot, Rules)> = view
@@ -2272,6 +2293,9 @@ impl RenderSubsystem for FlatTilesSubsystem {
         let now = self.now();
         if let Some(relief) = &mut self.relief {
             relief.request(on_plane, view, &targets, &placements, now);
+        }
+        if self.relief.is_some() {
+            self.ground.lock().expect("the ground heights").set_displacements(&placements);
         }
         if flat && self.resident.get(&key(HORIZON_BACKDROP_TILE)).is_some_and(|resident| resident.gpu.is_some()) {
             placements.extend(horizon_backdrops(&targets).into_iter().map(|backdrop| Placement { rules: Rules { raster: if pictured { backdrop.rules.raster } else { -1 }, ..backdrop.rules }, ..backdrop }));

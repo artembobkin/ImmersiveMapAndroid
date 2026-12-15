@@ -26,6 +26,8 @@ use super::GroundRelief;
 /// terrain they were read from, and what the GPU reads of them.
 pub struct BuildingLifts<G> {
     pub metres: Vec<f32>,
+    /// The lowest and the highest of them.
+    pub range: [f32; 2],
     terrain_id: u64,
     revision: u64,
     pub gpu: G,
@@ -69,7 +71,8 @@ impl<K: Hash + Eq + Copy, G> BuildingReliefLifts<K, G> {
                 self.by_tile.remove(&tile);
                 return None;
             };
-            self.by_tile.insert(tile, BuildingLifts { metres, terrain_id, revision, gpu, used: false });
+            let range = metres.iter().fold([f32::INFINITY, f32::NEG_INFINITY], |[low, high], &value| [low.min(value), high.max(value)]);
+            self.by_tile.insert(tile, BuildingLifts { metres, range, terrain_id, revision, gpu, used: false });
         }
         let lifts = self.by_tile.get_mut(&tile)?;
         lifts.used = true;

@@ -340,6 +340,8 @@ pub struct FrameStats {
     pub surface_names_shown: usize,
     /// Of `labels_shown`, the base labels standing on a roof: lifted by the buildings risen under them.
     pub labels_on_roofs: usize,
+    /// The base labels the raised ground of the relief hides from the eye: they fade out.
+    pub labels_behind_terrain: usize,
     /// The app's pins the frame draws.
     pub pins_shown: usize,
     /// The tiles of the tile grid the frame draws, and the glyphs of their texts.
@@ -969,7 +971,8 @@ impl MapEngine {
     /// zones. `None` where there is none, off the map, and until the
     /// layers' shapes are read (`set_layer_picks_wanted`).
     pub fn layer_shape_at(&self, x: f64, y: f64) -> Option<LayerHit> {
-        let place = self.projection.as_ref()?.place_at(x * self.pixels_per_point, y * self.pixels_per_point)?;
+        // The layers lie on the plane over the relief, as the Swift and web engines draw them: they are picked where they are drawn.
+        let place = self.projection.as_ref()?.place_on_plane(x * self.pixels_per_point, y * self.pixels_per_point)?;
         self.app_layers.as_ref()?.shape_at(&place, self.pixels_per_point)
     }
 
@@ -1043,7 +1046,8 @@ impl MapEngine {
     /// the taps off.
     pub fn tile_grid_tile_at(&self, x: f64, y: f64) -> Option<([i32; 3], [f64; 2])> {
         let zoom = self.tile_grid.as_ref().filter(|_| self.tile_grid_settings.is_tap_selection_enabled)?.shown_zoom()?;
-        let place = self.projection.as_ref()?.place_at(x * self.pixels_per_point, y * self.pixels_per_point)?;
+        // The grid lies on the plane over the relief, as the Swift and web engines draw it.
+        let place = self.projection.as_ref()?.place_on_plane(x * self.pixels_per_point, y * self.pixels_per_point)?;
         Some((crate::tile_grid::tile_containing(place.world, zoom), crate::screen::coordinate_of(place.world)))
     }
 
@@ -1187,7 +1191,8 @@ impl MapEngine {
 
     /// The coordinate under a point of the view, in points from its top
     /// left: latitude and longitude, degrees, by the frame last drawn, on
-    /// the plane, the globe and the unroll alike. `None` where the point is
+    /// the plane, the globe and the unroll alike, and on the ground relief
+    /// the first raised ground the point's ray meets. `None` where the point is
     /// not on the map (off the globe's disc, above a tilted map's
     /// horizon), and before the first frame.
     pub fn coordinate_at(&self, x: f64, y: f64) -> Option<[f64; 2]> {
@@ -1908,6 +1913,9 @@ impl MapEngine {
         let relief_heights = self.start_relief_frame(time_seconds);
         let input = ViewInput { camera_state: self.camera.camera_state(), planning_zoom: self.camera.planning_zoom(), draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights, center_offset_ndc: self.center_offset_ndc() };
         let Some(view) = self.view.resolve(&self.settings, &input) else { return Ok((FrameStats::default(), true)) };
+        // The relief settles once the coverage is resolved, before anything of the frame reads it.
+        self.flat_tiles.settle_relief(&view, self.camera.planning_zoom());
+        let ground = self.flat_tiles.ground_heights().cloned();
         let mut stats = FrameStats { tiles: view.content.targets.len(), target_zoom: view.target_zoom, coverage_version: view.content.coverage_version, spherical: view.presentation.surface_mode == map_camera::SurfaceMode::Spherical, ..FrameStats::default() };
         // The GPU's far plane is far past the CPU's, which the coverage is cut by.
         let projection_view = matrix::multiply(&RenderCamera::gpu_clip_depth_adjustment(), &view.camera.projection_view).map(|value| value as f32);
@@ -1959,8 +1967,7 @@ impl MapEngine {
             self.shadow_targets.prepare(shadows.map_resolution, (self.width, self.height))?;
         }
         let (shadow_map, shadow_mask) = (self.shadow_targets.map().clone(), self.shadow_targets.mask().clone());
-        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), animated_zoom, view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask };
-        let projection = ScreenProjection::new(&context);
+        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), animated_zoom, view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask, ground: ground.as_ref() };
         let clear_color = frame_clear_color(globe_handover, &self.scene.space, self.camera.planning_zoom(), self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))).map(|value| value as f32);
         let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield];
         // Before the tiles, which read what of the models casts into the light's windows.
@@ -1996,7 +2003,8 @@ impl MapEngine {
         }
         let is_shown = self.output.draw(availability(view.presentation.surface_mode), clear_color, &self.shadow_targets, &context, &mut subsystems)?;
         stats.tile_stats = self.flat_tiles.stats();
-        self.projection = Some(projection);
+        // After the draw: the tiles have added the terrain of their placements to the frame's ground.
+        self.projection = Some(ScreenProjection::new(&context));
         stats.pins_shown = self.pins.as_ref().map_or(0, |pins| pins.drawn_count() as usize);
         stats.scene_models_shown = self.scene_models.as_ref().map_or(0, SceneModelsSubsystem::drawn_count);
         stats.model_tiles = self.model_tiles.as_ref().map_or_else(ModelTileStats::default, ModelTilesSubsystem::stats);
@@ -2008,6 +2016,7 @@ impl MapEngine {
             stats.labels_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::shown_count);
             stats.road_names_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::road_names_shown);
             stats.labels_on_roofs = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::labels_on_roofs);
+            stats.labels_behind_terrain = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::labels_behind_terrain);
             stats.surface_names_shown = self.surface_labels.as_ref().map_or(0, SurfaceLabelSubsystem::shown_count);
         }
         Ok((stats, is_shown))

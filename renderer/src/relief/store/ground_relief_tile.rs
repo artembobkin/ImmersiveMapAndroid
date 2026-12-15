@@ -185,19 +185,26 @@ impl<X> GroundReliefTile<X> {
     /// between the four texels around it, the texels at the edge repeating
     /// outward as the sampler clamps.
     pub fn metres_at_texture_uv(&self, u: f64, v: f64) -> f64 {
-        let size = self.size;
-        let last = (size - 1) as f64;
-        let tx = (u * size as f64 - 0.5).clamp(0.0, last);
-        let ty = (v * size as f64 - 0.5).clamp(0.0, last);
-        let (lower_x, lower_y) = (tx as usize, ty as usize);
-        let upper_x = (lower_x + 1).min(size - 1);
-        let upper_y = (lower_y + 1).min(size - 1);
-        let (blend_x, blend_y) = (tx - lower_x as f64, ty - lower_y as f64);
-        let at = |x: usize, y: usize| f64::from(f32_from_f16_bits(self.halves[y * size + x]));
-        let north = at(lower_x, lower_y) + (at(upper_x, lower_y) - at(lower_x, lower_y)) * blend_x;
-        let south = at(lower_x, upper_y) + (at(upper_x, upper_y) - at(lower_x, upper_y)) * blend_x;
-        north + (south - north) * blend_y
+        metres_at_texture_uv(&self.halves, self.size, u, v)
     }
+}
+
+/// The height in metres at a point of a texture of `size` texels a side
+/// whose texels are `halves`, row by row from the north edge, at `u` and `v`
+/// in 0 to 1: bilinear between the four texels around it, as the vertex
+/// stage samples it, the texels at the edge repeating outward.
+pub fn metres_at_texture_uv(halves: &[u16], size: usize, u: f64, v: f64) -> f64 {
+    let last = (size - 1) as f64;
+    let tx = (u * size as f64 - 0.5).clamp(0.0, last);
+    let ty = (v * size as f64 - 0.5).clamp(0.0, last);
+    let (lower_x, lower_y) = (tx as usize, ty as usize);
+    let upper_x = (lower_x + 1).min(size - 1);
+    let upper_y = (lower_y + 1).min(size - 1);
+    let (blend_x, blend_y) = (tx - lower_x as f64, ty - lower_y as f64);
+    let at = |x: usize, y: usize| f64::from(f32_from_f16_bits(halves[y * size + x]));
+    let north = at(lower_x, lower_y) + (at(upper_x, lower_y) - at(lower_x, lower_y)) * blend_x;
+    let south = at(lower_x, upper_y) + (at(upper_x, upper_y) - at(lower_x, upper_y)) * blend_x;
+    north + (south - north) * blend_y
 }
 
 #[cfg(test)]

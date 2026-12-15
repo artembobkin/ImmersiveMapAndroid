@@ -14,8 +14,11 @@
 //! An instance's key is the FNV-1a 64 of its record's owner, its road's key
 //! and its path, the web's, so it is stable across sessions and ports.
 //!
-//! The ground relief is not ported: the paths are the parse's, uncut, and
-//! the names lie on the plane.
+//! On the ground relief a label's path is cut where the road's ribbon is,
+//! at every line of the grid its tile's ground rises on, when its record is
+//! made (`cut_at_grid`), and each point of the path is lifted by the terrain
+//! under it, read once per terrain and kept on the record
+//! (`RoadLabelTileRecord::update_relief_metres`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -25,6 +28,7 @@ use map_frame::road_labels::{GLYPH_FLOATS, RoadLabelGeometry, RoadLabelPlacement
 use map_style::style::{ColorId, LabelFontWeight, LabelTextStyle};
 
 use super::cache::LabelSource;
+use crate::relief::lifts::TileLift;
 use super::tile_labels::TileLabels;
 use super::working_set::{LabelBlockMove, LabelWorkingSetChange};
 
@@ -104,10 +108,83 @@ pub struct RoadLabelTileRecord {
     pub instance_anchor_ordinals: Vec<i32>,
     /// The last placement of the record's glyphs, hidden until the record is first placed.
     pub placement: RoadLabelPlacement,
+    /// The terrain's metres under each path point on the relief, and what they were read from.
+    pub relief_metres: Vec<f32>,
+    relief_key: Option<[u64; 4]>,
+}
+
+/// A label's path cut at a grid, and where each segment of the path as it came went.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CutPath {
+    /// The points as tile uv, two numbers a point.
+    pub points: Vec<f32>,
+    /// For each segment of the path as it came, the index of its first segment in `points`.
+    pub first_segments: Vec<usize>,
+    /// For each segment of the path as it came, the places along it, 0 to 1, ascending, the grid put points at.
+    pub cuts: Vec<Vec<f32>>,
+}
+
+impl CutPath {
+    /// The segment of the cut path an anchor lies on: the one its place along its own segment falls in.
+    pub fn segment(&self, segment_index: usize, t: f32) -> usize {
+        let Some(last) = self.first_segments.len().checked_sub(1) else { return 0 };
+        let segment = segment_index.min(last);
+        self.first_segments[segment] + self.cuts[segment].iter().filter(|&&cut| cut <= t).count()
+    }
+}
+
+/// Cuts a path in tile uv at every crossing of the lines of a grid of
+/// `step` (the web's `cutAtGrid`), as the parse cut the road's ribbon, so
+/// the path has a point wherever the ribbon has a row. A point on a grid
+/// line is not doubled.
+pub fn cut_at_grid(path: &[[f32; 2]], step: f32) -> CutPath {
+    let segments = path.len().saturating_sub(1);
+    if segments == 0 || step.is_nan() || step <= 0.0 {
+        return CutPath { points: path.iter().flatten().copied().collect(), first_segments: (0..segments).collect(), cuts: vec![Vec::new(); segments] };
+    }
+    // A crossing this close to a segment's end is the end itself.
+    const EPSILON: f32 = 1e-4;
+    let mut points = vec![path[0][0], path[0][1]];
+    let mut first_segments = Vec::with_capacity(segments);
+    let mut cuts = Vec::with_capacity(segments);
+    let mut along = Vec::new();
+    for pair in path.windows(2) {
+        let ([sx, sy], [ex, ey]) = (pair[0], pair[1]);
+        first_segments.push(points.len() / 2 - 1);
+        along.clear();
+        for (from, to) in [(sx, ex), (sy, ey)] {
+            if (to - from).abs() <= 0.0 {
+                continue;
+            }
+            let upper = from.max(to);
+            let mut line = (from.min(to) / step).floor() + 1.0;
+            while line * step < upper {
+                let t = (line * step - from) / (to - from);
+                if t > EPSILON && t < 1.0 - EPSILON {
+                    along.push(t);
+                }
+                line += 1.0;
+            }
+        }
+        along.sort_by(f32::total_cmp);
+        let mut kept: Vec<f32> = Vec::with_capacity(along.len());
+        for &t in &along {
+            if kept.last().is_none_or(|&last| t - last > EPSILON) {
+                kept.push(t);
+            }
+        }
+        for &t in &kept {
+            points.extend([sx + (ex - sx) * t, sy + (ey - sy) * t]);
+        }
+        points.extend([ex, ey]);
+        cuts.push(kept);
+    }
+    CutPath { points, first_segments, cuts }
 }
 
 impl RoadLabelTileRecord {
-    fn new(source: &LabelSource, source_priority: i32) -> RoadLabelTileRecord {
+    /// `path_step` is the grid the tile's ground rises on, in tile uv, `None` where it stays flat.
+    fn new(source: &LabelSource, source_priority: i32, path_step: Option<f64>) -> RoadLabelTileRecord {
         let road = &source.labels.meta.road;
         let tile = source.owner.tile;
         let z_scale = 2f64.powi(tile.z);
@@ -153,8 +230,13 @@ impl RoadLabelTileRecord {
             let path_index = (path_ranges.len() / 2) as i32;
             let key = entry_key(source.owner, road.path_labels[label].key, label, range.start, range.count);
             let size = road.sizes[label];
+            // On the relief, the path cut at the grid as the road is.
+            let cut = path_step.map(|step| cut_at_grid(local, step as f32));
             let path_start = (path_points.len() / 2) as i32;
-            path_points.extend(local.iter().flatten());
+            match &cut {
+                Some(cut) => path_points.extend_from_slice(&cut.points),
+                None => path_points.extend(local.iter().flatten()),
+            }
             path_ranges.extend([path_start, (path_points.len() / 2) as i32]);
             let (min_y, max_y) = bounds.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), b| (low.min(b[2]), high.max(b[3])));
             let label_center_y = (min_y + max_y) * 0.5;
@@ -164,7 +246,8 @@ impl RoadLabelTileRecord {
                 instance_keys.push(instance_key(key, anchor.anchor_ordinal));
                 instance_anchor_ordinals.push(anchor.anchor_ordinal as i32);
                 // The anchor rides the point stream as its own point, so the placer reads the anchor's true projected position.
-                pending_anchors.push([path_index, anchor.segment_index as i32, (anchor_points.len() / 2) as i32]);
+                let segment = cut.as_ref().map_or(anchor.segment_index as i32, |cut| cut.segment(anchor.segment_index as usize, anchor.t) as i32);
+                pending_anchors.push([path_index, segment, (anchor_points.len() / 2) as i32]);
                 let s = (anchor.segment_index as usize).min(range.count - 2);
                 let t = anchor.t.clamp(0.0, 1.0);
                 let (a, b) = (local[s], local[s + 1]);
@@ -198,7 +281,21 @@ impl RoadLabelTileRecord {
             instance_keys,
             instance_anchor_ordinals,
             placement,
+            relief_metres: Vec::new(),
+            relief_key: None,
         }
+    }
+
+    /// The terrain's metres under the record's path points by `lift`, read
+    /// again only when the terrain or the tile's place in it changed.
+    pub fn update_relief_metres(&mut self, lift: &TileLift) {
+        let count = self.geometry.path_points.len() / 2;
+        if self.relief_key == Some(lift.key()) && self.relief_metres.len() == count {
+            return;
+        }
+        self.relief_metres.clear();
+        self.relief_metres.extend(self.geometry.path_points.as_chunks::<2>().0.iter().map(|&[u, v]| lift.metres(f64::from(u), f64::from(v)) as f32));
+        self.relief_key = Some(lift.key());
     }
 
     pub fn instance_count(&self) -> usize {
@@ -230,7 +327,8 @@ pub struct RoadLabelCache {
 
 impl RoadLabelCache {
     /// Brings the set up to `sources` (in winner order) and returns the change: the surviving records' runs.
-    pub fn synchronize(&mut self, sources: &[LabelSource]) -> LabelWorkingSetChange {
+    /// `path_step` is the grid a tile zoom's ground rises on (`GroundHeights::path_step`), which a new record's paths are cut at.
+    pub fn synchronize(&mut self, sources: &[LabelSource], path_step: impl Fn(i32) -> Option<f64>) -> LabelWorkingSetChange {
         let mut previous: HashMap<(i32, i32, i32, i32), RoadLabelTileRecord> = self.records.drain(..).map(|record| (slot_key(record.owner), record)).collect();
         let mut moves = Vec::new();
         let mut start = 0;
@@ -244,7 +342,7 @@ impl RoadLabelCache {
                     }
                     record
                 }
-                _ => RoadLabelTileRecord::new(source, priority),
+                _ => RoadLabelTileRecord::new(source, priority, path_step(source.owner.tile.z)),
             };
             record.instance_start = start;
             start += record.instance_count();
@@ -348,6 +446,19 @@ mod tests {
     use map_frame::planner::T;
 
     use super::*;
+
+    #[test]
+    fn a_path_is_cut_at_the_grid_its_ground_rises_on() {
+        // Across two lines of a grid of a quarter, then along one.
+        let cut = cut_at_grid(&[[0.1, 0.1], [0.6, 0.1], [0.6, 0.2]], 0.25);
+        assert_eq!(cut.points, [0.1, 0.1, 0.25, 0.1, 0.5, 0.1, 0.6, 0.1, 0.6, 0.2]);
+        assert_eq!(cut.first_segments, [0, 3]);
+        assert_eq!(cut.cuts[0], [0.3, 0.8]);
+        // An anchor half way along the first segment lies on its second piece, one on the second segment on its own.
+        assert_eq!((cut.segment(0, 0.5), cut.segment(1, 0.5), cut.segment(0, 0.9)), (1, 3, 2));
+        let uncut = cut_at_grid(&[[0.1, 0.1], [0.2, 0.1]], 0.25);
+        assert_eq!((uncut.points.len(), uncut.first_segments.as_slice()), (4, &[0][..]));
+    }
 
     #[test]
     fn the_keys_are_the_webs() {

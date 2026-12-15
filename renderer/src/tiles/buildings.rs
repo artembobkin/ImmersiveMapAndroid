@@ -173,12 +173,12 @@ pub fn standing_ceiling(render_map_size: f64) -> f64 {
 
 /// Whether a box may show: false only when its eight corners lie past one
 /// plane of the clip volume. `m` is column-major.
-fn box_in_view(m: &[f64; 16], x0: f64, y0: f64, side: f64, ceiling: f64) -> bool {
+fn box_in_view(m: &[f64; 16], x0: f64, y0: f64, side: f64, [floor, ceiling]: [f64; 2]) -> bool {
     let (mut left, mut right, mut below, mut above, mut behind) = (0, 0, 0, 0, 0);
     for corner in 0..8 {
         let x = x0 + f64::from(corner & 1) * side;
         let y = y0 + f64::from((corner >> 1) & 1) * side;
-        let z = f64::from(corner >> 2) * ceiling;
+        let z = if corner >> 2 == 0 { floor } else { ceiling };
         let cx = m[0] * x + m[4] * y + m[8] * z + m[12];
         let cy = m[1] * x + m[5] * y + m[9] * z + m[13];
         let cw = m[3] * x + m[7] * y + m[11] * z + m[15];
@@ -193,11 +193,13 @@ fn box_in_view(m: &[f64; 16], x0: f64, y0: f64, side: f64, ceiling: f64) -> bool
 
 /// The quarters of `mask` in view (`visibleQuarters`): the tile is the
 /// square from (`origin_x`, `origin_y`) of side `size`, y up (north at the
-/// top), standing up to `ceiling`. A tile kept whole draws all its quarters
-/// or none.
-pub fn visible_quarters(projection_view: &[f64; 16], origin_x: f64, origin_y: f64, size: f64, ceiling: f64, mask: u8, by_quarters: bool) -> u8 {
+/// top), standing from the lower of `heights` up to the higher: from the
+/// plane up to the tallest building's height, or on the relief from its
+/// lowest lift to its highest lift and that height. A tile kept whole draws
+/// all its quarters or none.
+pub fn visible_quarters(projection_view: &[f64; 16], origin_x: f64, origin_y: f64, size: f64, heights: [f64; 2], mask: u8, by_quarters: bool) -> u8 {
     if !by_quarters {
-        return if box_in_view(projection_view, origin_x, origin_y, size, ceiling) { mask } else { 0 };
+        return if box_in_view(projection_view, origin_x, origin_y, size, heights) { mask } else { 0 };
     }
     let half = size / 2.0;
     let mut visible = 0;
@@ -207,7 +209,7 @@ pub fn visible_quarters(projection_view: &[f64; 16], origin_x: f64, origin_y: f6
         }
         let x = origin_x + (quarter & 1) as f64 * half;
         let y = origin_y + if quarter >> 1 == 0 { half } else { 0.0 };
-        if box_in_view(projection_view, x, y, half, ceiling) {
+        if box_in_view(projection_view, x, y, half, heights) {
             visible |= 1 << quarter;
         }
     }
@@ -547,11 +549,11 @@ mod tests {
         // An orthographic camera over the square from (0, 0) to (1, 1): x and y as they are.
         let identity = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         // A tile from (0.5, -2.5) of side 2: only its north-west quarter (0.5..1.5, -1.5..-0.5) reaches into the view.
-        assert_eq!(visible_quarters(&identity, 0.5, -2.5, 2.0, 0.1, QUARTERS_ALL, true), 0b0001);
-        assert_eq!(visible_quarters(&identity, 0.5, -2.5, 2.0, 0.1, 0b1110, true), 0);
-        assert_eq!(visible_quarters(&identity, 5.0, 5.0, 2.0, 0.1, QUARTERS_ALL, true), 0);
-        assert_eq!(visible_quarters(&identity, 5.0, 5.0, 2.0, 0.1, QUARTERS_ALL, false), 0);
-        assert_eq!(visible_quarters(&identity, -0.5, -0.5, 1.0, 0.1, 0b0101, false), 0b0101);
+        assert_eq!(visible_quarters(&identity, 0.5, -2.5, 2.0, [0.0, 0.1], QUARTERS_ALL, true), 0b0001);
+        assert_eq!(visible_quarters(&identity, 0.5, -2.5, 2.0, [0.0, 0.1], 0b1110, true), 0);
+        assert_eq!(visible_quarters(&identity, 5.0, 5.0, 2.0, [0.0, 0.1], QUARTERS_ALL, true), 0);
+        assert_eq!(visible_quarters(&identity, 5.0, 5.0, 2.0, [0.0, 0.1], QUARTERS_ALL, false), 0);
+        assert_eq!(visible_quarters(&identity, -0.5, -0.5, 1.0, [0.0, 0.1], 0b0101, false), 0b0101);
     }
 
     #[test]

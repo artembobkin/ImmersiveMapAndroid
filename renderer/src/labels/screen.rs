@@ -313,7 +313,12 @@ impl ScreenLabelSubsystem {
 
     /// The base labels the last frame showed, at least partly, standing on a roof.
     pub fn labels_on_roofs(&self) -> usize {
-        self.prepare.alphas().iter().zip(self.prepare.anchors()).filter(|(alpha, anchor)| **alpha > 0.0 && anchor[2] > 0.0).count()
+        self.prepare.alphas().iter().zip(self.prepare.on_roofs()).filter(|(alpha, on_roof)| **alpha > 0.0 && **on_roof != 0).count()
+    }
+
+    /// The base labels the raised ground hid from the eye in the last frame's projection.
+    pub fn labels_behind_terrain(&self) -> usize {
+        self.prepare.behind_terrain().iter().filter(|&&hidden| hidden != 0).count()
     }
 
     /// The road names the last frame showed, at least partly, one per road and anchor.
@@ -386,6 +391,7 @@ impl RenderSubsystem for ScreenLabelSubsystem {
     fn update(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
         let sources = std::mem::take(&mut *self.sources.lock().expect("the label sources"));
         let building_rise = self.building_rise.lock().expect("the building rise").clone();
+        let ground = context.ground.map(|ground| ground.lock().expect("the ground heights"));
         let view = context.view;
         let presentation = &view.presentation;
         let input = LabelFrameInput {
@@ -404,8 +410,10 @@ impl RenderSubsystem for ScreenLabelSubsystem {
             flat_render_state: presentation.flat,
             globe: presentation.globe,
             building_rise: &building_rise,
+            ground: ground.as_deref(),
         };
         self.prepare.update(&input);
+        drop(ground);
         *self.sources.lock().expect("the label sources") = sources;
         if !self.prepare.has_renderable_labels() {
             self.draws.clear();

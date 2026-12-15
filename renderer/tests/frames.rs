@@ -607,6 +607,121 @@ fn the_buildings_stand_on_the_hills_of_the_relief() {
     assert!(moved * 4 > middle.len(), "the relief moves the town: {moved} of {} pixels", middle.len());
 }
 
+/// An app's pin pictures: a red disc, white counters.
+struct RedPins;
+
+impl map_renderer::pins::PinImages for RedPins {
+    fn picture(&self, _image: u64, size: u32) -> Option<Vec<u8>> {
+        Some([230u8, 20, 20, 255].repeat((size * size) as usize))
+    }
+
+    fn count_badge(&self, _text: &str, size: u32) -> Option<Vec<u8>> {
+        Some([255u8; 4].repeat((size * size) as usize))
+    }
+
+    fn shape_coverage(&self, _shape: &map_renderer::settings::PinShape, side: u32, margin: f64) -> Option<Vec<u8>> {
+        let (middle, radius) = (f64::from(side) * 0.5, f64::from(side) * (0.5 - margin));
+        Some((0..side * side).map(|index| if (f64::from(index % side) + 0.5 - middle).hypot(f64::from(index / side) + 0.5 - middle) < radius { 255 } else { 0 }).collect())
+    }
+}
+
+/// How far apart two coordinates are, in metres along the ground, near enough.
+fn metres_between(a: [f64; 2], b: [f64; 2]) -> f64 {
+    let north = (a[0] - b[0]) * 111_320.0;
+    let east = (a[1] - b[1]) * 111_320.0 * a[0].to_radians().cos();
+    north.hypot(east)
+}
+
+#[test]
+fn a_tap_on_a_slope_finds_the_place_drawn_there() {
+    // The terrain is the test's own: this runs without the fixtures, the ground then drawn by the relief's terrain alone.
+    let terrain = rolling_terrain_under_manhattan("taps");
+    let mut settings = relief_settings(&terrain, "png");
+    settings.ground_relief.collapse_zoom = 18.0;
+    settings.ground_relief.collapses_where_terrain_is_missing = false;
+    settings.scene.extrusion.rise_seconds = 0.0;
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else {
+        let _ = std::fs::remove_dir_all(&terrain);
+        return;
+    };
+    engine.set_frame_time(Some(0.0));
+    engine.set_pin_images(Arc::new(RedPins));
+    // Over the hills, tilted, the slopes facing the camera.
+    engine.set_camera_position(40.718, -74.009, 14.5, 0.35, 0.87).expect("Manhattan");
+    frame_with_terrain(&mut engine);
+    // The place a tap below the middle of the view finds, on a slope: a pin on it and an annotation.
+    let drawn = [560.0, 1350.0];
+    let place = engine.coordinate_at(drawn[0], drawn[1]).expect("on the map");
+    engine.set_pins(vec![map_renderer::pins::Pin { id: 7, latitude: place[0], longitude: place[1], ..Default::default() }]);
+    engine.set_annotations(&[place]);
+    frame_with_terrain(&mut engine);
+    let raised = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&raised, 1080, 1920, "manhattan-hills-tap");
+    // The place is drawn where the tap was, on the raised ground.
+    let back = engine.point_for(place[0], place[1]).expect("in view");
+    assert!((back[0] - drawn[0]).abs() < 0.5 && (back[1] - drawn[1]).abs() < 0.5, "{back:?} for {drawn:?}");
+    // And the tap there finds it again.
+    let found = engine.coordinate_at(back[0], back[1]).expect("on the map");
+    assert!(metres_between(found, place) < 0.5, "{found:?} for {place:?}: {} m", metres_between(found, place));
+    // The pin stands there, and the annotation with it.
+    assert_eq!(engine.pin_at(drawn[0], drawn[1] - 4.0), Some(7));
+    let mut points = Vec::new();
+    engine.annotation_points(&mut points);
+    assert!((f64::from(points[0]) - drawn[0]).abs() < 0.5 && (f64::from(points[1]) - drawn[1]).abs() < 0.5, "{points:?} for {drawn:?}");
+
+    settings.ground_relief.is_enabled = false;
+    engine.set_settings(&settings);
+    frame_with_terrain(&mut engine);
+    keep_frame(&engine.read_pixels().expect("an offscreen frame"), 1080, 1920, "manhattan-plane-tap");
+    let _ = std::fs::remove_dir_all(&terrain);
+    // On the plane the place is drawn elsewhere: the hills lifted it.
+    let flat = engine.point_for(place[0], place[1]).expect("in view");
+    assert!((flat[1] - drawn[1]).abs() > 10.0, "the relief moves the place on screen: {flat:?} and {drawn:?}");
+    // And the tap at the raised point finds another place on the plane.
+    let on_plane = engine.coordinate_at(drawn[0], drawn[1]).expect("on the map");
+    assert!(metres_between(on_plane, place) > 20.0, "{on_plane:?}");
+}
+
+#[test]
+fn the_names_and_a_pin_stand_on_the_slopes_round_zermatt() {
+    let Some(terrain) = fixture_terrain() else {
+        eprintln!("no terrain fixtures, the relief's labels frame test is skipped");
+        return;
+    };
+    let mut settings = relief_settings(&terrain, "webp");
+    settings.ground_relief.collapses_where_terrain_is_missing = false;
+    let Some(mut engine) = engine_drawing(&tile_settings().with_labels(label_images()), &settings) else { return };
+    engine.set_pin_images(Arc::new(RedPins));
+    // Over the valley of Zermatt, looking up it to the south west: the ridges either side stand in front of the valleys beyond.
+    engine.set_camera_position(46.05, 7.76, 11.5, 200f64.to_radians(), 55f64.to_radians()).expect("Zermatt");
+    frame_with_terrain(&mut engine);
+    // A pin on the slope across the valley, where a tap there finds the ground.
+    let slope = engine.coordinate_at(760.0, 1100.0).expect("on the map");
+    engine.set_pins(vec![map_renderer::pins::Pin { id: 1, latitude: slope[0], longitude: slope[1], ..Default::default() }]);
+    frame_with_terrain(&mut engine);
+    let raised_stats = frame_with_tiles(&mut engine);
+    let raised = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&raised, 1080, 1920, "zermatt-names-relief");
+    let pin_raised = engine.point_for(slope[0], slope[1]).expect("in view");
+    eprintln!("relief: {} labels shown, {} behind the terrain, {} road names, the pin at {pin_raised:?}", raised_stats.labels_shown, raised_stats.labels_behind_terrain, raised_stats.road_names_shown);
+
+    settings.ground_relief.is_enabled = false;
+    engine.set_settings(&settings);
+    frame_with_terrain(&mut engine);
+    let flat_stats = frame_with_tiles(&mut engine);
+    keep_frame(&engine.read_pixels().expect("an offscreen frame"), 1080, 1920, "zermatt-names-flat");
+    let pin_flat = engine.point_for(slope[0], slope[1]).expect("in view");
+    eprintln!("plane: {} labels shown, the pin at {pin_flat:?}", flat_stats.labels_shown);
+
+    assert!(raised_stats.labels_shown > 0, "{raised_stats:?}");
+    assert!(raised_stats.labels_behind_terrain > 0, "the ridges hide some names: {raised_stats:?}");
+    assert_eq!(flat_stats.labels_behind_terrain, 0, "{flat_stats:?}");
+    // The pin stands on the slope, high over the plane: up the screen from where the plane has its place.
+    assert!((pin_raised[0] - 760.0).abs() < 1.0 && (pin_raised[1] - 1100.0).abs() < 1.0, "{pin_raised:?}");
+    assert!(pin_flat[1] - pin_raised[1] > 50.0, "{pin_raised:?} over {pin_flat:?}");
+    assert_eq!(raised_stats.pins_shown, 1, "{raised_stats:?}");
+}
+
 #[test]
 fn the_ridges_round_zermatt_cast_shadows_under_a_low_sun() {
     let Some(terrain) = fixture_terrain() else {

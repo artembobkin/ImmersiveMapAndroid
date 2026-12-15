@@ -13,8 +13,10 @@
 //! level at the terrain's height under its anchor (`building_lifts`), and
 //! the terrain casts its own shadows into the light's windows where the
 //! relief says so (`casts_shadows`, ground-relief-shadow.wgsl). The trees
-//! stand from a zoom the relief has collapsed by, on the plane. The labels,
-//! the pins and the camera's follow of the terrain stay on the plane for now.
+//! stand from a zoom the relief has collapsed by, on the plane. What is
+//! placed on the ground or picked from it reads the relief through the
+//! table the frame's relief is shared into (`share_heights`). The camera's
+//! follow of the terrain is not here yet.
 
 use std::sync::Arc;
 
@@ -25,7 +27,7 @@ use map_frame::view::View;
 
 use crate::relief::frame::ground_relief_gpu::{GroundReliefGpu, GroundReliefVulkanTextures, ReliefBinding};
 use crate::relief::ground_relief_runtime::{GroundReliefFrameCoverage, GroundReliefFrameStart, GroundReliefRuntime};
-use crate::relief::lifts::BuildingReliefLifts;
+use crate::relief::lifts::{BuildingReliefLifts, GroundHeights, GroundHeightsFrame};
 use crate::relief::store::{GroundReliefURLTerrainSource, TerrainDemandRequest};
 use crate::relief::{KeySet, tile_key, tile_parent_at};
 use crate::settings::MapSettings;
@@ -174,6 +176,35 @@ impl TileRelief {
         self.lifts.begin();
         let frame = self.runtime.frame();
         self.lift_values = [frame.world_units_per_metre as f32, frame.datum_metres as f32, frame.strength as f32, 0.0];
+    }
+
+    /// The frame's relief into the table the rest of the frame reads
+    /// (`GroundHeights`), once it is settled: its datum and rise, the
+    /// terrain a point of `target_zoom`'s rings reads, the terrain tiles in
+    /// when they changed, and the grid the roads' names are cut at.
+    pub fn share_heights(&self, heights: &mut GroundHeights, target_zoom: i32, flat: map_geo::FlatRenderState) {
+        let frame = self.runtime.frame();
+        let store = self.runtime.store();
+        let values = GroundHeightsFrame {
+            is_active: frame.is_active,
+            datum_metres: frame.datum_metres,
+            world_units_per_metre: frame.world_units_per_metre,
+            strength: frame.strength,
+            terrain_zoom: frame.terrain_zoom(target_zoom),
+            range_metres: frame.height_range_metres(),
+            flat,
+        };
+        heights.settle(values, store.version(), || Box::new(store.tiles().map(|(at, tile)| (at, tile.id(), tile.revision(), tile.size(), tile.shared_halves()))));
+        heights.set_path_cells(frame.from_tile_zoom, |zoom| self.grid_cells(zoom));
+    }
+
+    /// The lowest and the highest the buildings of a tile's lifts stand at
+    /// this frame, in world units: what their box in view is tested with.
+    pub fn lift_span(&self, key: &LiftKey) -> Option<[f64; 2]> {
+        let lifts = self.lifts.get(key)?;
+        let [units, datum, strength, _] = self.lift_values.map(f64::from);
+        let [low, high] = lifts.range.map(f64::from);
+        Some([(low - datum) * units * strength, (high - datum) * units * strength])
     }
 
     /// Whether the frame is on the terrain: off it every tile lies on the plane.
@@ -371,7 +402,13 @@ fn slot_key(slot: Slot) -> (u64, i32) {
 /// The terrain each source rises by wherever it draws, by its tile and
 /// world copy: the finest of its placements' (`PlacementGroundSquare.displacements`).
 pub fn displacements(placements: &[Placement]) -> std::collections::HashMap<(u64, i32), T> {
-    let mut terrains: std::collections::HashMap<(u64, i32), T> = std::collections::HashMap::new();
+    let mut terrains = std::collections::HashMap::new();
+    displacements_into(placements, &mut terrains);
+    terrains
+}
+
+/// The same into a map kept from frame to frame, which it adds to.
+pub fn displacements_into(placements: &[Placement], terrains: &mut std::collections::HashMap<(u64, i32), T>) {
     for placement in placements {
         let Some(terrain) = placement.displacement else { continue };
         let source = (tile_key(placement.source), placement.place_in.wrap);
@@ -379,7 +416,6 @@ pub fn displacements(placements: &[Placement]) -> std::collections::HashMap<(u64
             terrains.insert(source, terrain);
         }
     }
-    terrains
 }
 
 /// The frame's ground, each point once (`PlacementGroundSquare.squares`):

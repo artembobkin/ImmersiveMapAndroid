@@ -14,6 +14,10 @@
 //! here reads the tile store or the loader. A map without a grid has none
 //! of this (`MapEngine::set_tile_grid_enabled`), and a grid with nothing in
 //! view compiles and uploads nothing.
+//!
+//! The grid lies on the plane and does not rise with the ground relief, as
+//! the Swift and web engines draw it, and a tap picks its tile on the plane
+//! (`ScreenProjection::place_on_plane`).
 
 pub mod text;
 

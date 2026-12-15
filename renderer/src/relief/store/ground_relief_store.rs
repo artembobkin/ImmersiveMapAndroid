@@ -267,6 +267,11 @@ impl<X: GroundReliefTextures, S: GroundReliefTerrainSource> GroundReliefStore<X,
         Some((terrain, occlusion))
     }
 
+    /// Every terrain tile in, with its address, in the order they came in.
+    pub fn tiles(&self) -> impl Iterator<Item = (T, &GroundReliefTile<X::Texture>)> {
+        self.terrains.values().map(|(at, terrain)| (*at, terrain))
+    }
+
     /// The terrain tile of `terrain_zoom` over `over` (its own address when
     /// that is coarser) or, while that is on its way, the finest coarser one
     /// in, with its address. `or_coarser` false asks for the terrain of `terrain_zoom` only.

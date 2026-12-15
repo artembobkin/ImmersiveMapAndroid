@@ -21,7 +21,10 @@
 //! chunk is drawn, and the far side is cut on the GPU. A layer is not
 //! tested against the ground's depth unless it asks to be
 //! (`Layer::hides_behind_terrain`): the buildings and the trees cover it
-//! through the surface mask bit they raise in the stencil.
+//! through the surface mask bit they raise in the stencil. A layer lies on
+//! the plane over the ground relief, as the Swift and web engines draw it,
+//! and one that hides behind the terrain then lies in the raised ground's
+//! depth band, so a mountain nearer the camera covers it.
 //!
 //! A layer is prepared when a frame first draws it: from its mesh on disk
 //! when it was prepared before, and otherwise from its source's shapes,
@@ -701,22 +704,24 @@ impl LayersSubsystem {
         let copies: &[i32] = if context.planning_zoom < WRAPPED_COPIES_BELOW_ZOOM { &[-1, 0, 1] } else { &[0] };
         let camera = &context.view.camera.projection_view;
         let centre_x = presentation.camera_state.center_world_mercator[0];
+        // On the relief the raised ground keeps a depth band of its own: a layer that hides behind the terrain lies in it.
+        let on_relief = flat && context.ground.is_some_and(|ground| ground.lock().expect("the ground heights").is_active());
         let (records, placed, draws) = (&mut self.records, &mut self.placed, &mut self.draws);
-        let mut record = |tile: [f32; 4]| {
+        let mut record = |tile: [f32; 4], relief_band: bool| {
             let index = (records.len() / DRAW_BYTES) as u32;
-            for value in tile.into_iter().chain(screen) {
+            for value in tile.into_iter().chain(screen).chain([if relief_band { 1.0 } else { 0.0 }]) {
                 records.extend_from_slice(&value.to_le_bytes());
             }
-            // No relief in this port: a layer that hides behind the terrain lies in the ground's own band.
-            records.resize(records.len() + DRAW_BYTES - 32, 0);
+            records.resize(records.len() + DRAW_BYTES - 36, 0);
             index
         };
         for (index, layer) in self.layers.iter().enumerate() {
             let Some(mesh) = self.layer_meshes.get(index).and_then(Option::as_ref).filter(|_| self.drawn[index]) else { continue };
+            let relief_band = on_relief && layer.hides_behind_terrain;
             placed.clear();
             for (chunk_index, chunk) in mesh.chunks.iter().enumerate() {
                 if !flat {
-                    placed.push((chunk_index as u32, record(crate::globe::surface_tile(chunk.z, chunk.x, chunk.y))));
+                    placed.push((chunk_index as u32, record(crate::globe::surface_tile(chunk.z, chunk.x, chunk.y), false)));
                     continue;
                 }
                 let nearest = (centre_x - (f64::from(chunk.x) + 0.5) / 2f64.powi(chunk.z)).round() as i32;
@@ -731,7 +736,7 @@ impl LayersSubsystem {
                         clip[12 + row] = camera[row] * x + camera[4 + row] * y + camera[12 + row];
                     }
                     if chunk_is_visible(chunk.bounds_minimum, chunk.bounds_maximum, &clip, f64::from(chunk.maximum_reach_points) * context.pixels_per_point, viewport) {
-                        placed.push((chunk_index as u32, record([x as f32, y as f32, scale as f32, 0.0])));
+                        placed.push((chunk_index as u32, record([x as f32, y as f32, scale as f32, 0.0], relief_band)));
                     }
                 }
             }
