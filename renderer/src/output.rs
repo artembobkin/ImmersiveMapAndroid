@@ -138,10 +138,10 @@ impl Output {
     /// Whether the window is gone and another is waited for (`leave_window`).
     pub fn is_parked(&self) -> bool {
         #[cfg(target_os = "android")]
-        if matches!(self.target, Target::Parked(..)) {
-            return true;
-        }
-        false
+        let parked = matches!(self.target, Target::Parked(..));
+        #[cfg(not(target_os = "android"))]
+        let parked = false;
+        parked
     }
 
     /// Lets go of the window, which is going away: its pictures and its

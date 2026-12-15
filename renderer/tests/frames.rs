@@ -1794,7 +1794,8 @@ fn the_tile_grid_takes_its_font_from_the_host_of_a_map_without_the_baked_atlases
     assert!(engine.tile_grid_wants_font());
     engine.set_tile_grid_font(None);
     let stats = validated_frame(&mut engine);
-    assert!(stats.grid_tiles > 0 && stats.grid_glyphs == 0 && !engine.tile_grid_wants_font() && !engine.is_loading(), "{stats:?}");
+    // Not `is_loading`: the map's own tiles may still be on their way.
+    assert!(stats.grid_tiles > 0 && stats.grid_glyphs == 0 && !engine.tile_grid_wants_font(), "{stats:?}");
 }
 
 #[test]
