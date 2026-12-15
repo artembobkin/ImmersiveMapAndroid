@@ -256,14 +256,15 @@ impl TileSettings {
 
     /// The credits the badge shows by the settings: the app's own or the
     /// tile source's, the overview's up to its zoom while it is laid in,
-    /// and the engine's before them (`AttributionSettings::resolved`).
-    /// Without the relief's, which this port does not draw yet.
+    /// the terrain's at the zooms the relief stands at while it is on
+    /// (`ground_relief_credit`), and the engine's before them
+    /// (`AttributionSettings::resolved`).
     pub fn resolved_attribution(&self, settings: &MapSettings) -> Attribution {
         let overview = &settings.overview;
         // The engine's credit is for the engine's own archive: another one credits itself.
         let credited = self.lays_overview(overview) && overview.source == OverviewSource::BuiltIn;
         let credit = credited.then(|| AttributionCredit::in_zooms(OVERVIEW_CREDIT, 0.0..overview.credit_maximum_zoom));
-        settings.attribution.resolved(&self.attribution, credit)
+        settings.attribution.resolved(&self.attribution, credit, crate::relief::settings::ground_relief_credit(&settings.ground_relief))
     }
 
     /// The tiles' loader, reading and parsing as `settings` say, the labels

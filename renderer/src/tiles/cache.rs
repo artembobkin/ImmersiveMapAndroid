@@ -8,6 +8,11 @@
 //! are read offline too. The web keeps the prepared arenas
 //! instead (`prepared-tile-cache.ts`); keeping the MVT costs a parse on
 //! every load and leaves the cache valid across style and format changes.
+//!
+//! Other files fetched for the map are kept in the same folder under names
+//! of their own (`get_named`, `put_named`): the ground relief's terrain
+//! tiles, as the images their source served. They share the tiles' budget
+//! and time to live, and go with the folder.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -71,9 +76,30 @@ impl DiskCache {
 
     /// Keeps a tile's bytes. Written aside and renamed in place, so a reader never sees half a file.
     pub fn put(&self, tile: T, bytes: &[u8]) {
-        let path = self.path(tile);
+        Self::write(&self.path(tile), bytes);
+    }
+
+    /// The bytes kept under a name of their own, one that ends in no `.mvt`
+    /// and is no `version`: a file of a letter, digit, `-` and `.` only.
+    pub fn get_named(&self, name: &str) -> Option<Vec<u8>> {
+        std::fs::read(self.named(name)?).ok()
+    }
+
+    /// Keeps bytes under a name of their own (`get_named`).
+    pub fn put_named(&self, name: &str, bytes: &[u8]) {
+        if let Some(path) = self.named(name) {
+            Self::write(&path, bytes);
+        }
+    }
+
+    fn named(&self, name: &str) -> Option<PathBuf> {
+        let plain = !name.is_empty() && name != "version" && !name.ends_with(".mvt") && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
+        plain.then(|| self.folder.join(name))
+    }
+
+    fn write(path: &Path, bytes: &[u8]) {
         let partial = path.with_extension(format!("partial-{:?}", std::thread::current().id()).replace(['(', ')'], ""));
-        if std::fs::write(&partial, bytes).is_ok() && std::fs::rename(&partial, &path).is_err() {
+        if std::fs::write(&partial, bytes).is_ok() && std::fs::rename(&partial, path).is_err() {
             let _ = std::fs::remove_file(&partial);
         }
     }
@@ -143,6 +169,16 @@ mod tests {
         // Another archive's tiles are not this one's.
         let other = DiskCache::open(&root, "another archive", 1 << 20, day, false).expect("a cache");
         assert_eq!(other.get(tile(2)), None);
+
+        // A file of its own name beside the tiles.
+        other.put_named("terrain-0a-12-2135-1457", &[4; 10]);
+        assert_eq!(other.get_named("terrain-0a-12-2135-1457"), Some(vec![4; 10]));
+        assert_eq!(other.get_named("terrain-0a-12-2135-1458"), None);
+        for name in ["version", "3-2-1.mvt", "../escape", "a/b", ""] {
+            other.put_named(name, &[5]);
+            assert_eq!(other.get_named(name), None, "{name} is no name of its own");
+        }
+        assert_eq!(other.get(T { z: 3, x: 2, y: 1 }), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

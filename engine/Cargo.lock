@@ -467,6 +467,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ground-relief"
+version = "0.1.0"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=d2148da30b9f63557cac4978d254a2e312c58c80#d2148da30b9f63557cac4978d254a2e312c58c80"
+dependencies = [
+ "image-webp",
+ "png",
+]
+
+[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -716,6 +725,7 @@ dependencies = [
  "ash",
  "flate2",
  "gpu-allocator",
+ "ground-relief",
  "image-webp",
  "layer-mesh",
  "log",

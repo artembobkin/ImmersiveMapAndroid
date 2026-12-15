@@ -25,6 +25,11 @@
 //! With labels on, the parse lays each tile's labels out into its arena
 //! (`tile_parse::prepared_labels`), the text the atlases can draw, as the
 //! web's worker does.
+//!
+//! The workers run other work beside the map's tiles (`TileJobs`): the
+//! ground relief's terrain tiles are fetched and decoded on them
+//! (`relief::store::GroundReliefURLTerrainSource`), as the web's workers
+//! load terrain beside the tiles, with the same disk cache.
 
 use super::gpu::{GpuTile, TileMaker, label_runs};
 use crate::labels::system_glyphs::{GlyphLease, SystemGlyphAtlas};
@@ -138,12 +143,31 @@ pub struct Landed {
     pub seconds: f64,
 }
 
+/// Work for the tile workers beside the map's tiles (`TileJobs::run`),
+/// given the disk cache the map's tiles are kept in, when there is one.
+pub type TileJob = Box<dyn FnOnce(Option<&DiskCache>) + Send>;
+
 struct Queue {
     /// The tiles wanted and not taken yet, most needed first.
     wanted: VecDeque<T>,
     /// The tiles a worker is on.
     taken: HashSet<TileKey>,
+    /// The jobs not taken yet, in the order they were given, and how many a worker is on.
+    jobs: VecDeque<TileJob>,
+    jobs_running: usize,
     stop: bool,
+}
+
+impl Queue {
+    fn new() -> Queue {
+        Queue { wanted: VecDeque::new(), taken: HashSet::new(), jobs: VecDeque::new(), jobs_running: 0, stop: false }
+    }
+}
+
+/// What a worker takes next.
+enum Work {
+    Tile(T),
+    Job(TileJob),
 }
 
 struct Shared {
@@ -165,6 +189,11 @@ struct Shared {
     /// What the workers touch of the GPU. Taken away when the loader goes,
     /// so a worker still in the middle of a fetch holds nothing of it.
     gpu: RwLock<Option<LoaderGpu>>,
+    /// Whether the loader was made with a GPU: one made without one
+    /// (`TileLoader::without_gpu`) lands its map tiles as failed.
+    has_gpu: bool,
+    /// The workers the jobs may take while map tiles wait: half of them, one at least.
+    job_workers: usize,
     /// Tiles sent and not taken by `landed` yet: counted before a worker
     /// lets go of its tile, so `is_busy` never misses one in between.
     unclaimed: AtomicUsize,
@@ -307,17 +336,32 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
     let mut deepest = deepest_zoom(&shared);
     let mut parser = parser(&settings, shared.labels.as_ref(), deepest);
     loop {
-        let tile = {
+        let work = {
             let mut queue = shared.queue.lock().expect("not poisoned");
             loop {
                 if queue.stop {
                     return;
                 }
+                // A job while the map's tiles leave it room: they keep half the workers.
+                if !queue.jobs.is_empty() && (queue.wanted.is_empty() || queue.jobs_running < shared.job_workers)
+                    && let Some(job) = queue.jobs.pop_front()
+                {
+                    queue.jobs_running += 1;
+                    break Work::Job(job);
+                }
                 if let Some(tile) = queue.wanted.pop_front() {
                     queue.taken.insert(key(tile));
-                    break tile;
+                    break Work::Tile(tile);
                 }
                 queue = shared.wake.wait(queue).expect("not poisoned");
+            }
+        };
+        let tile = match work {
+            Work::Tile(tile) => tile,
+            Work::Job(job) => {
+                job(shared.cache.as_ref());
+                shared.queue.lock().expect("not poisoned").jobs_running -= 1;
+                continue;
             }
         };
         // The settings changed since the last tile, or the archive's header
@@ -332,8 +376,12 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
         let parsed = parse(&shared, &parser, tile);
         // Held until the tile is the loader's: it goes with the loader, not with this thread.
         let gpu = shared.gpu.read().expect("not poisoned");
-        let Some(gpu) = gpu.as_ref() else { return };
-        let outcome = parsed.map_or_else(|outcome| outcome, |parsed| prepare(gpu, parsed));
+        let outcome = match (gpu.as_ref(), parsed) {
+            (_, Err(outcome)) => outcome,
+            (Some(gpu), Ok(parsed)) => prepare(gpu, parsed),
+            (None, Ok(_)) if shared.has_gpu => return,
+            (None, Ok(_)) => Outcome::Failed(ArchiveError::Unreadable("a loader without a GPU makes no tiles".to_owned())),
+        };
         shared.unclaimed.fetch_add(1, Ordering::SeqCst);
         let sent = landed.send(Landed { tile, outcome, style_revision: revision, seconds: started.elapsed().as_secs_f64() });
         shared.queue.lock().expect("not poisoned").taken.remove(&key(tile));
@@ -350,8 +398,21 @@ impl TileLoader {
     /// there) and the settings say.
     #[allow(clippy::too_many_arguments)]
     pub fn new(source: TileSource, overview: Option<Archive>, cache: Option<DiskCache>, threads: usize, settings: ParseSettings, labels: Option<Arc<TextLayout>>, maker: TileMaker) -> TileLoader {
+        TileLoader::start(source, overview, cache, threads, settings, labels, Some(maker))
+    }
+
+    /// A loader with nothing of the GPU, for its jobs (`jobs`) where there
+    /// is no device, as in a test of the terrain's loads: a map tile asked
+    /// of it is read and parsed, and lands as failed.
+    pub fn without_gpu(source: TileSource, cache: Option<DiskCache>, threads: usize, settings: ParseSettings) -> TileLoader {
+        TileLoader::start(source, None, cache, threads, settings, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start(source: TileSource, overview: Option<Archive>, cache: Option<DiskCache>, threads: usize, settings: ParseSettings, labels: Option<Arc<TextLayout>>, maker: Option<TileMaker>) -> TileLoader {
+        let threads = threads.max(1);
         let shared = Arc::new(Shared {
-            queue: Mutex::new(Queue { wanted: VecDeque::new(), taken: HashSet::new(), stop: false }),
+            queue: Mutex::new(Queue::new()),
             wake: Condvar::new(),
             source,
             overview,
@@ -360,11 +421,13 @@ impl TileLoader {
             cache_checked: std::sync::Once::new(),
             settings: Mutex::new((0, settings)),
             labels,
-            gpu: RwLock::new(Some(LoaderGpu { maker, glyphs: None })),
+            has_gpu: maker.is_some(),
+            gpu: RwLock::new(maker.map(|maker| LoaderGpu { maker, glyphs: None })),
+            job_workers: (threads / 2).max(1),
             unclaimed: AtomicUsize::new(0),
         });
         let (sender, landed) = channel();
-        let workers = (0..threads.max(1))
+        let workers = (0..threads)
             .map(|index| {
                 let (shared, sender) = (shared.clone(), sender.clone());
                 std::thread::Builder::new().name(format!("tile loader {index}")).spawn(move || work(shared, sender)).expect("a thread")
@@ -459,6 +522,38 @@ impl TileLoader {
     pub fn max_zoom(&self) -> Option<u8> {
         self.shared.source.max_zoom()
     }
+
+    /// What hands the workers jobs beside the map's tiles.
+    pub fn jobs(&self) -> TileJobs {
+        TileJobs { shared: self.shared.clone() }
+    }
+}
+
+/// Hands the tile workers jobs beside the map's tiles: kept by what runs
+/// work on them (the relief's terrain source), apart from the loader. A job
+/// given once the loader has gone is never run.
+#[derive(Clone)]
+pub struct TileJobs {
+    shared: Arc<Shared>,
+}
+
+impl TileJobs {
+    /// Runs `job` on a worker, after the jobs given before it. The jobs
+    /// take half the workers while map tiles wait, all of them while none do.
+    pub fn run(&self, job: TileJob) {
+        let mut queue = self.shared.queue.lock().expect("not poisoned");
+        if queue.stop {
+            return;
+        }
+        queue.jobs.push_back(job);
+        self.shared.wake.notify_one();
+    }
+
+    /// The jobs given and not done yet.
+    pub fn pending(&self) -> usize {
+        let queue = self.shared.queue.lock().expect("not poisoned");
+        queue.jobs.len() + queue.jobs_running
+    }
 }
 
 impl Drop for TileLoader {
@@ -467,6 +562,7 @@ impl Drop for TileLoader {
             let mut queue = self.shared.queue.lock().expect("not poisoned");
             queue.stop = true;
             queue.wanted.clear();
+            queue.jobs.clear();
         }
         self.shared.wake.notify_all();
         // Waits for a tile being made, and leaves the ones after it nothing to be made with.

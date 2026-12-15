@@ -154,6 +154,11 @@ pub struct SceneSettings {
     /// The flat map's sky.
     pub fog: FogSettings,
     pub ground_fog: GroundFogSettings,
+    /// The air over the mountains (`scene.mountainGroundFog`): where the
+    /// relief reads the country around the camera as mountains, the ground
+    /// fog blends toward it, `None` for one air everywhere. Read for the
+    /// relief, which draws it.
+    pub mountain_ground_fog: Option<GroundFogSettings>,
     pub extrusion: ExtrusionSettings,
     pub trees: TreeSettings,
     pub light: SceneLightSettings,

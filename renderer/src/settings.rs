@@ -4,9 +4,7 @@
 //! The map's settings, read from a style file. The .imstyle file
 //! (`map_style_file`) is the one source of how the map is drawn: the
 //! renderer holds no value of its own, and `MapSettings::from_style_file`
-//! is the one place the file's settings become the renderer's. What this
-//! port does not draw yet (the pins, the shadows, the relief) is left in
-//! the file unread.
+//! is the one place the file's settings become the renderer's.
 
 use map_camera::settings::{BoundsEdgeBehavior, CameraBounds, PullCurve};
 use map_camera::{CameraSettings, PresentationSettings};
@@ -21,6 +19,7 @@ pub use map_style_file::presets::{DAY_FILE, NIGHT_FILE};
 use crate::camera_motion::{CameraMotionSettings, GlobeBearingLimit, GlobeUprightPullSettings};
 use crate::engine::{OverviewSettings, OverviewSource, TileArchiveLocation};
 use crate::labels::prepare::LabelBaseSettings;
+use crate::relief::settings::{GroundReliefRepr, GroundReliefSettings};
 use crate::scene::SceneSettings;
 use crate::tiles::loader::{GroundFlatteningSettings, LabelSettings};
 
@@ -162,15 +161,19 @@ pub struct AttributionSettings {
 impl AttributionSettings {
     /// What the badge shows (`ImmersiveMapSettings.resolvedAttribution`):
     /// the app's override or else the tile `source`'s credit, after it
-    /// the `overview`'s credit while it is laid into the tiles, and the
-    /// engine's own before them all while the settings keep it. An empty
-    /// credit stays empty: the app took the whole of it off the badge.
-    pub fn resolved(&self, source: &Attribution, overview: Option<AttributionCredit>) -> Attribution {
+    /// the `overview`'s credit while it is laid into the tiles, then the
+    /// terrain's credit at the zooms the relief stands at
+    /// (`relief::settings::ground_relief_credit`), and the engine's own
+    /// before them all while the settings keep it. An empty credit stays
+    /// empty: the app took the whole of it, the overview's and the
+    /// terrain's with it, off the badge.
+    pub fn resolved(&self, source: &Attribution, overview: Option<AttributionCredit>, terrain: Option<AttributionCredit>) -> Attribution {
         let mut resolved = self.attribution_override.clone().unwrap_or_else(|| source.clone());
         if resolved.is_empty() {
             return resolved;
         }
         resolved.credits.extend(overview);
+        resolved.credits.extend(terrain);
         if self.shows_engine_credit {
             resolved.credits.insert(0, Attribution::engine_credit());
         }
@@ -292,6 +295,11 @@ pub struct MapSettings {
     pub style: ProtomapsBasemapMapStyle,
     /// What surrounds the map (`scene`).
     pub scene: SceneSettings,
+    /// The flattened ground raised by terrain tiles (`tiles.groundRelief`).
+    /// How its slopes are shaded and darkened is the style's
+    /// (`style.theme.hillshade`, `style.theme.terrain_occlusion`), and the
+    /// air over its mountains the scene's (`scene.mountain_ground_fog`).
+    pub ground_relief: GroundReliefSettings,
     /// What the camera state reads (`camera`).
     pub camera: CameraSettings,
     pub gestures: GestureSettings,
@@ -806,6 +814,8 @@ struct TilesRepr {
     ground_flattening: GroundFlatteningRepr,
     overview: OverviewRepr,
     rasterization: RasterizationSettings,
+    #[serde(rename = "groundRelief")]
+    ground_relief: GroundReliefRepr,
 }
 
 #[derive(Deserialize)]
@@ -940,6 +950,7 @@ impl MapSettings {
         Ok(MapSettings {
             style: ProtomapsBasemapMapStyle::new(repr.map_style.theme),
             scene: repr.scene,
+            ground_relief: repr.tiles.ground_relief.into(),
             camera: CameraSettings {
                 maximum_pitch: camera.maximum_pitch,
                 minimum_pitch: camera.minimum_pitch,
@@ -1396,6 +1407,37 @@ mod tests {
             ("scene.globeLight.strength", curve),
             ("scene.globeLight.terminatorSoftness", curve),
             ("scene.globeLight.nightColor", rgb),
+            ("tiles.groundRelief.isEnabled", "true"),
+            ("tiles.groundRelief.exaggeration", "1.5"),
+            ("tiles.groundRelief.appearZoom", "11"),
+            ("tiles.groundRelief.collapseZoom", "14.5"),
+            ("tiles.groundRelief.collapsesWhereTerrainIsMissing", "false"),
+            ("tiles.groundRelief.transitionSeconds", "0.5"),
+            ("tiles.groundRelief.cameraTerrainZoom", "11"),
+            ("tiles.groundRelief.displacementMaximumZoom", "12"),
+            ("tiles.groundRelief.maximumConcurrentLoads", "6"),
+            ("tiles.groundRelief.releasedCacheBytes", "1048576"),
+            ("tiles.groundRelief.cameraClearanceMetres", "30"),
+            ("tiles.groundRelief.castsShadows", "false"),
+            ("tiles.groundRelief.source", r#"{"tileURLTemplate":"https://terrain.example.com/{z}/{x}/{y}.png","encoding":"mapbox","credit":"© Example Terrain"}"#),
+            ("tiles.groundRelief.source", r#"{"tileURLTemplate":"https://terrain.example.com/{z}/{x}/{y}.png","encoding":"mapbox","credit":null}"#),
+            ("tiles.groundRelief.surroundings.sampleRadiusMetres", "6000"),
+            ("tiles.groundRelief.surroundings.plainBelowMetres", "100"),
+            ("tiles.groundRelief.surroundings.mountainsAboveMetres", "800"),
+            ("tiles.groundRelief.surroundings.smoothingHalfLife", "0.25"),
+            ("scene.mountainGroundFog", "null"),
+            ("scene.mountainGroundFog", r#"{"isEnabled":true,"densityPerKilometer":{"3":0.5},"heightMeters":{"3":0.5},"startDistanceMeters":{"3":0.5},"startSoftnessMeters":{"3":0.5},"color":null,"maximumOpacity":{"3":0.5},"veilsBuildings":true,"takesSkyColor":false,"heightsFromSeaLevel":true,"baseAltitudeMeters":1200}"#),
+            ("scene.mountainGroundFog?.isEnabled", "false"),
+            ("scene.mountainGroundFog?.densityPerKilometer", curve),
+            ("scene.mountainGroundFog?.heightMeters", curve),
+            ("scene.mountainGroundFog?.startDistanceMeters", curve),
+            ("scene.mountainGroundFog?.startSoftnessMeters", curve),
+            ("scene.mountainGroundFog?.color", rgb),
+            ("scene.mountainGroundFog?.maximumOpacity", curve),
+            ("scene.mountainGroundFog?.veilsBuildings", "false"),
+            ("scene.mountainGroundFog?.takesSkyColor", "true"),
+            ("scene.mountainGroundFog?.heightsFromSeaLevel", "false"),
+            ("scene.mountainGroundFog?.baseAltitudeMeters", "900"),
         ];
         let day = map_style_file::presets::DAY_FILE;
         for (path, value) in paths {
@@ -1425,6 +1467,13 @@ mod tests {
         assert_eq!((models.minimum_zoom, models.medium_detail_zoom, models.high_detail_zoom, models.detail_switch_margin), (13.0, 15.5, 16.5, 0.2));
         // The curve of the test runs to one, and a model is drawn nearer by a quarter of its distance at most.
         assert_eq!((models.depth_bias_at(3.0), models.depth_bias_at(9.0)), (0.25, 0.25));
+        let relief = &settings.ground_relief;
+        assert_eq!((relief.is_enabled, relief.exaggeration, relief.appear_zoom, relief.collapse_zoom, relief.collapses_where_terrain_is_missing, relief.transition_seconds), (true, 1.5, 11.0, 14.5, false, 0.5));
+        assert_eq!((relief.camera_terrain_zoom, relief.displacement_maximum_zoom, relief.maximum_concurrent_loads, relief.released_cache_bytes, relief.camera_clearance_metres, relief.casts_shadows), (11, 12, 6, 1_048_576, 30.0, false));
+        assert_eq!(relief.source, crate::relief::settings::ImmersiveMapTerrainSource { tile_url_template: "https://terrain.example.com/{z}/{x}/{y}.png".to_owned(), encoding: crate::relief::settings::GroundReliefEncoding::Mapbox, credit: None });
+        assert_eq!(relief.surroundings, crate::relief::settings::TerrainSurroundingsSettings { sample_radius_metres: 6000.0, plain_below_metres: 100.0, mountains_above_metres: 800.0, smoothing_half_life: 0.25 });
+        let mountains = settings.scene.mountain_ground_fog.as_ref().expect("the mountains' air");
+        assert_eq!((mountains.is_enabled, mountains.veils_buildings, mountains.takes_sky_color, mountains.heights_from_sea_level, mountains.base_altitude_meters), (false, false, true, false, 900.0));
         let loading = &settings.tile_loading;
         assert_eq!(loading.request_headers, [("Authorization".to_owned(), "Bearer of-a-test".to_owned())]);
         assert_eq!((loading.maximum_concurrent_loads, loading.keeps_on_disk, loading.clears_disk_on_launch, loading.disk_time_to_live, loading.disk_bytes), (2, false, true, 3600.0, 1_048_576));
@@ -1438,6 +1487,8 @@ mod tests {
         // A setting of a group the file leaves null changes nothing.
         let none = style_file_with(day, &[change("camera.globeUprightPull", "null"), change("camera.globeUprightPull?.halfLife", "0.3")]).expect("no pull");
         assert_eq!(MapSettings::from_style_file(&none, "en").expect("read back").camera_motion.globe_upright_pull, None);
+        let one_air = style_file_with(day, &[change("scene.mountainGroundFog", "null"), change("scene.mountainGroundFog?.isEnabled", "true")]).expect("one air");
+        assert_eq!(MapSettings::from_style_file(&one_air, "en").expect("read back").scene.mountain_ground_fog, None);
     }
 
     #[test]

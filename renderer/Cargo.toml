@@ -20,6 +20,8 @@ pmtiles = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d214
 tile-parse = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d2148da30b9f63557cac4978d254a2e312c58c80" }
 # When a tile that failed is asked for again.
 tile-loading = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d2148da30b9f63557cac4978d254a2e312c58c80" }
+# The terrain tiles' decoder and the half floats the relief's heights are kept as.
+ground-relief = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d2148da30b9f63557cac4978d254a2e312c58c80" }
 # The glyphs the label atlases carry, which the parse lays labels out in.
 text-layout = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d2148da30b9f63557cac4978d254a2e312c58c80" }
 # The layers of the app's data: GeoJSON read into shapes, the shapes made a mesh, the mesh as a file.
@@ -48,3 +50,5 @@ log = "0.4"
 # The overview archive the tests lay into the fixtures' tiles, and the tiles' layers read back.
 map-assets = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d2148da30b9f63557cac4978d254a2e312c58c80" }
 mvt = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d2148da30b9f63557cac4978d254a2e312c58c80" }
+# The terrain images the relief's tests decode, PNG as the core's decoder reads them.
+png = "0.18"
