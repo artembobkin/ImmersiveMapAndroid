@@ -50,6 +50,7 @@ This is the start of the port. What works:
 - A camera tour (`ImmersiveMapCameraTourController`, `ImmersiveMapCameraTourShot`): a flight and a hold for each shot, once or in a loop, ended by `stop` or by the user's finger.
 - A tour as a video file (`ImmersiveMapTourVideoRecorder`, the map's `tourVideoRecorder`): the tour is drawn frame by frame at a fixed step by a second engine with no window, each frame waiting for its tiles, and encoded by the device's HEVC or H.264 encoder (`MediaCodec`) into an MP4 with exact frame times, BT.709. The pins and the app's annotations are in the frames as they were when the export started.
 - A map kept warm (`viewReuse`, `viewReuseSettings`): when the map's surface leaves, its screen left or the app in the background, the engine lets go of the window and keeps its pipelines, atlases and tiles in memory for `parkedTimeToLive`. A surface that comes in that time is drawn to at once, and the next `ImmersiveMap` of the activity takes the kept map over with its camera. The engine is let go of when the time is up, when the system asks for memory, and with its activity.
+- The debug panel (`debugPanel`, `debugSettings`): the camera's place, what the frames draw (the surface, the planning zoom, the tiles drawn, on their way and in memory, the labels, the pins) and what they cost the CPU and the GPU, with the zoom badge in the top trailing corner. It is told of the frames four times a second, and costs nothing while it is off.
 
 What is not there yet: the relief and its shadows, everything else the other ports draw.
 

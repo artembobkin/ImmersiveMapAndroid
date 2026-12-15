@@ -191,6 +191,48 @@ class ImmersiveMapSettings private constructor(
     fun noGlobeUprightPull() = changed("camera.globeUprightPull" to NULL).without("camera.globeUprightPull?.zoomRange", "camera.globeUprightPull?.halfLife")
 
     /**
+     * The debug panel over the map: where the camera stands, what the
+     * frames draw and what they cost the CPU and the GPU. A development
+     * aid, off in the engine's style files. [zoomBadge] shows or hides
+     * the camera's zoom, large, in the map's top trailing corner, an
+     * omitted value left as the style file has it. While the panel is
+     * off nothing is read or drawn for it.
+     *
+     *     settings.debugPanel(zoomBadge = false)
+     */
+    fun debugPanel(isEnabled: Boolean = true, zoomBadge: Boolean? = null) = changed(
+        "debug.enableDebugPanel" to isEnabled.json(),
+        "debug.showsZoomBadge" to zoomBadge?.json(),
+    )
+
+    /**
+     * How the debug panel is drawn, an omitted value left as the style
+     * file has it: the size of the camera's lines and of the frame's,
+     * where the panel starts from the view's left and top, the space
+     * between its parts (all in pixels of a screen at three pixels a dp,
+     * as the style file states them), and the colour of its text.
+     */
+    fun debugSettings(
+        enableDebugPanel: Boolean? = null,
+        showsZoomBadge: Boolean? = null,
+        coordinateScale: Float? = null,
+        diagnosticsScale: Float? = null,
+        leftPadding: Float? = null,
+        topPadding: Float? = null,
+        sectionSpacing: Float? = null,
+        @ColorInt textColor: Int? = null,
+    ) = changed(
+        "debug.enableDebugPanel" to enableDebugPanel?.json(),
+        "debug.showsZoomBadge" to showsZoomBadge?.json(),
+        "debug.coordinateScale" to coordinateScale?.coerceAtLeast(1f)?.json(),
+        "debug.diagnosticsScale" to diagnosticsScale?.coerceAtLeast(1f)?.json(),
+        "debug.leftPadding" to leftPadding?.coerceAtLeast(0f)?.json(),
+        "debug.topPadding" to topPadding?.coerceAtLeast(0f)?.json(),
+        "debug.sectionSpacing" to sectionSpacing?.coerceAtLeast(0f)?.json(),
+        "debug.textColor" to textColor?.let { "[${Color.red(it) / 255f},${Color.green(it) / 255f},${Color.blue(it) / 255f}]" },
+    )
+
+    /**
      * Hides every control drawn over the map at once, for a clean frame:
      * the camera's on-screen controls and the drag zones. Each keeps its
      * own setting, so `controlsHidden(false)` brings them back as they

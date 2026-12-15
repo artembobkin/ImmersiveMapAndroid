@@ -29,6 +29,7 @@ import android.view.SurfaceView
 import android.view.TextureView
 import android.view.VelocityTracker
 import android.widget.FrameLayout
+import io.github.artembobkin.immersivemap.engine.DebugPanel
 import io.github.artembobkin.immersivemap.engine.AttributionBadge
 import io.github.artembobkin.immersivemap.engine.FlightAltitudeStyle
 import io.github.artembobkin.immersivemap.engine.FlightRouteStyle
@@ -416,6 +417,31 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         main.post { completion(landed) }
     }
 
+    /** Called on the main thread with the debug panel to draw, null with none, when the settings are taken. */
+    internal var onDebugPanel: ((DebugPanel?) -> Unit)? = null
+
+    /** Called on the main thread with what the debug panel shows, a few times a second while it is on. */
+    internal var onDebugFrame: ((DebugFrame) -> Unit)? = null
+
+    /** Whether the debug panel is on. Render thread only. */
+    private var reportsDebug = false
+    private var debugReportedNanos = 0L
+    private var debugFrames = 0
+
+    /** Tells the debug panel of the frames since it was last told, at most [DEBUG_REPORTS_PER_SECOND] times a second. Render thread. */
+    private fun reportDebug(engine: ImmersiveMapEngine, woke: Long, frameTimeNanos: Long) {
+        debugFrames += 1
+        val since = frameTimeNanos - debugReportedNanos
+        if (since < NANOS_PER_SECOND / DEBUG_REPORTS_PER_SECOND) return
+        val report = engine.debugReport() ?: return
+        // After a rest the rate is of no use: one frame in a long while.
+        val rate = if (since < NANOS_PER_SECOND * 2) debugFrames * NANOS_PER_SECOND / since else 0.0
+        val frame = DebugFrame(report, (System.nanoTime() - woke) / 1.0e6, rate)
+        debugReportedNanos = frameTimeNanos
+        debugFrames = 0
+        main.post { onDebugFrame?.invoke(frame) }
+    }
+
     /** Tells the controller where the camera stands when a frame moved it. Render thread. */
     private fun reportCamera(engine: ImmersiveMapEngine) {
         val controller = cameraController ?: return
@@ -640,6 +666,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 main.post { listener(frame) }
             }
             frameIndex += 1
+            if (reportsDebug) reportDebug(engine, woke, frameTimeNanos)
             reportCamera(engine)
             reportAnnotations(engine)
             if (gridAsksLabels) askGridLabels(engine)
@@ -819,6 +846,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val hidden = gestures.areControlsHidden
         main.post { onControlsHidden?.invoke(hidden) }
         gridRules = engine.tileGridSelection()
+        val panel = engine.debugPanel()
+        // Hidden controls hide the panel with them, and a hidden panel costs a frame nothing.
+        reportsDebug = panel.isEnabled && !hidden
+        main.post { onDebugPanel?.invoke(panel.takeIf { reportsDebug }) }
         val reuse = engine.viewReuse()
         parkedTimeToLiveMillis = if (reuse.isEnabled) (reuse.parkedTimeToLive * MILLIS_PER_SECOND).toLong().coerceAtLeast(0L) else 0L
         val loop = engine.renderLoop()
@@ -1445,6 +1476,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         const val ROTATION_SLOP = 0.06
 
         /** The gestures the tile grid may pick by, as the engine numbers them (`TileGridSelection.gesture`). */
+        const val DEBUG_REPORTS_PER_SECOND = 4
         const val GRID_TAP = 0
         const val GRID_DOUBLE_TAP = 1
         const val GRID_LONG_PRESS = 2

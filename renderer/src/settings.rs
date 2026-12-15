@@ -91,6 +91,23 @@ pub struct ViewReuseSettings {
     pub parked_time_to_live: f64,
 }
 
+/// The debug panel over the map: the style file's `debug`. The host draws
+/// it, with the camera's place and what the frames cost. The sizes are
+/// pixels of a screen at three pixels a point.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DebugSettings {
+    pub enable_debug_panel: bool,
+    /// Whether the panel shows the camera's zoom large in the top trailing corner.
+    pub shows_zoom_badge: bool,
+    pub coordinate_scale: f32,
+    pub diagnostics_scale: f32,
+    pub left_padding: f32,
+    pub top_padding: f32,
+    pub section_spacing: f32,
+    pub text_color: [f32; 3],
+}
+
 /// The badge's size: its text and the insets round it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -205,6 +222,8 @@ pub struct MapSettings {
     pub render_loop: RenderLoopSettings,
     /// Whether and how long a map with no window is kept (`viewReuse`).
     pub view_reuse: ViewReuseSettings,
+    /// The debug panel the host draws over the map (`debug`).
+    pub debug: DebugSettings,
     /// The badge of the data's credits (`attribution`).
     pub attribution: AttributionSettings,
     /// What moves the camera between the gestures (`camera`, the rest of it).
@@ -485,6 +504,7 @@ struct SettingsRepr {
     post_processing: PostProcessingRepr,
     render_loop: RenderLoopSettings,
     view_reuse: ViewReuseSettings,
+    debug: DebugSettings,
     camera: CameraRepr,
     presentation: PresentationRepr,
     map_style: MapStyleRepr,
@@ -875,6 +895,7 @@ impl MapSettings {
                 drag_zoom_velocity_limit: camera.drag_zoom_velocity_limit,
             },
             render_loop: repr.render_loop,
+            debug: repr.debug,
             view_reuse: ViewReuseSettings { is_enabled: repr.view_reuse.is_enabled, parked_time_to_live: if repr.view_reuse.parked_time_to_live.is_finite() { repr.view_reuse.parked_time_to_live.max(0.0) } else { 0.0 } },
             attribution: {
                 let badge = repr.attribution;
@@ -1232,6 +1253,14 @@ mod tests {
             ("tiles.cache.preparedDiskCacheSizeInBytes", "1048576"),
             ("renderLoop.forceContinuousRendering", "true"),
             ("viewReuse.isEnabled", "false"),
+            ("debug.enableDebugPanel", "true"),
+            ("debug.showsZoomBadge", "false"),
+            ("debug.coordinateScale", "70"),
+            ("debug.diagnosticsScale", "50"),
+            ("debug.leftPadding", "40"),
+            ("debug.topPadding", "120"),
+            ("debug.sectionSpacing", "20"),
+            ("debug.textColor", "[1,1,1]"),
             ("viewReuse.parkedTimeToLive", "12.5"),
             ("renderLoop.interactionFramesPerSecond", "90"),
             ("renderLoop.labelFadeFramesPerSecond", "20"),

@@ -393,6 +393,7 @@ pub struct MapEngine {
     gestures: GestureSettings,
     render_loop: RenderLoopSettings,
     view_reuse: crate::settings::ViewReuseSettings,
+    debug: crate::settings::DebugSettings,
     /// Whether the text is drawn with the host's fonts, as the engine was made.
     draws_system_glyphs: bool,
     /// What the engine was made with (`MapSettings::smooths_edges`).
@@ -659,6 +660,7 @@ impl MapEngine {
             gestures: settings.gestures,
             render_loop: settings.render_loop,
             view_reuse: settings.view_reuse,
+            debug: settings.debug,
             draws_system_glyphs,
             smooth_edges: settings.smooths_edges(),
             tile_source: (settings.tile_source.clone(), tiles.lays_overview(&settings.overview).then(|| settings.overview.source.clone())),
@@ -830,6 +832,7 @@ impl MapEngine {
         }
         self.render_loop = settings.render_loop;
         self.view_reuse = settings.view_reuse;
+        self.debug = settings.debug;
         self.flat_tiles.set_ground_flattening(settings.ground_flattening.clone());
         if let Err(error) = self.output.set_fxaa(settings.fxaa_enabled) {
             log::error!("the frame's smoothing was not changed: {error}");
@@ -1523,6 +1526,16 @@ impl MapEngine {
         let view_height = self.height as f64 / self.pixels_per_point;
         let base = self.pitch_follow.pending_target().unwrap_or(state.pitch);
         self.set_pitch_target(base + tilt_drag_pitch_delta(translation_y, view_height, maximum_pitch, self.gestures.tilt_gesture_sensitivity), now);
+    }
+
+    /// The debug panel the host draws over the map, as the style file states it.
+    pub fn debug_settings(&self) -> crate::settings::DebugSettings {
+        self.debug
+    }
+
+    /// The zoom the frame's tiles are planned by: the camera's, eased.
+    pub fn planning_zoom(&self) -> f64 {
+        self.camera.planning_zoom()
     }
 
     /// Whether and how long the host keeps the engine of a map with no window, as the style file states it.

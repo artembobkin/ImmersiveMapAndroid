@@ -307,6 +307,46 @@ pub struct PathFollowOptions {
     pub eases_out: bool,
 }
 
+/// The debug panel over the map (the style file's `debug`): whether it is
+/// shown, with the zoom badge or not, and its sizes in pixels of a screen
+/// at three pixels a point.
+#[derive(uniffi::Record)]
+pub struct DebugPanel {
+    pub is_enabled: bool,
+    pub shows_zoom_badge: bool,
+    pub coordinate_scale: f32,
+    pub diagnostics_scale: f32,
+    pub left_padding: f32,
+    pub top_padding: f32,
+    pub section_spacing: f32,
+    pub text_color: Vec<f32>,
+}
+
+/// What a frame drew, for the debug panel.
+#[derive(uniffi::Record, Clone, Copy)]
+pub struct FrameReport {
+    pub tiles: u32,
+    pub target_zoom: i32,
+    /// The tiles in memory, and what their meshes take there.
+    pub resident_tiles: u32,
+    pub resident_megabytes: f64,
+    pub labels: u32,
+    pub pins: u32,
+    pub is_spherical: bool,
+}
+
+/// What the debug panel shows.
+#[derive(uniffi::Record)]
+pub struct DebugReport {
+    /// The camera's latitude and longitude, degrees, its zoom, and its bearing and pitch, radians.
+    pub camera: Vec<f64>,
+    pub planning_zoom: f64,
+    pub pending_tiles: u32,
+    /// How long the GPU worked on the last frame known to be done, where the device says.
+    pub gpu_milliseconds: Option<f64>,
+    pub frame: FrameReport,
+}
+
 /// Whether a map that left the screen keeps its engine, and for how many seconds (the style file's `viewReuse`).
 #[derive(uniffi::Record)]
 pub struct ViewReuse {
@@ -455,6 +495,8 @@ pub struct FramePicture {
 #[derive(uniffi::Object)]
 pub struct ImmersiveMapEngine {
     drawing: Mutex<Drawing>,
+    /// What the last frame drew, for the debug panel.
+    last_frame: Mutex<Option<FrameReport>>,
     /// The app's label images, kept for the tile grid's font: a map that
     /// draws its names in the system's fonts reads the bold atlas only when
     /// a grid first has a text in view.
@@ -496,7 +538,7 @@ impl ImmersiveMapEngine {
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: Some(window), frame_pictures: Vec::new() }), labels }))
+        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: Some(window), frame_pictures: Vec::new() }), labels, last_frame: Mutex::new(None) }))
     }
 
     /// An engine with no window, drawing to a picture of its own of
@@ -513,7 +555,7 @@ impl ImmersiveMapEngine {
             log::error!("the engine could not be made: {error}");
             MapEngineError::Creation { reason: error.to_string() }
         })?;
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: None, frame_pictures: Vec::new() }), labels }))
+        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: None, frame_pictures: Vec::new() }), labels, last_frame: Mutex::new(None) }))
     }
 
     /// Holds the frames' clock at `seconds`, or lets it run again with
@@ -562,7 +604,19 @@ impl ImmersiveMapEngine {
         let (tiles, wants_font) = {
             let mut engine = self.engine();
             let tiles = match engine.render() {
-                Ok(stats) => stats.tiles as i32,
+                Ok(stats) => {
+                    let report = FrameReport {
+                        tiles: stats.tiles as u32,
+                        target_zoom: stats.target_zoom,
+                        resident_tiles: stats.tile_stats.resident as u32,
+                        resident_megabytes: stats.tile_stats.resident_bytes as f64 / 1_048_576.0,
+                        labels: (stats.labels_shown + stats.surface_names_shown) as u32,
+                        pins: stats.pins_shown as u32,
+                        is_spherical: stats.spherical,
+                    };
+                    *self.last_frame.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(report);
+                    stats.tiles as i32
+                }
                 Err(why) => {
                     log::error!("the frame was not drawn: {why}");
                     -1
@@ -968,6 +1022,35 @@ impl ImmersiveMapEngine {
     /// The bearing and the pitch a control asks for, radians: the camera eases to them from `now`, seconds.
     pub fn set_angle_target(&self, bearing: f64, pitch: f64, now: f64) {
         self.engine().set_angle_target(bearing, pitch, now);
+    }
+
+    /// The debug panel the view draws over the map, as the style file states it.
+    pub fn debug_panel(&self) -> DebugPanel {
+        let settings = self.engine().debug_settings();
+        DebugPanel {
+            is_enabled: settings.enable_debug_panel,
+            shows_zoom_badge: settings.shows_zoom_badge,
+            coordinate_scale: settings.coordinate_scale,
+            diagnostics_scale: settings.diagnostics_scale,
+            left_padding: settings.left_padding,
+            top_padding: settings.top_padding,
+            section_spacing: settings.section_spacing,
+            text_color: settings.text_color.to_vec(),
+        }
+    }
+
+    /// What the debug panel shows of the frame last drawn and of the
+    /// engine now, none before the first frame.
+    pub fn debug_report(&self) -> Option<DebugReport> {
+        let frame = (*self.last_frame.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))?;
+        let engine = self.engine();
+        Some(DebugReport {
+            camera: engine.camera_position().to_vec(),
+            planning_zoom: engine.planning_zoom(),
+            pending_tiles: engine.pending_tiles() as u32,
+            gpu_milliseconds: engine.last_gpu_seconds().map(|seconds| seconds * 1000.0),
+            frame,
+        })
     }
 
     /// Whether and how long the view keeps the engine of a map with no window, as the style file states it.

@@ -3,6 +3,7 @@
 
 package io.github.artembobkin.immersivemap
 
+import io.github.artembobkin.immersivemap.engine.DebugPanel
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -175,6 +176,8 @@ fun ImmersiveMap(
 ) {
     var annotationPoints by remember { mutableStateOf<AnnotationPoints?>(null) }
     val annotationCapture = remember { AnnotationCapture() }
+    var debugPanel by remember { mutableStateOf<DebugPanel?>(null) }
+    var debugFrame by remember { mutableStateOf<DebugFrame?>(null) }
     var credits by remember { mutableStateOf(emptyList<String>()) }
     var badge by remember { mutableStateOf<AttributionBadge?>(null) }
     var controlsHidden by remember { mutableStateOf(false) }
@@ -193,6 +196,8 @@ fun ImmersiveMap(
                     view.onCredits = { credits = it }
                     view.onControlsHidden = { controlsHidden = it }
                     view.onAnnotationPoints = { annotationPoints = it }
+                    view.onDebugPanel = { debugPanel = it }
+                    view.onDebugFrame = { debugFrame = it }
                     view.onAttribution = {
                         badge = it
                         AttributionHiddenNotice.warnIfWarranted(it)
@@ -228,12 +233,15 @@ fun ImmersiveMap(
                 view.onCredits = null
                 view.onControlsHidden = null
                 view.onAnnotationPoints = null
+                view.onDebugPanel = null
+                view.onDebugFrame = null
                 view.onAttribution = null
                 view.annotationPictures = null
                 ParkedMapViews.park(view)
             },
         )
         // Under the credits and the controls, over the map.
+        debugPanel?.let { ImmersiveMapDebugOverlay(it, debugFrame) }
         annotations?.let { ImmersiveMapAnnotationsOverlay(it, annotationCapture.takeIf { tourVideoRecorder != null }) { annotationPoints } }
         badge?.let { ImmersiveMapAttributionBadge(credits, it) }
         if (cameraControls && camera != null && !controlsHidden) ImmersiveMapCameraControlsOverlay(camera, cameraControlsMaximumPitch)
