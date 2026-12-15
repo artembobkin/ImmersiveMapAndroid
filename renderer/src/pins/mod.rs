@@ -292,7 +292,7 @@ impl PinsSubsystem {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             cull: Cull::None,
             // Over everything the overlay drew before, in the order of the records.
-            depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false },
+            depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false, bias: 0 },
             stencil: None,
             color: Color::Blended(Blend::OVER),
             subpass: Subpass::Overlay,

@@ -158,7 +158,7 @@ impl SurfaceLabelSubsystem {
             // Every glyph is counter-clockwise in render space and no surface's projection mirrors: culling removes the far side of the planet.
             cull: Cull::Clockwise,
             // Tested against the ground and never written.
-            depth: DepthTest { compare: vk::CompareOp::LESS, writes: false },
+            depth: DepthTest { compare: vk::CompareOp::LESS, writes: false, bias: 0 },
             stencil: None,
             color: Color::Blended(Blend::OVER),
             subpass: Subpass::World,

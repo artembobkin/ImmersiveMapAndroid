@@ -20,9 +20,17 @@
 //! modules are the variant of the unroll's cut the device runs: a clip
 //! distance where it has `clip-distances`, a discard elsewhere.
 //!
-//! The groups are the web's. The relief's variants are left out until
-//! the relief is ported: every flat class binds the relief's empty group,
-//! as the web does on the plane.
+//! The groups are the web's, the relief's (group 3) in every flat class's
+//! layout: a draw on the plane binds its empty group, as the web does.
+//!
+//! The relief's (`ReliefPipelines`, made only for a map with the relief
+//! on): each flat class's variant on the relief (`kTileGroundRelief`), the
+//! vertex raised by the terrain bound at group 3, and the placement
+//! prepass on the raised grid (placement-relief.wgsl). Over the relief what
+//! lies on the ground keeps over it by a depth bias that scales with the
+//! slope, but for the opaque fills, which write the ground's depth, and the
+//! roads' edge lines, which are pulled toward the eye in the vertex stage
+//! instead (`kTileReliefLineDepthPull`).
 
 use std::sync::Arc;
 
@@ -58,6 +66,9 @@ pub const OVERVIEW_FADE_BYTES: u64 = 64;
 pub const GROUND_FOG_BYTES: u64 = 80;
 pub const SHADOW_BYTES: u64 = 288;
 pub const GROUND_RELIEF_BYTES: u64 = 144;
+/// How far the relief's road edge lines are pulled toward the eye in place
+/// of a depth bias, a share of the clip w (`kTileReliefLineDepthPull`).
+pub const TILE_RELIEF_LINE_DEPTH_PULL: f64 = 2e-6;
 pub const TILE_DRAW_BYTES: u64 = 80;
 /// One colour of the frame's palette, a `vec4f`.
 pub const PALETTE_COLOR_BYTES: u64 = 16;
@@ -134,22 +145,45 @@ impl FlatTileClass {
         !matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::RoadOpaque)
     }
 
-    /// The override constants of the class's variant (`kTile*`).
-    fn constants(self) -> [(&'static str, f64); 5] {
+    /// The override constants of the class's variant (`kTile*`), on the relief with `relief`.
+    fn constants(self, relief: bool) -> [(&'static str, f64); 5] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             ("kTileLineFields", flag(!matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::Fills))),
             ("kTileRoadRibbons", flag(self.is_road())),
             ("kTileRoadBlended", flag(matches!(self, FlatTileClass::RoadBlended | FlatTileClass::RoadEdgeLines))),
-            ("kTileGroundRelief", 0.0),
-            ("kTileReliefLineDepthPull", 0.0),
+            ("kTileGroundRelief", flag(relief)),
+            ("kTileReliefLineDepthPull", if relief && self == FlatTileClass::RoadEdgeLines { TILE_RELIEF_LINE_DEPTH_PULL } else { 0.0 }),
         ]
     }
 
-    /// The depth the class is drawn over (`flatTileDepthStencil`), on the plane.
-    pub(super) fn depth(self) -> DepthTest {
+    /// The depth the class is drawn over (`flatTileDepthStencil`), on the
+    /// plane, or on the relief with `relief`: there what lies on the ground
+    /// keeps over it by a bias toward the eye that scales with the slope
+    /// (the Swift `setDepthBias(-1, slopeScale: -1)`).
+    pub(super) fn depth(self, relief: bool) -> DepthTest {
         let compare = if self == FlatTileClass::OpaqueFills { vk::CompareOp::LESS_OR_EQUAL } else { vk::CompareOp::LESS };
-        DepthTest { compare, writes: matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::RoadOpaque | FlatTileClass::RoadBlended) }
+        let biased = relief && !matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::RoadEdgeLines);
+        DepthTest { compare, writes: matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::RoadOpaque | FlatTileClass::RoadBlended), bias: if biased { -1 } else { 0 } }
+    }
+
+    /// The class's pipeline over `tile`, the flat tile shader, on the relief with `relief`.
+    fn description<'a>(self, relief: bool, tile: &'a Shader, constants: &'a [(&'static str, f64)], groups: &'a [&'a GroupLayout], buffers: &'a [VertexBuffer<'a>]) -> PipelineDescription<'a> {
+        PipelineDescription {
+            name: if relief { "tile relief" } else { "tile" },
+            shader: tile,
+            constants,
+            vertex: "tileVertex",
+            fragment: if self.is_road() { "tileRoadFragment" } else { "tileFragment" },
+            groups,
+            buffers,
+            topology: if self == FlatTileClass::RoadEdgeLines { vk::PrimitiveTopology::LINE_LIST } else { vk::PrimitiveTopology::TRIANGLE_LIST },
+            cull: if self == FlatTileClass::RoadEdgeLines { Cull::None } else { Cull::Clockwise },
+            depth: self.depth(relief),
+            stencil: Some(self.stencil()),
+            color: if self.is_blended() { Color::Blended(Blend::OVER) } else { Color::Replaced },
+            subpass: Subpass::World,
+        }
     }
 
     /// The marks it keeps to: its source's, and what stands on the ground but for the opaque fills, which lie under it.
@@ -232,22 +266,8 @@ impl FlatTilePipelines {
         let flat_vertices = [VertexBuffer { stride: 16, is_per_instance: false, attributes: &TILE_VERTEX }];
         let sphere_vertices = [VertexBuffer { attributes: &TILE_VERTEX[..4], ..flat_vertices[0] }];
 
-        let flat_constants = FlatTileClass::ALL.map(FlatTileClass::constants);
-        let flat = FlatTileClass::ALL.iter().zip(&flat_constants).map(|(&class, constants)| PipelineDescription {
-            name: "tile",
-            shader: &tile,
-            constants,
-            vertex: "tileVertex",
-            fragment: if class.is_road() { "tileRoadFragment" } else { "tileFragment" },
-            groups: &flat_groups,
-            buffers: &flat_vertices,
-            topology: if class == FlatTileClass::RoadEdgeLines { vk::PrimitiveTopology::LINE_LIST } else { vk::PrimitiveTopology::TRIANGLE_LIST },
-            cull: if class == FlatTileClass::RoadEdgeLines { Cull::None } else { Cull::Clockwise },
-            depth: class.depth(),
-            stencil: Some(class.stencil()),
-            color: if class.is_blended() { Color::Blended(Blend::OVER) } else { Color::Replaced },
-            subpass: Subpass::World,
-        });
+        let flat_constants = FlatTileClass::ALL.map(|class| class.constants(false));
+        let flat = FlatTileClass::ALL.iter().zip(&flat_constants).map(|(&class, constants)| class.description(false, &tile, constants, &flat_groups, &flat_vertices));
         let mut descriptions: Vec<PipelineDescription<'_>> = flat.collect();
 
         // The placement prepass: the depth always passes and is never
@@ -262,7 +282,7 @@ impl FlatTilePipelines {
             buffers: &[],
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             cull: Cull::Clockwise,
-            depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false },
+            depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false, bias: 0 },
             stencil: Some(StencilTest { compare: vk::CompareOp::ALWAYS, pass: vk::StencilOp::REPLACE, read_mask: 0, write_mask: stencil::PRIORITY_MASK }),
             color: Color::Kept,
             subpass: Subpass::World,
@@ -278,7 +298,7 @@ impl FlatTilePipelines {
             fragment: "tileSphereFragment",
             groups: sphere_groups,
             buffers: &sphere_vertices,
-            depth: class.depth_stencil_class().depth(),
+            depth: class.depth_stencil_class().depth(false),
             stencil: Some(class.depth_stencil_class().stencil()),
             color: if *class == SphereTileClass::OpaqueFills { Color::Replaced } else { Color::Blended(Blend::OVER) },
             ..placement
@@ -309,7 +329,7 @@ impl FlatTilePipelines {
             vertex: "globeCapVertex",
             fragment: "globeCapFragment",
             buffers: &[GRID_VERTEX],
-            depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: true },
+            depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: true, bias: 0 },
             stencil: None,
             color: Color::Blended(Blend::OVER),
             ..placement
@@ -335,6 +355,70 @@ impl FlatTilePipelines {
         &self.sphere_placement[usize::from(morph)]
     }
 
+    pub fn pipeline(&self, class: FlatTileClass) -> &Pipeline {
+        &self.classes[class as usize]
+    }
+}
+
+/// The relief's pipelines, made for a map with the relief on: every flat
+/// class's variant on the relief, and the placement prepass on the raised
+/// grid (the web's `PlacementPipeline` relief passes).
+pub struct ReliefPipelines {
+    classes: Vec<Pipeline>,
+    /// The ground's depth, written behind the surface by one step and one
+    /// step of its slope, so its own mark, the same grid drawn again,
+    /// passes less-equal against it through the rasterizer's rounding: on
+    /// the raised grid, and on the plane for a square whose terrain is not in.
+    pub ground_depth: Pipeline,
+    pub flat_ground_depth: Pipeline,
+    /// The marks, where a placement's ground is the one in front, the depth left as it is.
+    pub marks: Pipeline,
+    pub flat_marks: Pipeline,
+    /// One triangle over the screen that puts the depth back to the far plane after the marks.
+    pub depth_reset: Pipeline,
+}
+
+impl ReliefPipelines {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, layouts: &TileLayouts) -> Result<ReliefPipelines, VulkanError> {
+        let tile = Shader::new("tile", &tile_shader())?;
+        let marks = Shader::new("placement relief", &map_shaders::module("tile/shaders/placement-relief.wgsl").expect("map-shaders has the relief's placement shader"))?;
+        // Group 2 is the styles', which the placement leaves alone: one layout for all of them.
+        let groups = [&layouts.frame, &layouts.draws, &layouts.styles, &layouts.relief];
+        let vertices = [VertexBuffer { stride: 16, is_per_instance: false, attributes: &TILE_VERTEX }];
+        let constants = FlatTileClass::ALL.map(|class| class.constants(true));
+        let mut descriptions: Vec<PipelineDescription<'_>> = FlatTileClass::ALL.iter().zip(&constants).map(|(&class, constants)| class.description(true, &tile, constants, &groups, &vertices)).collect();
+
+        let mark = StencilTest { compare: vk::CompareOp::ALWAYS, pass: vk::StencilOp::REPLACE, read_mask: 0, write_mask: stencil::PRIORITY_MASK };
+        let ground = PipelineDescription {
+            name: "placement relief depth",
+            shader: &marks,
+            constants: &[],
+            vertex: "placementReliefVertex",
+            fragment: "placementReliefFragment",
+            groups: &groups,
+            buffers: &[GRID_VERTEX],
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: Cull::Clockwise,
+            depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: true, bias: 1 },
+            stencil: None,
+            color: Color::Kept,
+            subpass: Subpass::World,
+        };
+        let tested = PipelineDescription { name: "placement relief marks", depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: false, bias: 0 }, stencil: Some(mark), ..ground };
+        descriptions.extend([
+            ground,
+            PipelineDescription { name: "placement flat depth", vertex: "placementGridVertex", ..ground },
+            tested,
+            PipelineDescription { name: "placement flat marks", vertex: "placementGridVertex", ..tested },
+            PipelineDescription { name: "placement depth reset", vertex: "placementDepthResetVertex", buffers: &[], depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: true, bias: 0 }, ..ground },
+        ]);
+        let mut built = Pipeline::all(device, pass, &descriptions)?.into_iter();
+        let classes = built.by_ref().take(FlatTileClass::ALL.len()).collect();
+        let mut next = || built.next().expect("a pipeline for each description");
+        Ok(ReliefPipelines { classes, ground_depth: next(), flat_ground_depth: next(), marks: next(), flat_marks: next(), depth_reset: next() })
+    }
+
+    /// A class's variant on the relief.
     pub fn pipeline(&self, class: FlatTileClass) -> &Pipeline {
         &self.classes[class as usize]
     }

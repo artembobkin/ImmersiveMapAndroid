@@ -100,7 +100,7 @@ impl RasterPipelines {
                 buffers: &[VertexBuffer { stride: 16, is_per_instance: false, attributes: &TILE_VERTEX[..2] }],
                 topology: vk::PrimitiveTopology::TRIANGLE_LIST,
                 cull: Cull::None,
-                depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false },
+                depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false, bias: 0 },
                 stencil: None,
                 color: Color::Blended(Blend::OVER),
                 subpass: Subpass::World,
@@ -113,6 +113,7 @@ impl RasterPipelines {
             &PipelineDescription {
                 name: "raster tile",
                 shader: &flat_shader,
+                // The pictures lie on the plane, on the relief too, until its raster variant comes.
                 constants: &[("kTileRasterMipLevelBias", rasterization.mip_level_bias), ("kTileRasterRelief", 0.0)],
                 vertex: "tileRasterFlatVertex",
                 fragment: "tileRasterFlatFragment",
@@ -121,7 +122,7 @@ impl RasterPipelines {
                 topology: vk::PrimitiveTopology::TRIANGLE_LIST,
                 cull: Cull::Clockwise,
                 // Where the opaque fills lie, kept to its source's marks as they are.
-                depth: FlatTileClass::OpaqueFills.depth(),
+                depth: FlatTileClass::OpaqueFills.depth(false),
                 stencil: Some(FlatTileClass::OpaqueFills.stencil()),
                 color: Color::Replaced,
                 subpass: Subpass::World,
@@ -143,7 +144,7 @@ impl RasterPipelines {
                     topology: vk::PrimitiveTopology::TRIANGLE_LIST,
                     // The far side of the planet goes by its orientation, as the sphere's tiles'.
                     cull: Cull::Clockwise,
-                    depth: FlatTileClass::OpaqueFills.depth(),
+                    depth: FlatTileClass::OpaqueFills.depth(false),
                     stencil: Some(FlatTileClass::OpaqueFills.stencil()),
                     color: Color::Replaced,
                     subpass: Subpass::World,

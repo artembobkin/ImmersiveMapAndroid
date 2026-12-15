@@ -237,7 +237,7 @@ impl StarfieldSubsystem {
                 topology: vk::PrimitiveTopology::TRIANGLE_LIST,
                 cull: Cull::None,
                 // At the far plane against the cleared depth, never written (the Swift `skyBackdropDepthState`).
-                depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: false },
+                depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: false, bias: 0 },
                 stencil: None,
                 color: Color::Blended(Blend::ADDED),
                 subpass: Subpass::World,

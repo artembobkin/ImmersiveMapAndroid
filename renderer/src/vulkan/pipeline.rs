@@ -40,6 +40,9 @@ pub enum Cull {
 pub struct DepthTest {
     pub compare: vk::CompareOp,
     pub writes: bool,
+    /// How far the depth is moved, by this many of the depth's steps and as
+    /// many of its slope: toward the eye below 0, away above, 0 for none.
+    pub bias: i32,
 }
 
 /// The stencil a fragment is tested against with the draw's reference, and what it leaves where it passes.
@@ -185,7 +188,8 @@ impl Pipeline {
             Cull::Clockwise => (vk::CullModeFlags::BACK, vk::FrontFace::COUNTER_CLOCKWISE),
             Cull::CounterClockwise => (vk::CullModeFlags::BACK, vk::FrontFace::CLOCKWISE),
         };
-        let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0).cull_mode(cull).front_face(front);
+        let bias = description.depth.bias as f32;
+        let raster = vk::PipelineRasterizationStateCreateInfo::default().line_width(1.0).cull_mode(cull).front_face(front).depth_bias_enable(bias != 0.0).depth_bias_constant_factor(bias).depth_bias_slope_factor(bias);
         let samples = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(pass.samples(description.subpass));
         let face = description.stencil.map_or_else(vk::StencilOpState::default, |stencil| vk::StencilOpState {
             fail_op: vk::StencilOp::KEEP,

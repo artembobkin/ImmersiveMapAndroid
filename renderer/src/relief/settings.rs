@@ -182,6 +182,13 @@ pub fn ground_relief_tile_zoom(relief: &GroundReliefSettings, deepest_tile_zoom:
     zoom.min(deepest_tile_zoom).max(0)
 }
 
+/// The tile zoom the workers parse the ground raised from
+/// (`loader::ParseSettings::ground_relief_tile_zoom`), before the tileset's
+/// deepest zoom bounds it: `None` with the relief off.
+pub fn ground_relief_parse_tile_zoom(relief: &GroundReliefSettings) -> Option<i32> {
+    relief.is_enabled.then(|| ground_relief_tile_zoom(relief, i32::MAX))
+}
+
 /// The credit of the terrain's source (the web's `groundReliefCredit`),
 /// laid on the attribution line after the overview's while the relief is
 /// on, at the camera zooms the relief stands out of the plane at, from

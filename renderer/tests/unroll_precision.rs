@@ -164,7 +164,7 @@ fn chartFragment(in: Charted) -> @location(0) vec4f {{
             buffers: &[VertexBuffer { stride: 8, is_per_instance: true, attributes: &[(0, vk::Format::R32G32_SFLOAT, 0)] }],
             topology: vk::PrimitiveTopology::TRIANGLE_STRIP,
             cull: Cull::None,
-            depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false },
+            depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false, bias: 0 },
             stencil: None,
             color: Color::Replaced,
             subpass: Subpass::World,

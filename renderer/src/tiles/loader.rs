@@ -132,6 +132,12 @@ pub struct ParseSettings {
     /// model to draw them with.
     pub trees_maximum_per_tile: i32,
     pub ground_flattening: GroundFlatteningSettings,
+    /// The tile zoom the ground relief stands from while it is on
+    /// (`relief::settings::ground_relief_tile_zoom` of the deepest zoom
+    /// there is), `None` off: from there the ground is flattened whatever
+    /// the flattening's own settings, and its roads and lines take a vertex
+    /// at every crossing of the grid, to rise with the terrain.
+    pub ground_relief_tile_zoom: Option<i32>,
 }
 
 pub struct Landed {
@@ -217,7 +223,7 @@ pub struct TileLoader {
 /// palette, with the labels `labels` can set (the baked atlases' Latin and
 /// Cyrillic, or every script of the system's fonts) in the settings'
 /// language when there is a layout and the settings say, the ground
-/// flattened as they say, without the relief, which this port does not draw yet.
+/// flattened as they say, or from the relief's tile zoom with the relief on.
 /// The buildings are extruded from `buildings::MINIMUM_SOURCE_ZOOM`, and a
 /// tile coarser than `deepest_zoom`, the tileset's deepest, keeps them by
 /// quarters, its merged buildings standing as groups (the web's
@@ -233,7 +239,12 @@ fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom
     let options = TileParseOptions {
         building_deepest_source_zoom: Some(deepest_zoom),
         // Without a zoom of its own the flattening is the deepest tiles': the ones the camera stands among.
-        ground_flattening_from_tile_zoom: flattening.is_enabled.then(|| flattening.from_tile_zoom.unwrap_or(deepest_zoom)),
+        // On the relief the ground rises from the relief's zoom, which a tileset stopping short of it flattens from its deepest.
+        ground_flattening_from_tile_zoom: match settings.ground_relief_tile_zoom {
+            Some(zoom) => Some(zoom.min(deepest_zoom)),
+            None => flattening.is_enabled.then(|| flattening.from_tile_zoom.unwrap_or(deepest_zoom)),
+        },
+        ground_relief_enabled: settings.ground_relief_tile_zoom.is_some(),
         ground_flattening_grid: flattening.grid.clamp(*TileParseOptions::GROUND_FLATTENING_GRID_RANGE.start(), *TileParseOptions::GROUND_FLATTENING_GRID_RANGE.end()),
         ground_flattening_grid_by_tile_zoom: flattening.grid_by_tile_zoom.iter().map(|(&zoom, &grid)| (zoom, grid.clamp(*TileParseOptions::GROUND_FLATTENING_GRID_RANGE.start(), *TileParseOptions::GROUND_FLATTENING_GRID_RANGE.end()))).collect(),
         tree_minimum_source_zoom: (settings.trees_maximum_per_tile > 0).then_some(super::buildings::MINIMUM_SOURCE_ZOOM),

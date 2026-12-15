@@ -473,6 +473,64 @@ fn the_fixture_tiles_of_moscow_load_and_draw_the_ground_and_the_roads() {
     assert!(panned.tile_stats.placements > 0);
 }
 
+/// The fixtures' terrain directory, `terrain/` beside the archive.
+fn fixture_terrain() -> Option<PathBuf> {
+    let path = fixture_archive()?.with_file_name("terrain");
+    path.join("12-2135-1457.webp").is_file().then_some(path)
+}
+
+/// Draws until the tiles and the terrain have landed and a few frames more
+/// have drawn nothing new: the terrain asked for by a frame lands for the next.
+fn frame_with_terrain(engine: &mut MapEngine) {
+    let started = Instant::now();
+    let mut still = 0;
+    while still < 4 {
+        frame_with_tiles(engine);
+        still = if engine.is_loading() { 0 } else { still + 1 };
+        assert!(started.elapsed() < Duration::from_secs(120), "the terrain did not land in two minutes");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn the_relief_raises_the_mountains_round_zermatt_and_lies_flat_when_off() {
+    let Some(terrain) = fixture_terrain() else {
+        eprintln!("no terrain fixtures, the relief frame test is skipped");
+        return;
+    };
+    let mut settings = day();
+    settings.ground_relief.is_enabled = true;
+    settings.ground_relief.source.tile_url_template = format!("{}/{{z}}-{{x}}-{{y}}.webp", terrain.display());
+    settings.ground_relief.source.encoding = map_renderer::GroundReliefEncoding::Terrarium;
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
+    engine.set_frame_time(Some(0.0));
+    engine.set_uncovered_color(Some([1.0, 0.0, 1.0, 1.0]));
+    // Over the valley above Zermatt, looking south west to the Matterhorn,
+    // high enough to stay over the peaks: the camera does not follow the
+    // terrain yet.
+    engine.set_camera_position(46.0, 7.72, 10.6, 225.0, 25.0).expect("Zermatt");
+    frame_with_terrain(&mut engine);
+    let raised = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&raised, 1080, 1920, "zermatt-relief");
+
+    settings.ground_relief.is_enabled = false;
+    engine.set_settings(&settings);
+    frame_with_terrain(&mut engine);
+    let flat = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&flat, 1080, 1920, "zermatt-flat");
+
+    // The middle of the view lies on the fixtures' tiles: raised or flat,
+    // no pixel of it is left uncovered, no seam or hole between the tiles.
+    let middle: Vec<usize> = (900..1500).flat_map(|y| (200..880).map(move |x| (y * 1080 + x) * 4)).collect();
+    for (pixels, name) in [(&raised, "raised"), (&flat, "flat")] {
+        let uncovered = middle.iter().filter(|&&at| near([pixels[at], pixels[at + 1], pixels[at + 2]], UNCOVERED, 2)).count();
+        assert_eq!(uncovered, 0, "{uncovered} of {} pixels in the middle of the {name} frame are uncovered", middle.len());
+    }
+    // The mountains stand up out of the plane: much of the picture moves.
+    let moved = middle.iter().filter(|&&at| !near([raised[at], raised[at + 1], raised[at + 2]], [flat[at], flat[at + 1], flat[at + 2]], 12)).count();
+    assert!(moved * 4 > middle.len(), "the relief changes the frame: {moved} of {} pixels", middle.len());
+}
+
 /// The mean light of a frame's pixels in the middle of the view, 0 to 255.
 fn middle_light(pixels: &[u8]) -> f64 {
     let middle: Vec<usize> = (700..1220).flat_map(|y| (300..780).map(move |x| (y * 1080 + x) * 4)).collect();

@@ -125,7 +125,7 @@ impl GroundShadowMaskSubsystem {
                 topology: vk::PrimitiveTopology::TRIANGLE_LIST,
                 cull: Cull::None,
                 // The pass has no depth.
-                depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false },
+                depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false, bias: 0 },
                 stencil: None,
                 color: Color::Replaced,
                 subpass: Subpass::World,

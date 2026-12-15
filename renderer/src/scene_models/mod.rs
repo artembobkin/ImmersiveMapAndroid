@@ -97,7 +97,7 @@ impl Pipelines {
             buffers: &[positions],
             cull: Cull::None,
             // The outline on the ground, whatever stands before it.
-            depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false },
+            depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false, bias: 0 },
             stencil: Some(StencilTest { compare: vk::CompareOp::ALWAYS, pass: vk::StencilOp::REPLACE, read_mask: 0, write_mask: GROUND_HOLE_BIT }),
             color: Color::Kept,
             ..standing

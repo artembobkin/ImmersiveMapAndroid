@@ -669,7 +669,7 @@ impl LayersSubsystem {
                     // A zone's triangles are counter-clockwise in render space, as the ground's: culling removes the far side of the planet.
                     cull: Cull::Clockwise,
                     // Never against the ground's depth, or against it, so the ground nearer the camera hides the layer. Never written.
-                    depth: DepthTest { compare: if behind_terrain { vk::CompareOp::LESS } else { vk::CompareOp::ALWAYS }, writes: false },
+                    depth: DepthTest { compare: if behind_terrain { vk::CompareOp::LESS } else { vk::CompareOp::ALWAYS }, writes: false, bias: 0 },
                     // Not where a building or a tree stands: the reference is zero.
                     stencil: Some(StencilTest { compare: vk::CompareOp::EQUAL, pass: vk::StencilOp::KEEP, read_mask: stencil::SURFACE_MASK_BIT, write_mask: 0 }),
                     color: Color::Blended(Blend::OVER),

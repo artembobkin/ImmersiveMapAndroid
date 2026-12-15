@@ -59,7 +59,7 @@ impl CoverageGridSubsystem {
                 topology: vk::PrimitiveTopology::TRIANGLE_STRIP,
                 cull: Cull::None,
                 // Neither tested nor written: the squares are drawn in order, finer over coarser.
-                depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false },
+                depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false, bias: 0 },
                 stencil: None,
                 color: Color::Replaced,
                 subpass: Subpass::Overlay,

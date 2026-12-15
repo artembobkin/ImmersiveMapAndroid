@@ -280,7 +280,7 @@ impl TileSettings {
         let time_to_live = std::time::Duration::try_from_secs_f64(loading.disk_time_to_live).unwrap_or(std::time::Duration::MAX);
         let cache = self.cache_dir.as_ref().filter(|_| loading.keeps_on_disk).and_then(|dir| DiskCache::open(dir, &source.identity(), loading.disk_bytes, time_to_live, loading.clears_disk_on_launch).map_err(|why| log::warn!("no tile cache in {}: {why}", dir.display())).ok());
         let overview = self.overview(&settings.overview);
-        TileLoader::new(source, overview, cache, self.loader_threads.unwrap_or_else(|| TileLoader::default_threads(loading.maximum_concurrent_loads)), ParseSettings { style: settings.style.clone(), labels: LabelSettings { is_enabled: true, ..settings.labels.clone() }, trees_maximum_per_tile: 0, ground_flattening: settings.ground_flattening.clone() }, labels, maker)
+        TileLoader::new(source, overview, cache, self.loader_threads.unwrap_or_else(|| TileLoader::default_threads(loading.maximum_concurrent_loads)), ParseSettings { style: settings.style.clone(), labels: LabelSettings { is_enabled: true, ..settings.labels.clone() }, trees_maximum_per_tile: 0, ground_flattening: settings.ground_flattening.clone(), ground_relief_tile_zoom: crate::relief::settings::ground_relief_parse_tile_zoom(&settings.ground_relief) }, labels, maker)
     }
 }
 
@@ -408,6 +408,8 @@ pub struct MapEngine {
     /// The frames' clock: since the engine was made, or the time a host fixed.
     started: std::time::Instant,
     fixed_time: Option<f64>,
+    /// The camera was set outright since the last frame: the relief's rise snaps.
+    camera_jumped: bool,
     frame_number: u64,
     camera: CameraStateController,
     view: FrameView,
@@ -684,6 +686,7 @@ impl MapEngine {
             base_colors: base_colors(&settings.style),
             started: std::time::Instant::now(),
             fixed_time: None,
+            camera_jumped: true,
             frame_number: 0,
             camera,
             view: FrameView::new(),
@@ -867,6 +870,9 @@ impl MapEngine {
         self.view_reuse = settings.view_reuse;
         self.debug = settings.debug;
         self.flat_tiles.set_ground_flattening(settings.ground_flattening.clone());
+        if let Err(error) = self.flat_tiles.set_ground_relief(self.output.pass(), settings) {
+            log::error!("the ground relief was not changed: {error}");
+        }
         if let Err(error) = self.output.set_fxaa(settings.fxaa_enabled) {
             log::error!("the frame's smoothing was not changed: {error}");
         }
@@ -1372,6 +1378,7 @@ impl MapEngine {
         self.camera.set_camera_position(latitude, longitude, zoom, bearing, pitch).map_err(EngineError::Camera)?;
         self.constrain();
         self.animated_zoom.snap();
+        self.camera_jumped = true;
         Ok(())
     }
 
@@ -1860,20 +1867,52 @@ impl MapEngine {
         map_camera::CameraFrame::center_offset_ndc(self.camera_padding.center_offset(), self.width as f64, self.height as f64, self.pixels_per_point)
     }
 
+    /// The ground relief's start of a frame (the web's `GroundReliefRuntime.startFrame`):
+    /// the terrain landed taken in, the rise and the collapse at the planning
+    /// zoom, the world's scale and the light. How far the relief falls and
+    /// rises about the plane, `None` without the relief or off it. The
+    /// camera does not follow the terrain yet: it keeps its own height.
+    fn start_relief_frame(&mut self, time_seconds: f64) -> Option<(f64, f64)> {
+        if !self.flat_tiles.has_relief() {
+            return None;
+        }
+        let camera_state = self.camera.camera_state();
+        let presentation = map_camera::Presentation::resolve(&camera_state, &self.settings.presentation, None);
+        let camera = map_camera::CameraFrame::resolve_off_center(&camera_state, presentation.transition, self.width as f64, self.height as f64, self.center_offset_ndc());
+        // A fixed clock has no time for the relief to rise in.
+        let camera_jumped = std::mem::take(&mut self.camera_jumped) || self.fixed_time.is_some();
+        let start = crate::relief::ground_relief_runtime::GroundReliefFrameStart {
+            planning_zoom: self.camera.planning_zoom(),
+            center_world_mercator: camera_state.center_world_mercator,
+            // The clock's fields are the tiles' to fill (`FlatTilesSubsystem::start_relief_frame`).
+            delta_time: None,
+            camera_jumped,
+            render_map_size: presentation.flat.render_map_size,
+            camera_eye: camera.map_or([0.0, 0.0, 1.0], |camera| camera.eye),
+            light_direction: self.scene.light.direction.map(f64::from),
+            is_flat: presentation.surface_mode == map_camera::SurfaceMode::Flat,
+            now: 0.0,
+            debug: Default::default(),
+        };
+        self.flat_tiles.start_relief_frame(start, time_seconds)
+    }
+
     /// Draws a frame, and says whether the window took it.
     fn draw_frame(&mut self) -> Result<(FrameStats, bool), EngineError> {
         // The model archive's tiles are made by the first frame that draws from their zoom.
         if self.model_tiles.is_none() && self.model_archive.archive_url.is_some() && self.camera.planning_zoom() >= self.model_archive.minimum_zoom && !self.is_spherical() {
             self.ensure_model_tiles();
         }
-        let input = ViewInput { camera_state: self.camera.camera_state(), planning_zoom: self.camera.planning_zoom(), draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights: None, center_offset_ndc: self.center_offset_ndc() };
+        let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
+        // The relief's frame starts before the coverage, which reaches the tiles it lifts into view.
+        let relief_heights = self.start_relief_frame(time_seconds);
+        let input = ViewInput { camera_state: self.camera.camera_state(), planning_zoom: self.camera.planning_zoom(), draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights, center_offset_ndc: self.center_offset_ndc() };
         let Some(view) = self.view.resolve(&self.settings, &input) else { return Ok((FrameStats::default(), true)) };
         let mut stats = FrameStats { tiles: view.content.targets.len(), target_zoom: view.target_zoom, coverage_version: view.content.coverage_version, spherical: view.presentation.surface_mode == map_camera::SurfaceMode::Spherical, ..FrameStats::default() };
         // The GPU's far plane is far past the CPU's, which the coverage is cut by.
         let projection_view = matrix::multiply(&RenderCamera::gpu_clip_depth_adjustment(), &view.camera.projection_view).map(|value| value as f32);
         self.frame_number += 1;
         let globe_handover = self.settings.presentation.air_handover(view.presentation.globe.transition);
-        let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
         // A fixed clock has no time for the zoom to follow in.
         if self.fixed_time.is_some() {
             self.animated_zoom.snap();

@@ -177,7 +177,9 @@ impl Group {
     }
 }
 
-/// The sets a pool holds. A tile takes a set for each of its layers, some twenty.
+/// The sets a pool holds. A tile takes a set for each of its layers, some
+/// twenty, and the relief one for each terrain a frame draws with, its
+/// moving uniform and three images in each frame's copy.
 const SETS_PER_POOL: u32 = 512;
 
 /// The pools the sets are taken from and given back to, one more made when they are full.
@@ -199,8 +201,8 @@ impl DescriptorPools {
             let sizes = [
                 size(vk::DescriptorType::STORAGE_BUFFER, SETS_PER_POOL * 3),
                 size(vk::DescriptorType::UNIFORM_BUFFER, 64),
-                size(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, 16),
-                size(vk::DescriptorType::SAMPLED_IMAGE, 64),
+                size(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC, 64),
+                size(vk::DescriptorType::SAMPLED_IMAGE, 192),
                 size(vk::DescriptorType::SAMPLER, 64),
                 size(vk::DescriptorType::INPUT_ATTACHMENT, 16),
             ];

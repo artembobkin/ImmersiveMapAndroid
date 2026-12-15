@@ -423,7 +423,7 @@ impl TileGridSubsystem {
                 // A tile seen from under the unroll's fold is still a tile.
                 cull: Cull::None,
                 // The overlay's own depth, neither tested nor written: nothing the map draws covers the grid.
-                depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false },
+                depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false, bias: 0 },
                 stencil: None,
                 color: Color::Blended(Blend::OVER),
                 subpass: Subpass::Overlay,

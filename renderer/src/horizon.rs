@@ -346,7 +346,7 @@ impl HorizonSubsystem {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             cull: Cull::None,
             // At the far plane: the sky side where nothing painted, the ground side where something did.
-            depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: false },
+            depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: false, bias: 0 },
             stencil: None,
             color: Color::Blended(Blend::OVER_PREMULTIPLIED),
             subpass: Subpass::World,
@@ -354,7 +354,7 @@ impl HorizonSubsystem {
         let ground = PipelineDescription {
             name: "horizon ground",
             constants: &[("kHorizonGroundSide", 1.0)],
-            depth: DepthTest { compare: vk::CompareOp::GREATER, writes: false },
+            depth: DepthTest { compare: vk::CompareOp::GREATER, writes: false, bias: 0 },
             // Only painted ground: the stencil's surface bit unset.
             stencil: Some(StencilTest { compare: vk::CompareOp::EQUAL, pass: vk::StencilOp::KEEP, read_mask: stencil::SURFACE_MASK_BIT, write_mask: 0 }),
             ..sky

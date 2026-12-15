@@ -270,7 +270,7 @@ pub fn tree_shadow_pipeline(device: &Arc<Device>, pass: &FramePass, standing_fra
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             cull: Cull::None,
             // On the ground, under what stands on it.
-            depth: DepthTest { compare: vk::CompareOp::LESS, writes: false },
+            depth: DepthTest { compare: vk::CompareOp::LESS, writes: false, bias: 0 },
             stencil: None,
             color: Color::Blended(Blend::MULTIPLIED),
             subpass: Subpass::World,

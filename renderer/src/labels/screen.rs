@@ -214,7 +214,7 @@ impl ScreenLabelSubsystem {
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             cull: Cull::None,
             // The overlay's own depth, cleared to 1: the fill and halo depths order the glyphs.
-            depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: true },
+            depth: DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: true, bias: 0 },
             stencil: None,
             color: Color::Blended(Blend::OVER),
             subpass: Subpass::Overlay,

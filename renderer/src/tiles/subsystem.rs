@@ -38,7 +38,15 @@
 //! The far rings' ground is drawn from pictures of its tiles (`raster`),
 //! on the plane and on the sphere, and the plane's horizon backdrop with it.
 //!
-//! Not yet here: the relief (its uniforms are bound at strength zero).
+//! On the ground relief (`relief`, made only for a map with it on) a tile
+//! is placed with the terrain of its slot's ring once that is in, and a
+//! flattened source draws through the relief's variant of every class with
+//! its terrain bound at group 3: the ground rises by the heights and its
+//! slopes are shaded. The prepass then marks the raised ground: its depth
+//! first, every point once, then the marks tested against it, and the depth
+//! back to the far plane. Off the relief every class binds the relief's
+//! empty group. The far rings' pictures, the buildings, the trees and the
+//! shadows' casters stay on the plane for now.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -47,6 +55,10 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use map_frame::planner::{self, NoRelief, Placement, PlannerInput, Rules, Slot, T};
+
+use super::relief::{self, TileRelief};
+use crate::relief::frame::ground_relief_gpu::ReliefBinding;
+use crate::relief::ground_relief_runtime::GroundReliefFrameStart;
 use map_geo::matrix;
 use tile_loading::retry::TileRetryController;
 use tile_parse::unification::{GroundStyleRun, RUN_ALPHA_OPAQUE, RUN_FLATTENED, RUN_LINES_CLASS};
@@ -128,6 +140,18 @@ struct Draw {
     base_vertex: i32,
     instance: u32,
     stencil: u32,
+    /// The source's relief, `None` on the plane.
+    relief: Option<ReliefBinding>,
+}
+
+/// One square of the relief's placement prepass: its draw record, its
+/// source's stencil reference, its grid's cells a side and its relief, `None` on the plane.
+#[derive(Debug, Clone, Copy)]
+struct ReliefMark {
+    instance: u32,
+    stencil: u32,
+    cells: u32,
+    relief: Option<ReliefBinding>,
 }
 
 struct Resident {
@@ -235,6 +259,11 @@ struct Source {
     draws_lines: bool,
     /// Its ground is drawn from a picture of this size, not from its fills.
     raster: Option<u32>,
+    /// The terrain it shades its slopes by and the one it rises by, the finest of its placements'.
+    terrain: Option<T>,
+    displacement: Option<T>,
+    /// Its relief this frame, `None` on the plane.
+    relief: Option<ReliefBinding>,
 }
 
 /// A far tile's picture on its square (`raster`).
@@ -406,6 +435,11 @@ pub struct FlatTilesSubsystem {
 
     placement_draws: Vec<(u32, u32)>,
     draws: Vec<Draw>,
+    /// The ground relief, `None` with it off, and the frame's prepass on it:
+    /// the ground's depth, then the marks (`relief_marks_start` on).
+    relief: Option<TileRelief>,
+    relief_marks: Vec<ReliefMark>,
+    relief_marks_start: usize,
 
     /// The buildings: their pipeline, the standing frame they draw with,
     /// the fog they draw in, the relief's empty lifts.
@@ -741,6 +775,7 @@ impl FlatTilesSubsystem {
         let (tree_tiles, tree_tiles_group) = tree_tiles(device, &tree_tile_layout, 16)?;
         // The frame's groups come with the shadows' images, below.
         let nothing = Group::new(&GroupLayout::new(device, "nothing", &[])?, "nothing", &[])?;
+        let relief = if settings.ground_relief.is_enabled { Some(TileRelief::new(device, pass, &pipelines.layouts, &linear, settings, &loader)?) } else { None };
         let mut subsystem = FlatTilesSubsystem {
             device: device.clone(),
             label_sources: None,
@@ -776,6 +811,9 @@ impl FlatTilesSubsystem {
             records: Vec::new(),
             placement_draws: Vec::new(),
             draws: Vec::new(),
+            relief,
+            relief_marks: Vec::new(),
+            relief_marks_start: 0,
             building_pipeline,
             standing_group: nothing.clone(),
             standing_layout: layouts.buildings.standing_frame.clone(),
@@ -882,9 +920,38 @@ impl FlatTilesSubsystem {
         grounds.fold((0, 0), |(flattened, layered), tile| if tile.ground.is_flattened { (flattened + 1, layered) } else { (flattened, layered + 1) })
     }
 
-    /// Whether buildings or trees are rising out of the ground: an animation, frames keep coming until it ends.
+    /// Whether buildings or trees are rising out of the ground, or the
+    /// relief rises or collapses: an animation, frames keep coming until it ends.
     pub fn is_rising(&self) -> bool {
-        self.rise.is_animating() || self.tree_rise.is_animating()
+        self.rise.is_animating() || self.tree_rise.is_animating() || self.relief.as_ref().is_some_and(TileRelief::is_transitioning)
+    }
+
+    /// The relief's start of a frame, before its coverage
+    /// (`TileRelief::start_frame`): how far the relief falls and rises about
+    /// the plane, `None` without the relief or off it.
+    pub fn start_relief_frame(&mut self, start: GroundReliefFrameStart, seconds: f64) -> Option<(f64, f64)> {
+        let now = self.now();
+        self.relief.as_mut()?.start_frame(GroundReliefFrameStart { now, ..start }, seconds)
+    }
+
+    /// Whether the map has the relief on.
+    pub fn has_relief(&self) -> bool {
+        self.relief.is_some()
+    }
+
+    /// The ground relief of `settings` from now on: made when it is turned
+    /// on, let go when it is turned off, changed in place else. Turning it
+    /// on or off parses the tiles again, as `set_style` does.
+    pub fn set_ground_relief(&mut self, pass: &FramePass, settings: &crate::settings::MapSettings) -> Result<(), VulkanError> {
+        match (&mut self.relief, settings.ground_relief.is_enabled) {
+            (Some(relief), true) => relief.apply_settings(settings),
+            (None, true) => self.relief = Some(TileRelief::new(&self.device, pass, &self.pipelines.layouts, &self.samplers.0, settings, &self.loader)?),
+            (_, false) => self.relief = None,
+        }
+        let ground_relief_tile_zoom = crate::relief::settings::ground_relief_parse_tile_zoom(&settings.ground_relief);
+        let parse = ParseSettings { ground_relief_tile_zoom, ..self.loader.parse_settings() };
+        self.set_parse_settings(parse);
+        Ok(())
     }
 
     /// Flattens the ground of the tiles as `flattening` says from now on. A change parses the tiles again, as `set_style` does.
@@ -956,7 +1023,7 @@ impl FlatTilesSubsystem {
 
     /// Whether the loader has tiles to bring in: the host draws again when they land.
     pub fn is_loading(&self) -> bool {
-        self.loader.is_busy()
+        self.loader.is_busy() || self.relief.as_ref().is_some_and(TileRelief::is_loading)
     }
 
     /// Takes in the tiles that landed since the last frame.
@@ -1067,8 +1134,52 @@ impl FlatTilesSubsystem {
         let (first_index, base_vertex) = (layer.first_index(), layer.base_vertex());
         let instance = self.record(context, source.tile, source.wrap, band_offset, rank_step, alpha_scale);
         for &(start, count) in spans {
-            self.draws.push(Draw { class, tile: key(source.tile), layer: layer_ref, first_index: first_index + start, count, base_vertex, instance, stencil: source.stencil });
+            self.draws.push(Draw { class, tile: key(source.tile), layer: layer_ref, first_index: first_index + start, count, base_vertex, instance, stencil: source.stencil, relief: source.relief });
         }
+    }
+
+    /// Whether a source rises with the relief: a flattened ground drawn
+    /// from its fills. The far rings' pictures and a ground in layers lie on
+    /// the plane for now.
+    fn rises(&self, tile: T, pictured: bool) -> bool {
+        !pictured && self.resident.get(&key(tile)).and_then(|resident| resident.gpu.as_ref()).is_some_and(|gpu| gpu.ground.is_flattened)
+    }
+
+    /// The relief's placement prepass (the web's `PlacementStencilSubsystem.encodeRelief`):
+    /// the ground's depth, every point of it once from the placement the
+    /// planner gave it, each square on its source's own grid lines as its
+    /// ground is drawn, then every placement's mark on its whole square,
+    /// coarse first, tested against that depth. `ground` is the frame's
+    /// placements but the horizon backdrop, coarse first.
+    fn record_relief_marks(&mut self, context: &FrameContext, ground: &[Placement], picture_sizes: &HashMap<TileKey, u32>) -> Result<(), VulkanError> {
+        let render_map_size = context.view.presentation.flat.render_map_size;
+        let mark = |subsystem: &mut FlatTilesSubsystem, source: T, wrap: i32, displacement: Option<T>, square: T, stencil: u32| {
+            let raised = displacement.filter(|_| subsystem.rises(source, picture_sizes.contains_key(&key(source))));
+            let relief = raised.and_then(|displacement| subsystem.relief.as_mut()?.bind(source, displacement, None, square, render_map_size));
+            let cells = match (relief, &subsystem.relief) {
+                (Some(_), Some(tiles)) => relief::square_cells(tiles.grid_cells(source.z), source.z, square.z),
+                _ => grid_cells(square.z),
+            };
+            let instance = subsystem.record(context, square, wrap, 0.0, 0.0, 1.0);
+            subsystem.relief_marks.push(ReliefMark { instance, stencil, cells, relief });
+        };
+        for (source, square) in relief::ground_squares(ground) {
+            mark(self, source.tile, source.wrap, source.displacement, square.tile, 0);
+        }
+        self.relief_marks_start = self.relief_marks.len();
+        let displacements = relief::displacements(ground);
+        for placement in ground {
+            let wrap = placement.place_in.wrap;
+            let displacement = displacements.get(&(crate::relief::tile_key(placement.source), wrap)).copied().or(placement.displacement);
+            mark(self, placement.source, wrap, displacement, placement.place_in.tile, stencil::reference(placement.source.z));
+        }
+        let mut cells: Vec<u32> = self.relief_marks.iter().map(|mark| mark.cells).collect();
+        cells.sort_unstable();
+        cells.dedup();
+        for cells in cells {
+            self.ensure_grid(cells)?;
+        }
+        Ok(())
     }
 
     fn layer(&self, source: &Source, layer_ref: LayerRef) -> Option<&GpuGeometryLayer> {
@@ -1085,26 +1196,63 @@ impl FlatTilesSubsystem {
         self.records.clear();
         self.placement_draws.clear();
         self.draws.clear();
+        self.relief_marks.clear();
+        self.relief_marks_start = 0;
         let zoom = context.planning_zoom as f32;
         let picture_sizes = picture_sizes(placements);
+        let on_terrain = self.relief.as_ref().is_some_and(TileRelief::is_active);
+        let render_map_size = context.view.presentation.flat.render_map_size;
 
-        // The prepass: coarse squares first, so a finer mark lies over a coarser one.
+        // The prepass: coarse squares first, so a finer mark lies over a
+        // coarser one. On the relief only the horizon backdrop is marked so,
+        // flat and under every other mark, and the rest on the raised ground.
         let mut ordered: Vec<&Placement> = placements.iter().collect();
         ordered.sort_by_key(|placement| placement.place_in.tile.z);
-        for placement in ordered {
+        for placement in &ordered {
+            if on_terrain && placement.place_in.tile != HORIZON_BACKDROP_TILE {
+                continue;
+            }
             let instance = self.record(context, placement.place_in.tile, placement.place_in.wrap, 0.0, 0.0, 1.0);
             self.placement_draws.push((instance, stencil::reference(placement.source.z)));
         }
+        if on_terrain {
+            let ground: Vec<Placement> = ordered.iter().filter(|placement| placement.place_in.tile != HORIZON_BACKDROP_TILE).map(|&&placement| placement).collect();
+            self.record_relief_marks(context, &ground, &picture_sizes)?;
+        }
 
-        // The unique sources, finest first.
+        // The unique sources, finest first, each with the finest terrain of its placements.
         let mut sources: Vec<Source> = Vec::new();
         for placement in placements {
             match sources.iter_mut().find(|source| source.tile == placement.source && source.wrap == placement.place_in.wrap) {
-                Some(source) => source.draws_lines |= placement.rules.lines,
-                None => sources.push(Source { tile: placement.source, wrap: placement.place_in.wrap, stencil: stencil::reference(placement.source.z), draws_lines: placement.rules.lines, raster: picture_sizes.get(&key(placement.source)).copied() }),
+                Some(source) => {
+                    source.draws_lines |= placement.rules.lines;
+                    source.terrain = finer(source.terrain, placement.terrain);
+                    source.displacement = finer(source.displacement, placement.displacement);
+                }
+                None => sources.push(Source {
+                    tile: placement.source,
+                    wrap: placement.place_in.wrap,
+                    stencil: stencil::reference(placement.source.z),
+                    draws_lines: placement.rules.lines,
+                    raster: picture_sizes.get(&key(placement.source)).copied(),
+                    terrain: placement.terrain,
+                    displacement: placement.displacement,
+                    relief: None,
+                }),
             }
         }
         sources.sort_by_key(|source| std::cmp::Reverse(source.stencil));
+        // A flattened source rises by its terrain once that is in. A source
+        // drawn from a picture or in layers stays on the plane for now.
+        if on_terrain {
+            for source in &mut sources {
+                if !self.rises(source.tile, source.raster.is_some()) {
+                    continue;
+                }
+                let Some(displacement) = source.displacement else { continue };
+                source.relief = self.relief.as_mut().and_then(|relief| relief.bind(source.tile, displacement, source.terrain, source.tile, render_map_size));
+            }
+        }
 
         // A flattened ground's fills overlap nowhere: every run draws in the opaque pass.
         let is_opaque_fill = move |run: &GroundStyleRun| run.flags & RUN_LINES_CLASS == 0 && (run.flags & RUN_FLATTENED != 0 || (run.flags & RUN_ALPHA_OPAQUE != 0 && style_fade_progress(run.zoom_fade, zoom) >= 1.0));
@@ -1723,13 +1871,63 @@ impl FlatTilesSubsystem {
         }
     }
 
+    /// The relief's prepass (`record_relief_marks`), and the depth back to the far plane after it.
+    fn encode_relief_marks(&self, pass: &mut Pass<'_>) {
+        let Some(tiles) = self.relief.as_ref().filter(|_| !self.relief_marks.is_empty()) else { return };
+        let pipelines = &tiles.pipelines;
+        pass.set_group(0, &self.frame_group);
+        pass.set_group(1, &self.draws_group);
+        let mut selected = None;
+        let mut relief = None;
+        let mut grid_bound = None;
+        for (index, mark) in self.relief_marks.iter().enumerate() {
+            let Some(grid) = self.grids.get(&mark.cells) else { continue };
+            let marks = index >= self.relief_marks_start;
+            if relief != Some(mark.relief) {
+                match mark.relief {
+                    Some(binding) => {
+                        if !tiles.gpu.bind(pass, binding) {
+                            continue;
+                        }
+                    }
+                    None => pass.set_group_at(3, &self.relief_group, 0),
+                }
+                relief = Some(mark.relief);
+            }
+            let phase = (marks, mark.relief.is_some());
+            if selected != Some(phase) {
+                selected = Some(phase);
+                pass.set_pipeline(match phase {
+                    (false, true) => &pipelines.ground_depth,
+                    (false, false) => &pipelines.flat_ground_depth,
+                    (true, true) => &pipelines.marks,
+                    (true, false) => &pipelines.flat_marks,
+                });
+            }
+            if grid_bound != Some(mark.cells) {
+                grid_bound = Some(mark.cells);
+                pass.set_vertex_buffer(0, &grid.vertices, 0);
+                pass.set_index_buffer(&grid.indices, 0, grid.index_type);
+            }
+            if marks {
+                pass.set_stencil_reference(mark.stencil);
+            }
+            pass.draw_indexed(0..grid.index_count, 0, mark.instance..mark.instance + 1);
+        }
+        // The depth was the marks' to test against: the ground passes meet the cleared far plane.
+        pass.set_pipeline(&pipelines.depth_reset);
+        pass.draw(0..3, 0..1);
+    }
+
     fn encode_draws(&self, pass: &mut Pass<'_>, draws: &[Draw]) {
         if draws.is_empty() {
             return;
         }
         pass.set_group(0, &self.frame_group);
         pass.set_group(1, &self.draws_group);
+        // A draw on the plane binds the relief's empty group, one on the relief its own over it.
         pass.set_group_at(3, &self.relief_group, 0);
+        let mut relief: Option<ReliefBinding> = None;
         let mut class = None;
         let mut styles: Option<(TileKey, LayerRef)> = None;
         let mut buffer: Option<(TileKey, vk::IndexType)> = None;
@@ -1744,9 +1942,24 @@ impl FlatTilesSubsystem {
                 LayerRef::Bridge => &gpu.bridge_overlay,
             };
             let Some(group) = &layer.styles else { continue };
-            if class != Some(draw.class) {
-                class = Some(draw.class);
-                pass.set_pipeline(self.pipelines.pipeline(draw.class));
+            let raised = draw.relief.and_then(|binding| Some((self.relief.as_ref()?, binding)));
+            if relief != draw.relief {
+                match raised {
+                    Some((tiles, binding)) => {
+                        if !tiles.gpu.bind(pass, binding) {
+                            continue;
+                        }
+                    }
+                    None => pass.set_group_at(3, &self.relief_group, 0),
+                }
+                relief = draw.relief;
+            }
+            if class != Some((draw.class, relief.is_some())) {
+                class = Some((draw.class, relief.is_some()));
+                pass.set_pipeline(match raised {
+                    Some((tiles, _)) => tiles.pipelines.pipeline(draw.class),
+                    None => self.pipelines.pipeline(draw.class),
+                });
             }
             if styles != Some((draw.tile, draw.layer)) {
                 styles = Some((draw.tile, draw.layer));
@@ -1766,6 +1979,15 @@ impl FlatTilesSubsystem {
             }
             pass.draw_indexed(draw.first_index..draw.first_index + draw.count, draw.base_vertex, draw.instance..draw.instance + 1);
         }
+    }
+}
+
+/// The finer of two terrain tiles, either missing.
+fn finer(known: Option<T>, other: Option<T>) -> Option<T> {
+    match (known, other) {
+        (Some(known), Some(other)) if other.z > known.z => Some(other),
+        (None, other) => other,
+        (known, _) => known,
     }
 }
 
@@ -1822,6 +2044,11 @@ impl RenderSubsystem for FlatTilesSubsystem {
         let view = context.view;
         let far_targets = view.content.targets.iter().filter(|target| target.raster_size.is_some()).count();
         let on_plane = view.presentation.surface_mode == SurfaceMode::Flat;
+        // The relief the frame draws by, settled once its coverage is resolved.
+        if let Some(relief) = &mut self.relief {
+            relief.settle_frame(view, on_plane, context.planning_zoom);
+        }
+        let on_terrain = on_plane && self.relief.as_ref().is_some_and(TileRelief::is_active);
         let pictured = self.pictures_far_rings;
         let targets: Vec<(Slot, Rules)> = view
             .content
@@ -1840,7 +2067,16 @@ impl RenderSubsystem for FlatTilesSubsystem {
         let backdrop_slot = (Slot { tile: HORIZON_BACKDROP_TILE, wrap: 0 }, HORIZON_BACKDROP_RULES);
         self.want(&if flat { targets.iter().copied().chain([backdrop_slot]).collect() } else { targets.clone() });
         let resident: Vec<T> = self.resident.keys().map(|&(z, x, y)| T { z, x, y }).collect();
-        let mut placements = planner::plan(&PlannerInput { targets: &targets, resident: &resident, backdrop_zoom: None, descendant_search_depth: i32::MAX, previous: &self.previous }, &mut NoRelief);
+        let input = PlannerInput { targets: &targets, resident: &resident, backdrop_zoom: None, descendant_search_depth: i32::MAX, previous: &self.previous };
+        let mut placements = match &mut self.relief {
+            Some(relief) => planner::plan(&input, &mut relief.planner(on_terrain)),
+            None => planner::plan(&input, &mut NoRelief),
+        };
+        // The terrain the frame reads, asked for once a frame as the map's tiles are.
+        let now = self.now();
+        if let Some(relief) = &mut self.relief {
+            relief.request(on_plane, view, &targets, &placements, now);
+        }
         if flat && self.resident.get(&key(HORIZON_BACKDROP_TILE)).is_some_and(|resident| resident.gpu.is_some()) {
             placements.extend(horizon_backdrops(&targets).into_iter().map(|backdrop| Placement { rules: Rules { raster: if pictured { backdrop.rules.raster } else { -1 }, ..backdrop.rules }, ..backdrop }));
         }
@@ -1929,6 +2165,9 @@ impl RenderSubsystem for FlatTilesSubsystem {
         if !self.records.is_empty() {
             frame.write(&self.draws_buffer, 0, &self.records);
         }
+        if let Some(relief) = &mut self.relief {
+            relief.finish(frame)?;
+        }
         self.write_trees(frame, context.planning_zoom)
     }
 
@@ -1947,16 +2186,16 @@ impl RenderSubsystem for FlatTilesSubsystem {
             }
             RenderLayer::GlobeCap => self.encode_caps(pass),
             RenderLayer::PlacementStencil => {
-                if self.placement_draws.is_empty() {
-                    return;
+                if !self.placement_draws.is_empty() {
+                    pass.set_pipeline(&self.pipelines.placement);
+                    pass.set_group(0, &self.frame_group);
+                    pass.set_group(1, &self.draws_group);
+                    for &(instance, reference) in &self.placement_draws {
+                        pass.set_stencil_reference(reference);
+                        pass.draw(0..6, instance..instance + 1);
+                    }
                 }
-                pass.set_pipeline(&self.pipelines.placement);
-                pass.set_group(0, &self.frame_group);
-                pass.set_group(1, &self.draws_group);
-                for &(instance, reference) in &self.placement_draws {
-                    pass.set_stencil_reference(reference);
-                    pass.draw(0..6, instance..instance + 1);
-                }
+                self.encode_relief_marks(pass);
             }
             RenderLayer::BuildingExtrusion => {
                 self.encode_buildings(pass);
