@@ -81,6 +81,16 @@ pub struct RenderLoopSettings {
     pub label_fade_frames_per_second: u32,
 }
 
+/// Whether a map that left the screen is kept for the next one to take
+/// over warm, and for how long: the style file's `viewReuse`.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewReuseSettings {
+    pub is_enabled: bool,
+    /// Seconds a map with no window keeps its engine before it lets go of it.
+    pub parked_time_to_live: f64,
+}
+
 /// The badge's size: its text and the insets round it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -193,6 +203,8 @@ pub struct MapSettings {
     pub camera_padding: CameraPadding,
     /// How often the map is drawn (`renderLoop`).
     pub render_loop: RenderLoopSettings,
+    /// Whether and how long a map with no window is kept (`viewReuse`).
+    pub view_reuse: ViewReuseSettings,
     /// The badge of the data's credits (`attribution`).
     pub attribution: AttributionSettings,
     /// What moves the camera between the gestures (`camera`, the rest of it).
@@ -472,6 +484,7 @@ impl From<TileGridRepr> for TileGridSettings {
 struct SettingsRepr {
     post_processing: PostProcessingRepr,
     render_loop: RenderLoopSettings,
+    view_reuse: ViewReuseSettings,
     camera: CameraRepr,
     presentation: PresentationRepr,
     map_style: MapStyleRepr,
@@ -862,6 +875,7 @@ impl MapSettings {
                 drag_zoom_velocity_limit: camera.drag_zoom_velocity_limit,
             },
             render_loop: repr.render_loop,
+            view_reuse: ViewReuseSettings { is_enabled: repr.view_reuse.is_enabled, parked_time_to_live: if repr.view_reuse.parked_time_to_live.is_finite() { repr.view_reuse.parked_time_to_live.max(0.0) } else { 0.0 } },
             attribution: {
                 let badge = repr.attribution;
                 AttributionSettings {
@@ -1217,6 +1231,8 @@ mod tests {
             ("tiles.cache.preparedDiskTimeToLive", "3600"),
             ("tiles.cache.preparedDiskCacheSizeInBytes", "1048576"),
             ("renderLoop.forceContinuousRendering", "true"),
+            ("viewReuse.isEnabled", "false"),
+            ("viewReuse.parkedTimeToLive", "12.5"),
             ("renderLoop.interactionFramesPerSecond", "90"),
             ("renderLoop.labelFadeFramesPerSecond", "20"),
             ("labels.isPrepared", "false"),

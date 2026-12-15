@@ -185,7 +185,9 @@ fun ImmersiveMap(
         AndroidView(
             modifier = Modifier.fillMaxSize(),
             factory = { context ->
-                ImmersiveMapView(context).also { view ->
+                // A map whose screen just went away is taken over warm, with the camera it had (`viewReuse`).
+                val adopted = ParkedMapViews.adopt(context)
+                (adopted ?: ImmersiveMapView(context)).also { view ->
                     view.settings = settings
                     cameraPosition?.let(view::jump)
                     view.onCredits = { credits = it }
@@ -196,6 +198,7 @@ fun ImmersiveMap(
                         AttributionHiddenNotice.warnIfWarranted(it)
                     }
                     state.attach(view)
+                    if (adopted != null) view.reportAnew()
                 }
             },
             update = { view ->
@@ -217,6 +220,17 @@ fun ImmersiveMap(
                 view.selection = null
                 view.tileGrid = null
                 view.tourVideoRecorder = null
+                view.pins = null
+                view.annotations = null
+                view.onFrame = null
+                view.onFrameRendered = null
+                view.onPinTap = null
+                view.onCredits = null
+                view.onControlsHidden = null
+                view.onAnnotationPoints = null
+                view.onAttribution = null
+                view.annotationPictures = null
+                ParkedMapViews.park(view)
             },
         )
         // Under the credits and the controls, over the map.

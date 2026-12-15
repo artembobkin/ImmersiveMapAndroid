@@ -3,6 +3,8 @@
 
 package io.github.artembobkin.immersivemap
 
+import android.content.ComponentCallbacks2
+import android.content.res.Configuration
 import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
 import android.annotation.SuppressLint
@@ -111,7 +113,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /** Where the camera stands now, null with no engine yet. */
     internal suspend fun currentCameraPosition(): ImmersiveMapCameraPosition? = suspendCancellableCoroutine { continuation ->
-        val asked = render.post {
+        val asked = render.isRunning && render.post {
             val at = engine?.cameraPosition()
             continuation.resume(at?.let { ImmersiveMapCameraPosition(it[0], it[1], it[2], it[3].toFloat(), it[4].toFloat()) })
         }
@@ -290,8 +292,71 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         null
     }
 
-    private val renderThread = HandlerThread("ImmersiveMapRender").apply { start() }
-    private val render = Handler(renderThread.looper)
+    private val render = RenderQueue()
+
+    /** Whether the view is in a window. Set on the main thread, read where the render thread is stopped. */
+    @Volatile
+    private var inWindow = false
+
+    /**
+     * Whether the engine has no window and waits for one: the surface
+     * left, and the settings keep a map's engine for a while
+     * (`viewReuse`), with its pipelines, its atlases and the tiles in
+     * memory, so a map that comes back is drawn warm. Render thread only.
+     */
+    private var parked = false
+
+    /** How long an engine is kept with no window, zero for not at all, as the style file the engine draws by says. */
+    @Volatile
+    internal var parkedTimeToLiveMillis = 0L
+        private set
+
+    /** The time is up: the engine that waited for a window is let go of, and with no window to come the thread with it. */
+    private val parkExpired = Runnable {
+        if (parked) destroyEngine()
+        render.stopIf { !inWindow }
+    }
+
+    /**
+     * Tells the view's listeners anew what they hear once: the badge, the
+     * credits, the hidden controls, where the camera and the annotations
+     * stand. A view taken over by another screen has other listeners.
+     */
+    internal fun reportAnew() {
+        render.post {
+            engine?.let(::readSettings)
+            reportedCamera = null
+            reportedAnnotations = null
+        }
+        requestFrame()
+    }
+
+    /**
+     * The view will not be shown again, its activity is going away: its
+     * engine is not kept when the surface leaves, and one kept already is
+     * let go of now. Any thread.
+     */
+    internal fun retire() {
+        render.post {
+            retired = true
+            if (parked) {
+                render.removeCallbacks(parkExpired)
+                parkExpired.run()
+            }
+        }
+    }
+
+    /** Whether the view was retired. Render thread only. */
+    private var retired = false
+
+    /** Lets go of an engine kept with no window, now: the system is short of memory. Any thread. */
+    internal fun releaseParkedEngine() {
+        render.post {
+            if (!parked) return@post
+            render.removeCallbacks(parkExpired)
+            parkExpired.run()
+        }
+    }
 
     /**
      * The main thread, for what the render thread has to say there. The
@@ -754,6 +819,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val hidden = gestures.areControlsHidden
         main.post { onControlsHidden?.invoke(hidden) }
         gridRules = engine.tileGridSelection()
+        val reuse = engine.viewReuse()
+        parkedTimeToLiveMillis = if (reuse.isEnabled) (reuse.parkedTimeToLive * MILLIS_PER_SECOND).toLong().coerceAtLeast(0L) else 0L
         val loop = engine.renderLoop()
         forcesFrames = loop.forceContinuousRendering
         fadeFrameDelayMillis = (MILLIS_PER_SECOND / loop.labelFadeFramesPerSecond.toInt().coerceAtLeast(1) - FADE_FRAME_MARGIN_MILLIS).coerceAtLeast(0L)
@@ -766,6 +833,18 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Makes the engine over the surface, when there is one and a style file to draw by. Render thread. */
     private fun makeEngine() {
         val surface = surface ?: return
+        if (parked) {
+            // The engine that waited takes the surface, and the map is there with what it had.
+            render.removeCallbacks(parkExpired)
+            val waited = engine
+            if (waited != null && waited.setWindow(NativeWindows.acquire(surface), surfaceWidth, surfaceHeight)) {
+                parked = false
+                givePending(waited)
+                return
+            }
+            // A surface of another kind: the engine is made anew for it.
+            destroyEngine()
+        }
         val bytes = readStyle() ?: return
         // The engine takes over the window's reference, and releases it even when it cannot be made.
         val window = NativeWindows.acquire(surface)
@@ -787,14 +866,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val made = engine ?: return
         report(null)
         readSettings(made)
-        pendingCamera?.let { camera ->
-            made.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
-            pendingCamera = null
-        }
-        pendingPadding?.let { padding ->
-            made.setCameraPadding(padding.top, padding.left, padding.bottom, padding.right)
-            pendingPadding = null
-        }
+        givePending(made)
         // A new engine has the file's labels: it takes what the app's code set over them.
         if (labelsEnabled != null || labelLanguage != null) made.setLabels(labelsEnabled, labelLanguage)
         givePins(newController = true)
@@ -804,8 +876,44 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         reportedAnnotations = null
     }
 
+    /** Gives an engine the camera and the padding the app's code set while there was none to take them. Render thread. */
+    private fun givePending(engine: ImmersiveMapEngine) {
+        pendingCamera?.let { camera ->
+            engine.setCameraPosition(camera[0], camera[1], camera[2], camera[3], camera[4])
+            pendingCamera = null
+        }
+        pendingPadding?.let { padding ->
+            engine.setCameraPadding(padding.top, padding.left, padding.bottom, padding.right)
+            pendingPadding = null
+        }
+    }
+
+    /**
+     * The surface is leaving: the engine lets go of it and is kept for
+     * the time the settings give, or is destroyed where they give none.
+     * Render thread.
+     */
+    private fun leaveSurface() {
+        val engine = engine
+        val keep = parkedTimeToLiveMillis
+        if (engine == null || keep <= 0L || retired) {
+            destroyEngine()
+            return
+        }
+        if (parked) return
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
+        frameRequested = false
+        engine.cancelAnimations()
+        endFlight(landed = false)
+        engine.leaveWindow()
+        parked = true
+        render.postDelayed(parkExpired, keep)
+    }
+
     /** Destroys the engine, and stops its frames. Render thread. */
     private fun destroyEngine() {
+        render.removeCallbacks(parkExpired)
+        parked = false
         Choreographer.getInstance().removeFrameCallback(frameCallback)
         frameRequested = false
         endFlight(landed = false)
@@ -817,6 +925,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        inWindow = true
+        render.start()
+        if (!listensToTrim) context.applicationContext.registerComponentCallbacks(trim)
+        listensToTrim = true
         try {
             context.getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(networkCallback)
             listensToNetwork = true
@@ -833,7 +945,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Asks for one frame at the first vsync [delayMillis] from now. */
     private fun requestFrame(delayMillis: Long) {
         render.post {
-            if (engine == null) return@post
+            if (engine == null || parked) return@post
             val choreographer = Choreographer.getInstance()
             // A frame waiting a little for tiles gives way to one wanted at the next vsync: a drag
             // while tiles load is not held back by the wait.
@@ -953,11 +1065,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         requestFrame()
     }
 
-    /** The surface is gone when this returns: the engine that draws to it is destroyed first. Main thread. */
+    /** The surface is gone when this returns: the engine has let go of it first. Main thread. */
     private fun surfaceLeft() {
+        // With no thread there is no engine over the surface either.
+        if (!render.isRunning) return
         val done = CountDownLatch(1)
         render.post {
-            destroyEngine()
+            leaveSurface()
             surface = null
             done.countDown()
         }
@@ -973,7 +1087,28 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         // A controller that outlives the view has nothing to tell it.
         pins?.removeListener(pinsChanged)
         tileGrid?.detach(gridListener)
-        renderThread.quitSafely()
+        unregisterTrim()
+        inWindow = false
+        // An engine kept for a window to come keeps the thread until its time is up.
+        render.post { if (!parked) render.stopIf { !inWindow } }
+    }
+
+    /** Hears the system run short of memory: an engine kept with no window is the first thing to give back. */
+    private val trim = object : ComponentCallbacks2 {
+        override fun onTrimMemory(level: Int) {
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) releaseParkedEngine()
+        }
+
+        override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+        @Deprecated("The system calls it on old devices only")
+        override fun onLowMemory() = releaseParkedEngine()
+    }
+    private var listensToTrim = false
+
+    private fun unregisterTrim() {
+        if (listensToTrim) context.applicationContext.unregisterComponentCallbacks(trim)
+        listensToTrim = false
     }
 
     // The gestures
@@ -1330,5 +1465,59 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         const val ERROR_BACKGROUND_COLOR = 0xFF101010.toInt()
         const val ERROR_TEXT_COLOR = 0xFFB0B0B0.toInt()
         const val ERROR_TEXT_SIZE_POINTS = 14f
+    }
+}
+
+/**
+ * The thread the engine is commanded and the map drawn on, and what waits
+ * for it. The thread runs while the view is in a window or keeps an
+ * engine for one to come. What is posted with no thread waits for the
+ * next, in its order, so a view taken out of a window and put into one
+ * again misses nothing the app's code set meanwhile.
+ */
+private class RenderQueue {
+    private var thread: HandlerThread? = null
+    private var handler: Handler? = null
+    private val waiting = ArrayList<Runnable>()
+
+    val isRunning: Boolean
+        @Synchronized get() = handler != null
+
+    @Synchronized
+    fun start() {
+        if (handler != null) return
+        val started = HandlerThread("ImmersiveMapRender").apply { start() }
+        val made = Handler(started.looper)
+        thread = started
+        handler = made
+        waiting.forEach(made::post)
+        waiting.clear()
+    }
+
+    /** Stops the thread when [idle] says so, asked under the lock `start` takes: a view back in a window keeps its thread. */
+    @Synchronized
+    fun stopIf(idle: () -> Boolean) {
+        if (handler == null || !idle()) return
+        thread?.quitSafely()
+        thread = null
+        handler = null
+    }
+
+    @Synchronized
+    fun post(command: Runnable): Boolean {
+        if (handler?.post(command) != true) waiting.add(command)
+        return true
+    }
+
+    /** Runs [command] after [delayMillis], or with no thread not at all: what is delayed is the thread's own housekeeping. */
+    @Synchronized
+    fun postDelayed(command: Runnable, delayMillis: Long) {
+        handler?.postDelayed(command, delayMillis)
+    }
+
+    @Synchronized
+    fun removeCallbacks(command: Runnable) {
+        handler?.removeCallbacks(command)
+        waiting.remove(command)
     }
 }

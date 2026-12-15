@@ -307,6 +307,13 @@ pub struct PathFollowOptions {
     pub eases_out: bool,
 }
 
+/// Whether a map that left the screen keeps its engine, and for how many seconds (the style file's `viewReuse`).
+#[derive(uniffi::Record)]
+pub struct ViewReuse {
+    pub is_enabled: bool,
+    pub parked_time_to_live: f64,
+}
+
 /// How often the map is drawn (the style file's `renderLoop`).
 #[derive(uniffi::Record)]
 pub struct RenderLoop {
@@ -961,6 +968,41 @@ impl ImmersiveMapEngine {
     /// The bearing and the pitch a control asks for, radians: the camera eases to them from `now`, seconds.
     pub fn set_angle_target(&self, bearing: f64, pitch: f64, now: f64) {
         self.engine().set_angle_target(bearing, pitch, now);
+    }
+
+    /// Whether and how long the view keeps the engine of a map with no window, as the style file states it.
+    pub fn view_reuse(&self) -> ViewReuse {
+        let settings = self.engine().view_reuse_settings();
+        ViewReuse { is_enabled: settings.is_enabled, parked_time_to_live: settings.parked_time_to_live }
+    }
+
+    /// Lets go of the window, which is going away: the engine keeps what
+    /// it drew with and draws nothing until `set_window`.
+    pub fn leave_window(&self) {
+        let mut drawing = self.drawing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        drawing.engine.leave_window();
+        // After the engine's pictures of it.
+        drawing._window = None;
+    }
+
+    /// Draws into another window from now on, a number
+    /// `NativeWindows.acquire` gave, which the engine takes over, `width`
+    /// by `height` pixels. False when it cannot, the window let go of:
+    /// the view makes an engine anew.
+    pub fn set_window(&self, window: i64, width: i32, height: i32) -> bool {
+        let Some(pointer) = NonNull::new(window as *mut ndk_sys::ANativeWindow) else { return false };
+        // Safety: the number is `acquire`'s, with the reference it took, handed over once.
+        let window = unsafe { NativeWindow::from_ptr(pointer) };
+        let mut drawing = self.drawing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Safety: the window is kept beside the engine and dropped after its pictures.
+        if !unsafe { drawing.engine.set_window(window.ptr().as_ptr().cast(), width.max(1) as u32, height.max(1) as u32) } {
+            // Whatever was made over the window goes before the window does.
+            drawing.engine.leave_window();
+            drawing._window = None;
+            return false;
+        }
+        drawing._window = Some(window);
+        true
     }
 
     /// How often the view draws, as the style file states it.

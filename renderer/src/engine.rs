@@ -392,6 +392,7 @@ pub struct MapEngine {
     camera_settings: CameraSettings,
     gestures: GestureSettings,
     render_loop: RenderLoopSettings,
+    view_reuse: crate::settings::ViewReuseSettings,
     /// Whether the text is drawn with the host's fonts, as the engine was made.
     draws_system_glyphs: bool,
     /// What the engine was made with (`MapSettings::smooths_edges`).
@@ -657,6 +658,7 @@ impl MapEngine {
             camera_settings: settings.camera,
             gestures: settings.gestures,
             render_loop: settings.render_loop,
+            view_reuse: settings.view_reuse,
             draws_system_glyphs,
             smooth_edges: settings.smooths_edges(),
             tile_source: (settings.tile_source.clone(), tiles.lays_overview(&settings.overview).then(|| settings.overview.source.clone())),
@@ -827,6 +829,7 @@ impl MapEngine {
             self.set_camera_padding(settings.camera_padding);
         }
         self.render_loop = settings.render_loop;
+        self.view_reuse = settings.view_reuse;
         self.flat_tiles.set_ground_flattening(settings.ground_flattening.clone());
         if let Err(error) = self.output.set_fxaa(settings.fxaa_enabled) {
             log::error!("the frame's smoothing was not changed: {error}");
@@ -1520,6 +1523,40 @@ impl MapEngine {
         let view_height = self.height as f64 / self.pixels_per_point;
         let base = self.pitch_follow.pending_target().unwrap_or(state.pitch);
         self.set_pitch_target(base + tilt_drag_pitch_delta(translation_y, view_height, maximum_pitch, self.gestures.tilt_gesture_sensitivity), now);
+    }
+
+    /// Whether and how long the host keeps the engine of a map with no window, as the style file states it.
+    pub fn view_reuse_settings(&self) -> crate::settings::ViewReuseSettings {
+        self.view_reuse
+    }
+
+    /// Lets go of the window, which is going away. The engine keeps all
+    /// it drew with, the tiles in memory among them, and draws no frame
+    /// until `set_window` gives it another.
+    #[cfg(target_os = "android")]
+    pub fn leave_window(&mut self) {
+        self.output.leave_window();
+    }
+
+    /// Draws into another window from now on, `width` by `height` pixels.
+    /// False when the engine cannot: the host makes one anew.
+    ///
+    /// # Safety
+    /// `window` is a live native window, and the caller keeps it longer than the engine draws to it.
+    #[cfg(target_os = "android")]
+    pub unsafe fn set_window(&mut self, window: *mut std::ffi::c_void, width: u32, height: u32) -> bool {
+        // Safety: the caller's word.
+        match unsafe { self.output.set_window(window.cast(), width.max(1), height.max(1)) } {
+            Ok(true) => {
+                (self.width, self.height) = self.output.size();
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                log::error!("the map was not given its new window: {error}");
+                false
+            }
+        }
     }
 
     /// How often the host draws, as the style file states it.

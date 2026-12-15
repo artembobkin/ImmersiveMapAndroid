@@ -3,6 +3,7 @@
 
 package io.github.artembobkin.immersivemap
 
+import kotlin.time.Duration
 import android.content.Context
 import android.graphics.Color
 import androidx.annotation.ColorInt
@@ -338,6 +339,28 @@ class ImmersiveMapSettings private constructor(
         "presentation.isGlobeEnabled" to isGlobeEnabled?.json(),
         "presentation.airHandoverStart" to airHandoverStart?.json(),
         "presentation.airHandoverEnd" to airHandoverEnd?.json(),
+    )
+
+    /**
+     * Whether a map that left the screen is kept for the next one, and
+     * for how long. When the map's surface goes away (its screen is left,
+     * or the app goes to the background) the engine lets go of the
+     * window and keeps what it drew with: the pipelines, the atlases and
+     * the tiles in memory. A surface that comes within [parkedTimeToLive]
+     * is drawn to at once, and the next [ImmersiveMap] of the activity
+     * takes the kept map over, with its camera unless it is given a
+     * camera position or a controller that sets one. After that time, or
+     * when the system runs short of memory, the engine is let go of. On
+     * in the engine's style files.
+     *
+     *     settings.viewReuse(false)   // always a fresh engine
+     */
+    fun viewReuse(isEnabled: Boolean = true) = changed("viewReuse.isEnabled" to isEnabled.json())
+
+    /** The same with the time a map is kept, an omitted value left as the style file has it. */
+    fun viewReuseSettings(isEnabled: Boolean? = null, parkedTimeToLive: Duration? = null) = changed(
+        "viewReuse.isEnabled" to isEnabled?.json(),
+        "viewReuse.parkedTimeToLive" to parkedTimeToLive?.let { (it.inWholeMilliseconds / 1000.0).coerceAtLeast(0.0).json() },
     )
 
     /**

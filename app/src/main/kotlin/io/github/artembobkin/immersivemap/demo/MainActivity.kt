@@ -33,6 +33,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
@@ -103,6 +104,7 @@ class MainActivity : ComponentActivity() {
             var notices by remember { mutableStateOf(false) }
             var controls by remember { mutableStateOf(false) }
             var sheet by remember { mutableStateOf(false) }
+            var mounted by remember { mutableStateOf(true) }
             val scope = rememberCoroutineScope()
             val context = LocalContext.current
             val recorder = remember { ImmersiveMapStillRecorder(context) }
@@ -154,7 +156,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 // A tap on a pin selects it, and one on the bare map lets it go and, with the pins on, drops a pin there.
-                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
+                // Off the screen and back: the map that left is taken over warm (`viewReuse`).
+                if (mounted) ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)
@@ -214,6 +217,13 @@ class MainActivity : ComponentActivity() {
                         }
                     }) { Text(if (recorder.isCapturing) "..." else "Still") }
                     // The same tour on the screen, and as a video file drawn off it.
+                    FilledTonalButton(onClick = {
+                        mounted = false
+                        scope.launch {
+                            delay(700)
+                            mounted = true
+                        }
+                    }) { Text("Remount") }
                     FilledTonalButton(onClick = {
                         if (tour.isRunning) tour.stop() else tour.start(tourShots, establish = tourStart)
                     }) { Text("Tour") }

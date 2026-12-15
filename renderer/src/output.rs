@@ -27,6 +27,9 @@ const PICTURE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 enum Target {
     #[cfg(target_os = "android")]
     Window(Box<Swapchain>),
+    /// The window is gone and another is waited for: the size and the turn the last one had.
+    #[cfg(target_os = "android")]
+    Parked((u32, u32), Turn),
     Picture(Image, Turn),
 }
 
@@ -35,6 +38,8 @@ impl Target {
         match self {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => swapchain.views().to_vec(),
+            #[cfg(target_os = "android")]
+            Target::Parked(..) => Vec::new(),
             Target::Picture(image, _) => vec![image.view()],
         }
     }
@@ -44,6 +49,8 @@ impl Target {
         match self {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => (swapchain.extent().width, swapchain.extent().height),
+            #[cfg(target_os = "android")]
+            Target::Parked(size, _) => *size,
             Target::Picture(image, _) => (image.width(), image.height()),
         }
     }
@@ -53,6 +60,8 @@ impl Target {
         match self {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => swapchain.turn(),
+            #[cfg(target_os = "android")]
+            Target::Parked(_, turn) => *turn,
             Target::Picture(_, turn) => *turn,
         }
     }
@@ -71,6 +80,8 @@ pub struct Output {
     format: vk::Format,
     left_in: vk::ImageLayout,
     smooth: bool,
+    /// Whether the frames are smoothed after they are drawn, as last asked: what a window to come is set up by.
+    wants_fxaa: bool,
 }
 
 impl Output {
@@ -94,7 +105,8 @@ impl Output {
 
     fn new(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, fxaa: bool, target: Target) -> Result<Output, VulkanError> {
         let (pass, targets, fxaa) = Output::passes(device, format, left_in, smooth, fxaa, &target)?;
-        Ok(Output { device: device.clone(), ring: Ring::new(device)?, pass, targets, fxaa, target, format, left_in, smooth })
+        let wants_fxaa = fxaa.is_some();
+        Ok(Output { device: device.clone(), ring: Ring::new(device)?, pass, targets, fxaa, target, format, left_in, smooth, wants_fxaa })
     }
 
     /// The frame's pass and what it draws into: the target's pictures, or
@@ -115,11 +127,55 @@ impl Output {
 
     /// Smooths the frames to come after they are drawn (`fxaa`), or no longer does.
     pub fn set_fxaa(&mut self, fxaa: bool) -> Result<(), VulkanError> {
-        if fxaa == self.fxaa.is_some() {
+        self.wants_fxaa = fxaa;
+        if fxaa == self.fxaa.is_some() || self.is_parked() {
             return Ok(());
         }
         (self.pass, self.targets, self.fxaa) = Output::passes(&self.device, self.format, self.left_in, self.smooth, fxaa, &self.target)?;
         Ok(())
+    }
+
+    /// Whether the window is gone and another is waited for (`leave_window`).
+    pub fn is_parked(&self) -> bool {
+        #[cfg(target_os = "android")]
+        if matches!(self.target, Target::Parked(..)) {
+            return true;
+        }
+        false
+    }
+
+    /// Lets go of the window, which is going away: its pictures and its
+    /// surface are destroyed, and no frame is drawn until `set_window`.
+    /// Everything else the map was drawn with stays.
+    #[cfg(target_os = "android")]
+    pub fn leave_window(&mut self) {
+        if matches!(self.target, Target::Window(_)) {
+            self.device.wait_idle();
+            self.target = Target::Parked(self.target.size(), self.target.turn());
+        }
+    }
+
+    /// Draws into another window from now on, `width` by `height`. False,
+    /// with nothing changed, when its pictures are of another format than
+    /// the pipelines were built for, and for an output that draws a
+    /// picture: the map then needs an engine made anew.
+    ///
+    /// # Safety
+    /// `window` is a live native window, and the caller keeps it longer than the output draws to it.
+    #[cfg(target_os = "android")]
+    pub unsafe fn set_window(&mut self, window: *mut vk::ANativeWindow, width: u32, height: u32) -> Result<bool, VulkanError> {
+        if matches!(self.target, Target::Picture(..)) {
+            return Ok(false);
+        }
+        self.device.wait_idle();
+        // Safety: the caller's word.
+        let swapchain = unsafe { Swapchain::new(&self.device, window, width, height)? };
+        if swapchain.format() != self.format {
+            return Ok(false);
+        }
+        self.target = Target::Window(Box::new(swapchain));
+        (self.pass, self.targets, self.fxaa) = Output::passes(&self.device, self.format, self.left_in, self.smooth, self.wants_fxaa, &self.target)?;
+        Ok(true)
     }
 
     pub fn pass(&self) -> &FramePass {
@@ -146,6 +202,9 @@ impl Output {
         match &mut self.target {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => swapchain.resize(width, height)?,
+            // The window to come brings its own size.
+            #[cfg(target_os = "android")]
+            Target::Parked(..) => return Ok(()),
             Target::Picture(image, turn) => {
                 let (width, height) = turn.size((width, height));
                 *image = Image::picture(&self.device, PICTURE_FORMAT, width, height)?;
@@ -170,12 +229,17 @@ impl Output {
     /// screen may keep the frame waiting for one, and what the frame waits
     /// with is then already resolved, not the next frame's work.
     pub fn draw(&mut self, base: RenderPassAvailability, clear_color: [f32; 4], shadows: &ShadowTargets, context: &FrameContext, subsystems: &mut [&mut dyn RenderSubsystem]) -> Result<bool, VulkanError> {
+        if self.is_parked() {
+            return Ok(false);
+        }
         let frame = self.ring.begin()?;
         let layers = frame::update(base, context, &frame, subsystems)?;
         self.ring.record(&frame)?;
         let index = match &self.target {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => swapchain.acquire(&frame)?,
+            #[cfg(target_os = "android")]
+            Target::Parked(..) => None,
             Target::Picture(..) => Some(0),
         };
         let Some(index) = index else {
@@ -195,6 +259,8 @@ impl Output {
                 self.ring.submit(frame, Some(swapchain.drawn(index)))?;
                 swapchain.present(index)
             }
+            #[cfg(target_os = "android")]
+            Target::Parked(..) => self.ring.submit(frame, None).map(|()| false),
             Target::Picture(..) => self.ring.submit(frame, None).map(|()| true),
         }
     }
@@ -204,6 +270,8 @@ impl Output {
         match &self.target {
             #[cfg(target_os = "android")]
             Target::Window(_) => None,
+            #[cfg(target_os = "android")]
+            Target::Parked(..) => None,
             Target::Picture(image, _) => Some(image.read()),
         }
     }
