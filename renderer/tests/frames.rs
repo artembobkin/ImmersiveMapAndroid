@@ -1242,8 +1242,15 @@ fn the_stars_shine_round_the_globe_and_never_on_it() {
     let lit = differs(&starry, &starless_pixels, (0, 0, 1080, 300));
     assert!(lit > 40, "stars light the space above the planet: {lit} pixels");
     assert!(starless_pixels[..1080 * 300 * 4].as_chunks::<4>().0.iter().all(|pixel| is_background(pixel)), "space and the atmosphere's glow alone without stars");
-    // On the planet the stars never show: the middle is the same with and without them.
-    assert_eq!(differs(&starry, &starless_pixels, (340, 760, 740, 1160)), 0, "no star on the planet");
+    // On the planet the stars never show: the middle is the same with and
+    // without them. The same engine drawn again without its stars, so the
+    // planet is of the same tiles (two engines under load may settle on
+    // different ones).
+    let scene = stars.scene_settings();
+    starless(&mut stars);
+    let own_starless = frame(&mut stars, 1.0, 0.0, "stars-z1-off");
+    stars.set_scene_settings(scene);
+    assert_eq!(differs(&starry, &own_starless, (340, 760, 740, 1160)), 0, "no star on the planet");
     // They twinkle with the clock, off the planet only.
     let later = frame(&mut stars, 1.0, 1.5, "stars-z1-later");
     assert!(differs(&starry, &later, (0, 0, 1080, 300)) > 0, "the stars twinkle");
