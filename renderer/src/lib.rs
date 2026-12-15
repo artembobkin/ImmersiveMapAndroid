@@ -33,6 +33,7 @@ mod coverage_grid;
 pub mod tile_grid;
 pub mod tiles;
 pub mod vulkan;
+pub mod yuv;
 
 pub use tiles::loader::LabelSettings;
 pub use labels::system_glyphs::{GlyphChoice, GlyphHost, SystemFonts};

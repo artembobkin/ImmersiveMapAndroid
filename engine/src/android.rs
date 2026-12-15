@@ -375,6 +375,8 @@ struct Drawing {
     label_modifiers: LabelModifiers,
     /// The window the engine draws to, none for one that draws a picture.
     _window: Option<NativeWindow>,
+    /// The pictures a video's frames carry over the map: the app's annotations.
+    frame_pictures: Vec<map_renderer::yuv::FramePicture>,
 }
 
 /// The settings of a style file's bytes, the names in `system_language` where the file names no language.
@@ -433,6 +435,15 @@ fn tile_settings(cache_dir: String, overview_archive: Option<Vec<u8>>, labels: A
     tiles
 }
 
+/// A picture a video's frames carry over the map at an annotation's place.
+#[derive(uniffi::Record)]
+pub struct FramePicture {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub offset_x: f64,
+    pub offset_y: f64,
+}
+
 /// The map's engine, drawing to one native window, or to a picture of its own.
 #[derive(uniffi::Object)]
 pub struct ImmersiveMapEngine {
@@ -478,7 +489,7 @@ impl ImmersiveMapEngine {
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: Some(window) }), labels }))
+        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: Some(window), frame_pictures: Vec::new() }), labels }))
     }
 
     /// An engine with no window, drawing to a picture of its own of
@@ -495,7 +506,7 @@ impl ImmersiveMapEngine {
             log::error!("the engine could not be made: {error}");
             MapEngineError::Creation { reason: error.to_string() }
         })?;
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: None }), labels }))
+        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: None, frame_pictures: Vec::new() }), labels }))
     }
 
     /// Holds the frames' clock at `seconds`, or lets it run again with
@@ -510,6 +521,29 @@ impl ImmersiveMapEngine {
     /// did not give back.
     pub fn read_pixels(&self) -> Option<Vec<u8>> {
         self.engine().read_pixels()
+    }
+
+    /// The pictures a video's frames carry over the map, one for each
+    /// place of `set_annotations` in their order: premultiplied RGBA rows
+    /// from the top, `width` pixels a row, the top left corner
+    /// `offset_x`, `offset_y` pixels from the place.
+    pub fn set_frame_pictures(&self, pictures: Vec<FramePicture>) {
+        self.drawing.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).frame_pictures = pictures
+            .into_iter()
+            .map(|picture| map_renderer::yuv::FramePicture { rgba: picture.rgba, width: picture.width as usize, offset: [picture.offset_x, picture.offset_y] })
+            .collect();
+    }
+
+    /// The last frame of an engine with no window as a video encoder
+    /// takes it: BT.709 4:2:0 in the limited range, the luma and then the
+    /// chroma, its two planes in turn or `interleaved` in pairs, with the
+    /// frame's pictures laid over the map. None for an engine over a
+    /// window, and for a frame the GPU did not give back.
+    pub fn read_video_frame(&self, interleaved: bool) -> Option<Vec<u8>> {
+        let drawing = self.drawing.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let layout = if interleaved { map_renderer::yuv::ChromaLayout::Interleaved } else { map_renderer::yuv::ChromaLayout::Planar };
+        let mut frame = Vec::new();
+        drawing.engine.video_frame(&drawing.frame_pictures, layout, &mut frame).then_some(frame)
     }
 
     pub fn resize(&self, width: i32, height: i32) {

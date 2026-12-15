@@ -1687,6 +1687,29 @@ impl MapEngine {
         self.output.read_pixels()?.map_err(|error| log::error!("the frame was not read back: {error}")).ok()
     }
 
+    /// The last frame of an offscreen engine as a video encoder takes it:
+    /// 4:2:0 YUV in `out`, with `pictures` laid over the map first, each
+    /// at the annotation of its index (`set_annotations`) and as much of
+    /// it as the globe's horizon leaves. False, and `out` empty, for an
+    /// engine that draws to a window and for a frame that was not read back.
+    pub fn video_frame(&self, pictures: &[crate::yuv::FramePicture], layout: crate::yuv::ChromaLayout, out: &mut Vec<u8>) -> bool {
+        out.clear();
+        let Some(mut pixels) = self.read_pixels() else { return false };
+        let (width, height) = (self.width as usize, self.height as usize);
+        if !pictures.is_empty() {
+            let mut points = Vec::new();
+            self.annotation_points(&mut points);
+            let scale = self.pixels_per_point;
+            for (picture, point) in pictures.iter().zip(points.as_chunks::<3>().0) {
+                let x = (f64::from(point[0]) * scale + picture.offset[0]).round() as i64;
+                let y = (f64::from(point[1]) * scale + picture.offset[1]).round() as i64;
+                crate::yuv::blend_premultiplied(&mut pixels, width, height, &picture.rgba, picture.width, x, y, point[2]);
+            }
+        }
+        crate::yuv::rgba_to_yuv420(&pixels, width, height, layout, out);
+        !out.is_empty()
+    }
+
     /// The GPU the engine draws with: the device, what it can, its memory.
     pub fn gpu_report(&self) -> String {
         self.device.report()

@@ -145,7 +145,9 @@ data class ImmersiveMapRenderedFrame(
  * from straight down, and null is the camera's own ceiling.
  * [annotations] are composables of the app's own kept over places of the
  * map, moved with every frame ([ImmersiveMapAnnotations]): remember them,
- * so the same list is not handed to the engine again. [tileGrid] shows
+ * so the same list is not handed to the engine again. [tourVideoRecorder]
+ * exports camera tours of this map to a video file
+ * ([ImmersiveMapTourVideoRecorder]). [tileGrid] shows
  * the grid of tiles the app's user picks tiles on, and holds the ones
  * picked ([ImmersiveMapTileGridController]).
  * [ImmersiveMapSettings.controlsHidden] hides the controls, and the drag zones,
@@ -167,10 +169,12 @@ fun ImmersiveMap(
     cameraControlsMaximumPitch: Float? = null,
     annotations: ImmersiveMapAnnotations<*>? = null,
     tileGrid: ImmersiveMapTileGridController? = null,
+    tourVideoRecorder: ImmersiveMapTourVideoRecorder? = null,
     onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) {
     var annotationPoints by remember { mutableStateOf<AnnotationPoints?>(null) }
+    val annotationCapture = remember { AnnotationCapture() }
     var credits by remember { mutableStateOf(emptyList<String>()) }
     var badge by remember { mutableStateOf<AttributionBadge?>(null) }
     var controlsHidden by remember { mutableStateOf(false) }
@@ -203,6 +207,8 @@ fun ImmersiveMap(
                 view.cameraController = camera
                 view.selection = selection
                 view.tileGrid = tileGrid
+                view.annotationPictures = annotationCapture::pictures
+                view.tourVideoRecorder = tourVideoRecorder
                 view.settings = settings
             },
             onRelease = { view ->
@@ -210,10 +216,11 @@ fun ImmersiveMap(
                 view.cameraController = null
                 view.selection = null
                 view.tileGrid = null
+                view.tourVideoRecorder = null
             },
         )
         // Under the credits and the controls, over the map.
-        annotations?.let { ImmersiveMapAnnotationsOverlay(it) { annotationPoints } }
+        annotations?.let { ImmersiveMapAnnotationsOverlay(it, annotationCapture.takeIf { tourVideoRecorder != null }) { annotationPoints } }
         badge?.let { ImmersiveMapAttributionBadge(credits, it) }
         if (cameraControls && camera != null && !controlsHidden) ImmersiveMapCameraControlsOverlay(camera, cameraControlsMaximumPitch)
     }
@@ -234,9 +241,10 @@ fun ImmersiveMap(
     cameraControlsMaximumPitch: Float? = null,
     annotations: ImmersiveMapAnnotations<*>? = null,
     tileGrid: ImmersiveMapTileGridController? = null,
+    tourVideoRecorder: ImmersiveMapTourVideoRecorder? = null,
     onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) = ImmersiveMap(
     remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, camera, selection,
-    cameraPosition, cameraControls, cameraControlsMaximumPitch, annotations, tileGrid, onFrameRendered, onFrame,
+    cameraPosition, cameraControls, cameraControlsMaximumPitch, annotations, tileGrid, tourVideoRecorder, onFrameRendered, onFrame,
 )

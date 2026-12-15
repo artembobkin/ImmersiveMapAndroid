@@ -183,6 +183,12 @@ class ImmersiveMapPinsController {
     /** The pin of an id as the map shows it, a merged pin among them. */
     internal fun pin(id: Long): ImmersiveMapPin? = synchronized(lock) { mergedPin(id) ?: pinsById[id] }
 
+    /** The pins the map shows now, a merged pin in the place of its members: what a video of the map takes a copy of. */
+    internal fun shownPins(): List<ImmersiveMapPin> = synchronized(lock) {
+        val members = groupsById.values.flatMapTo(HashSet()) { it.memberIds }
+        pinsById.values.filter { it.id !in members } + groupsById.keys.mapNotNull(::mergedPin)
+    }
+
     /** The pins the map shows now, as the engine takes them. Leaves [pictures] with the bitmaps they show. */
     internal fun snapshot(): List<EnginePin> = synchronized(lock) {
         val members = groupsById.values.flatMapTo(HashSet()) { it.memberIds }

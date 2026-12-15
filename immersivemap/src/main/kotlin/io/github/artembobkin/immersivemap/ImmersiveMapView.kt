@@ -3,6 +3,8 @@
 
 package io.github.artembobkin.immersivemap
 
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
@@ -90,6 +92,32 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             }
             requestFrame()
         }
+
+    /**
+     * Exports camera tours of this map to a video file, with the map's
+     * settings, pins and annotations as they are when an export starts
+     * ([ImmersiveMapTourVideoRecorder]). Main thread.
+     */
+    var tourVideoRecorder: ImmersiveMapTourVideoRecorder? = null
+        set(value) {
+            if (field === value) return
+            field?.detach(this)
+            field = value
+            value?.attach(this)
+        }
+
+    /** The annotations over the map as the screen drew them, for a video to carry. Main thread. */
+    internal var annotationPictures: (suspend () -> AnnotationPictures?)? = null
+
+    /** Where the camera stands now, null with no engine yet. */
+    internal suspend fun currentCameraPosition(): ImmersiveMapCameraPosition? = suspendCancellableCoroutine { continuation ->
+        val asked = render.post {
+            val at = engine?.cameraPosition()
+            continuation.resume(at?.let { ImmersiveMapCameraPosition(it[0], it[1], it[2], it[3].toFloat(), it[4].toFloat()) })
+        }
+        // A view that was let go of has no thread to ask.
+        if (!asked) continuation.resume(null)
+    }
 
     /** Called on the main thread with the annotations' places in a frame that moved them. */
     internal var onAnnotationPoints: ((AnnotationPoints) -> Unit)? = null
@@ -1127,7 +1155,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 it.cancelAnimations()
                 endFlight(landed = false)
             }
-            cameraController?.onUserInteractionBegan?.invoke()
+            cameraController?.userInteractionBegan()
             velocity?.recycle()
             velocity = VelocityTracker.obtain()
             secondFingerSinceDown = false

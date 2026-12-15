@@ -285,6 +285,24 @@ class ImmersiveMapCameraController {
     @Volatile
     private var snapshot: ImmersiveMapCameraSnapshot? = null
 
+    /** Who else hears a finger come down, beside the app's callback: a tour, which ends there. Main thread. */
+    private val interactionObservers = ArrayList<() -> Unit>()
+
+    internal fun addUserInteractionObserver(observer: () -> Unit) {
+        interactionObservers.add(observer)
+    }
+
+    internal fun removeUserInteractionObserver(observer: () -> Unit) {
+        interactionObservers.remove(observer)
+    }
+
+    /** A finger came down on the map. Main thread. */
+    internal fun userInteractionBegan() {
+        onUserInteractionBegan?.invoke()
+        // A copy: an observer takes itself off the list as it is told.
+        interactionObservers.toList().forEach { it() }
+    }
+
     /** What the map's own camera controls hear the camera by, beside the app's callback. Main thread. */
     internal var controlsListener: ((ImmersiveMapCameraSnapshot) -> Unit)? = null
 

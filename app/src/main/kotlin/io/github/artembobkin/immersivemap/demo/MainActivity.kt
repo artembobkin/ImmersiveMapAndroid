@@ -69,6 +69,12 @@ import io.github.artembobkin.immersivemap.ImmersiveMapStillCaptureException
 import io.github.artembobkin.immersivemap.ImmersiveMapStillConfiguration
 import io.github.artembobkin.immersivemap.ImmersiveMapStillRecorder
 import io.github.artembobkin.immersivemap.ImmersiveMapStyleFile
+import io.github.artembobkin.immersivemap.ImmersiveMapCameraTourController
+import io.github.artembobkin.immersivemap.ImmersiveMapCameraTourShot
+import io.github.artembobkin.immersivemap.ImmersiveMapTourVideoRecorder
+import io.github.artembobkin.immersivemap.ImmersiveMapVideoExportConfiguration
+import io.github.artembobkin.immersivemap.ImmersiveMapVideoExportException
+import java.io.File
 import io.github.artembobkin.immersivemap.ImmersiveMapTileGridController
 import io.github.artembobkin.immersivemap.rememberImmersiveMapState
 import kotlin.random.Random
@@ -101,11 +107,21 @@ class MainActivity : ComponentActivity() {
             val context = LocalContext.current
             val recorder = remember { ImmersiveMapStillRecorder(context) }
             var still by remember { mutableStateOf<Bitmap?>(null) }
+            val video = remember { ImmersiveMapTourVideoRecorder() }
+            var videoState by remember { mutableStateOf("Video") }
+            val tourStart = ImmersiveMapCameraPosition(55.7520, 37.6175, zoom = 13.0)
+            val tourShots = remember {
+                listOf(
+                    ImmersiveMapCameraTourShot(ImmersiveMapCameraPosition(55.7520, 37.6175, zoom = 16.0, bearing = 0.6f, pitch = 1.0f), ImmersiveMapCameraFlightOptions(3.seconds), holdAfter = 1.seconds),
+                    ImmersiveMapCameraTourShot(ImmersiveMapCameraPosition(48.8584, 2.2945, zoom = 15.0, pitch = 0.8f), ImmersiveMapCameraFlightOptions(5.seconds, altitudeStyle = ImmersiveMapCameraFlightAltitudeStyle.OVERVIEW_FIRST), holdAfter = 1.seconds),
+                )
+            }
             val screen = LocalConfiguration.current
             val pins = remember { ImmersiveMapPinsController() }
             var pinned by remember { mutableStateOf(false) }
             val camera = remember { ImmersiveMapCameraController() }
             val selection = remember { ImmersiveMapSelectionController() }
+            val tour = remember { ImmersiveMapCameraTourController(camera) }
             var dropped by remember { mutableIntStateOf(0) }
             // The grid of tiles a tap picks, shown while the button has it on, and how many are picked.
             val grid = remember { ImmersiveMapTileGridController() }
@@ -138,7 +154,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 // A tap on a pin selects it, and one on the bare map lets it go and, with the pins on, drops a pin there.
-                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations, tileGrid = grid.takeIf { gridded }, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
+                ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)
@@ -197,6 +213,28 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }) { Text(if (recorder.isCapturing) "..." else "Still") }
+                    // The same tour on the screen, and as a video file drawn off it.
+                    FilledTonalButton(onClick = {
+                        if (tour.isRunning) tour.stop() else tour.start(tourShots, establish = tourStart)
+                    }) { Text("Tour") }
+                    FilledTonalButton(onClick = {
+                        if (video.isExporting) {
+                            video.cancel()
+                            return@FilledTonalButton
+                        }
+                        video.onProgress = { videoState = "${(it.fractionCompleted * 100).toInt()}%" }
+                        scope.launch {
+                            val file = File(context.cacheDir, "tour.mp4")
+                            videoState = try {
+                                video.export(tourShots, establish = tourStart, configuration = ImmersiveMapVideoExportConfiguration(ImmersiveMapFrameFormat.instagramReels, framesPerSecond = 30), file = file)
+                                Log.i("ImmersiveMapDemo", "video: ${file.length()} bytes at ${file.path}")
+                                "Video ok"
+                            } catch (failure: ImmersiveMapVideoExportException) {
+                                Log.e("ImmersiveMapDemo", "no video: ${failure.message}")
+                                "Video failed"
+                            }
+                        }
+                    }) { Text(videoState) }
                     FilledTonalButton(onClick = { night = !night }) { Text(if (night) "Day" else "Night") }
                     FilledTonalButton(onClick = { smooth = !smooth }) { Text(if (smooth) "Sharp" else "Smooth") }
                     FilledTonalButton(onClick = {
