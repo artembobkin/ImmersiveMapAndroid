@@ -804,6 +804,108 @@ fn a_flight_over_a_ridge_does_not_pass_through_it() {
     let _ = std::fs::remove_dir_all(&terrain);
 }
 
+/// A plain under Manhattan 100 m up, and a range running east and west
+/// twenty kilometres north of it, its crest 900 m over the plain.
+fn plain_and_range_metres(_x: f64, y: f64) -> f64 {
+    let north = metres_north_of_manhattan(y);
+    100.0 + 900.0 * (-((north - 20_000.0) / 2500.0).powi(2)).exp()
+}
+
+/// Renders one frame at `seconds` on the frames' clock.
+fn frame_at(engine: &mut MapEngine, seconds: f64) -> Option<map_renderer::TerrainSurroundings> {
+    engine.set_frame_time(Some(seconds));
+    validated_frame(engine);
+    engine.terrain_surroundings()
+}
+
+#[test]
+fn the_surroundings_turn_from_a_plain_to_the_mountains_by_the_half_life() {
+    use map_renderer::TerrainSurroundingsKind::{Mountains, Plain};
+    // The terrain is the test's own: this runs without the fixtures.
+    let terrain = terrain_under_manhattan("surroundings", 8, plain_and_range_metres);
+    let settings = valley_settings(&terrain);
+    // The day's measure: a disc of 4 km, a plain under 150 m, mountains over 600 m, half the way in half a second.
+    let measure = settings.ground_relief.surroundings;
+    assert_eq!((measure.sample_radius_metres, measure.plain_below_metres, measure.mountains_above_metres, measure.smoothing_half_life), (4000.0, 150.0, 600.0, 0.5));
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else {
+        let _ = std::fs::remove_dir_all(&terrain);
+        return;
+    };
+    engine.set_frame_time(Some(0.0));
+    assert_eq!(engine.terrain_surroundings(), None, "nothing before a frame");
+    // Over the plain, looking east.
+    let [plain_latitude, longitude] = manhattan_north_by(0.0);
+    engine.set_camera_position(plain_latitude, longitude, 13.0, std::f64::consts::FRAC_PI_2, 1.0).expect("the plain");
+    frame_with_terrain(&mut engine);
+    let plain = engine.terrain_surroundings().expect("on the terrain");
+    assert_eq!((plain.kind, plain.mountainousness, plain.ground_metres), (Plain, 0.0, 100.0), "{plain:?}");
+    assert!(plain.height_span_metres < 5.0, "{plain:?}");
+    assert_eq!(engine.take_terrain_surroundings_change(), Some(Some(plain)), "the host hears the first reading");
+    assert_eq!(engine.take_terrain_surroundings_change(), None, "and nothing again until it changes");
+
+    // On the crest, on a clock that stands still: the reading is what it finds.
+    let [crest_latitude, _] = manhattan_north_by(20_000.0);
+    engine.set_camera_position(crest_latitude, longitude, 13.0, std::f64::consts::FRAC_PI_2, 1.0).expect("the crest");
+    frame_with_terrain(&mut engine);
+    let crest = engine.terrain_surroundings().expect("on the terrain");
+    assert_eq!((crest.kind, crest.mountainousness), (Mountains, 1.0), "{crest:?}");
+    assert!(crest.height_span_metres > 700.0 && (crest.ground_metres - 1000.0).abs() < 10.0, "{crest:?}");
+    assert_eq!(engine.take_terrain_surroundings_change(), Some(Some(crest)));
+    // Back over the plain, its terrain still in, the span falls by half
+    // every half second, the mountains held until it is under the plain's
+    // threshold.
+    engine.set_camera_position(plain_latitude, longitude, 13.0, std::f64::consts::FRAC_PI_2, 1.0).expect("the plain");
+    let mut span = crest.height_span_metres;
+    let mut seconds = 0.0;
+    let mut kinds = Vec::new();
+    while span > 1.0 {
+        seconds += 0.5;
+        let reading = frame_at(&mut engine, seconds).expect("on the terrain");
+        assert!((reading.height_span_metres - (span / 2.0).round()).abs() <= 1.0, "at {seconds} s: {reading:?} after {span}");
+        span = reading.height_span_metres;
+        kinds.push(reading.kind);
+    }
+    let plain_from = kinds.iter().position(|&kind| kind == Plain).expect("the plain again");
+    assert!(plain_from >= 2 && kinds[..plain_from].iter().all(|&kind| kind == Mountains), "{kinds:?}");
+    let _ = std::fs::remove_dir_all(&terrain);
+}
+
+#[test]
+fn the_mountain_air_veils_the_town_in_the_valley() {
+    if fixture_archive().is_none() {
+        eprintln!("no fixtures, the mountain air's frame test is skipped");
+        return;
+    }
+    // Manhattan in the valley, the ridges three kilometres north and south:
+    // mountains by the day's measure.
+    let terrain = terrain_under_manhattan("mountain-air", 8, valley_metres);
+    let mut settings = valley_settings(&terrain);
+    // A warm haze over the mountains, to tell it from the plain's air.
+    let mountain_fog = map_renderer::scene::GroundFogSettings { color: Some([0.93, 0.74, 0.6].into()), ..settings.scene.mountain_ground_fog.clone().expect("the day's mountain air") };
+    settings.scene.mountain_ground_fog = Some(mountain_fog);
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else {
+        let _ = std::fs::remove_dir_all(&terrain);
+        return;
+    };
+    engine.set_frame_time(Some(0.0));
+    let [latitude, longitude] = manhattan_north_by(0.0);
+    engine.set_camera_position(latitude, longitude, 14.0, 0.3, 1.1).expect("Manhattan");
+    frame_with_terrain(&mut engine);
+    let surroundings = engine.terrain_surroundings().expect("on the terrain");
+    assert_eq!((surroundings.kind, surroundings.mountainousness), (map_renderer::TerrainSurroundingsKind::Mountains, 1.0), "{surroundings:?}");
+    let mountain_air = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&mountain_air, 1080, 1920, "valley-mountain-air");
+    // The same view in the plain's air.
+    settings.scene.mountain_ground_fog = None;
+    engine.set_settings(&settings);
+    frame_with_terrain(&mut engine);
+    let plain_air = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&plain_air, 1080, 1920, "valley-plain-air");
+    let _ = std::fs::remove_dir_all(&terrain);
+    let changed = mountain_air.as_chunks::<4>().0.iter().zip(plain_air.as_chunks::<4>().0).filter(|(a, b)| (0..3).any(|channel| a[channel].abs_diff(b[channel]) > 8)).count();
+    assert!(changed > 1080 * 1920 / 10, "the mountain air shows over a tenth of the view: {changed} pixels");
+}
+
 #[test]
 fn a_low_tilted_camera_looks_along_a_valley() {
     let terrain = terrain_under_manhattan("valley", 8, valley_metres);

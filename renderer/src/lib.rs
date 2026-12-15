@@ -45,6 +45,7 @@ pub use engine::{EngineError, FrameStats, MapEngine, OVERVIEW_CREDIT, OverviewSe
 pub use map_style::support::{LabelFallbackPolicy, LabelLanguage};
 pub use globe::GlobeLightSettings;
 pub use relief::settings::{GroundReliefEncoding, GroundReliefSettings, ImmersiveMapTerrainSource, TerrainSurroundingsSettings};
+pub use relief::lifts::{TerrainSurroundings, TerrainSurroundingsKind};
 pub use map_camera::flight::{FlightAltitude, FlightRoute};
 pub use labels::prepare::LabelBaseSettings;
 pub use settings::{AttributionPosition, AttributionSettings, AttributionSize, GestureSettings, LabelGlyphs, MapSettings, ModelArchiveSettings, RenderLoopSettings, SettingsError, TileLoadingSettings};

@@ -986,6 +986,25 @@ impl FlatTilesSubsystem {
         self.relief.as_ref().map(|relief| relief.camera_terrain(camera_zoom))
     }
 
+    /// The relief's terrain tiles the frames want that are still on their way, 0 without the relief.
+    pub fn pending_terrain_tiles(&self) -> usize {
+        let now = self.now();
+        self.relief.as_ref().map_or(0, |relief| relief.pending_terrain_tiles(now))
+    }
+
+    /// Mountains or a plain around the point the camera looks at, as the
+    /// last frame read it, `None` without the relief or off it.
+    pub fn terrain_surroundings(&self) -> Option<crate::relief::lifts::TerrainSurroundings> {
+        self.relief.as_ref().and_then(TileRelief::terrain_surroundings)
+    }
+
+    /// The altitude in metres of the plane the frame's ground is drawn
+    /// from, the terrain under the point the camera looks at, while the
+    /// frame is on the terrain: `None` off it and without the relief.
+    pub fn relief_datum_metres(&self) -> Option<f64> {
+        self.relief.as_ref().filter(|relief| relief.is_active()).map(TileRelief::datum_metres)
+    }
+
     /// Whether the map has the relief on.
     pub fn has_relief(&self) -> bool {
         self.relief.is_some()

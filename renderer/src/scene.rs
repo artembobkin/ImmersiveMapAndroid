@@ -156,8 +156,8 @@ pub struct SceneSettings {
     pub ground_fog: GroundFogSettings,
     /// The air over the mountains (`scene.mountainGroundFog`): where the
     /// relief reads the country around the camera as mountains, the ground
-    /// fog blends toward it, `None` for one air everywhere. Read for the
-    /// relief, which draws it.
+    /// fog blends toward it by the reading's mountainousness
+    /// (`ground_fog::resolve`), `None` for one air everywhere.
     pub mountain_ground_fog: Option<GroundFogSettings>,
     pub extrusion: ExtrusionSettings,
     pub trees: TreeSettings,

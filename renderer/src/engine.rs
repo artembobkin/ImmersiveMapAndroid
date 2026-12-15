@@ -54,6 +54,7 @@ use crate::output::Output;
 use crate::vulkan::{Device, Turn, VulkanError};
 use crate::render_layer::{RenderPassAvailability, RenderSurfaceMode};
 use crate::ground_fog::{self, GroundFogInput};
+use crate::relief::lifts::TerrainSurroundings;
 use crate::horizon::HorizonSubsystem;
 use crate::labels::atlases::{LabelAtlases, LabelImages};
 use crate::labels::system_glyphs::{GlyphChoice, SystemFonts, SystemGlyphAtlas};
@@ -410,6 +411,9 @@ pub struct MapEngine {
     fixed_time: Option<f64>,
     /// The camera was set outright since the last frame: the relief's rise snaps.
     camera_jumped: bool,
+    /// The country around the camera the host was last told of, `None`
+    /// before it was told anything (`take_terrain_surroundings_change`).
+    reported_terrain_surroundings: Option<Option<TerrainSurroundings>>,
     frame_number: u64,
     camera: CameraStateController,
     view: FrameView,
@@ -687,6 +691,7 @@ impl MapEngine {
             started: std::time::Instant::now(),
             fixed_time: None,
             camera_jumped: true,
+            reported_terrain_surroundings: None,
             frame_number: 0,
             camera,
             view: FrameView::new(),
@@ -1325,6 +1330,44 @@ impl MapEngine {
         self.flat_tiles.pending()
     }
 
+    /// The relief's terrain tiles the frames want that are still on their
+    /// way: what a still or a video waits for beside the map's tiles (the
+    /// Swift `pendingTerrainTiles` counter), 0 without the relief.
+    pub fn pending_terrain_tiles(&self) -> usize {
+        self.flat_tiles.pending_terrain_tiles()
+    }
+
+    /// Mountains or a plain around the point the camera looks at, as the
+    /// last frame read it off the relief's heights. `None` while the map is
+    /// off the terrain (the relief off, collapsed by the zoom, or the globe
+    /// on screen) and while the terrain under the point is on its way the
+    /// first time.
+    pub fn terrain_surroundings(&self) -> Option<TerrainSurroundings> {
+        self.flat_tiles.terrain_surroundings()
+    }
+
+    /// The reading of `terrain_surroundings` when it differs from the last
+    /// one this handed out, and the first time it is asked (`Some(None)`
+    /// for a map off the terrain), `None` with nothing new: the host asks
+    /// after every frame and tells the app only of a change, as the Swift
+    /// `onTerrainSurroundingsChange` does. The reading is rounded, so a
+    /// change the app could not see is no change.
+    pub fn take_terrain_surroundings_change(&mut self) -> Option<Option<TerrainSurroundings>> {
+        let current = self.terrain_surroundings();
+        if self.reported_terrain_surroundings == Some(current) {
+            return None;
+        }
+        self.reported_terrain_surroundings = Some(current);
+        Some(current)
+    }
+
+    /// Forgets what the host was told of the surroundings: the next
+    /// `take_terrain_surroundings_change` hands out the reading whatever it
+    /// is. For an app that starts listening.
+    pub fn forget_reported_terrain_surroundings(&mut self) {
+        self.reported_terrain_surroundings = None;
+    }
+
     /// How long until a tile that could not be fetched may be asked for
     /// again, `None` with no tile waiting. The engine holds no timer: a
     /// host that draws on demand reads this after a frame that left
@@ -1954,16 +1997,27 @@ impl MapEngine {
         }
         let animated_zoom = self.animated_zoom.advance(view.presentation.camera_state.zoom, time_seconds, self.motion.animated_zoom_half_life);
         let latitude = map_geo::projection::latitude_from_normalized_world_y(view.presentation.camera_state.center_world_mercator[1]);
-        let ground_fog = ground_fog::resolve(&GroundFogInput {
+        // On the terrain the fog's heights count from the plane the ground
+        // rises from, and the air is the mountains' as far as the country
+        // around the camera reads mountainous (`terrain_surroundings`, read
+        // once the relief settled).
+        let datum_metres = self.flat_tiles.relief_datum_metres();
+        let fog_input = GroundFogInput {
             fog: &self.scene.ground_fog,
+            mountain_fog: self.scene.mountain_ground_fog.as_ref(),
             sky: &self.scene.fog,
             presentation: &self.settings.presentation,
             surface: view.presentation.surface_mode,
             eye: view.camera.eye,
             world_units_per_meter: map_geo::projection::world_units_per_meter(latitude, view.presentation.flat.render_map_size),
             zoom: self.camera.planning_zoom(),
-        });
-        let building_fog = if self.scene.ground_fog.veils_buildings { ground_fog } else { ground_fog::GroundFogUniform::DISABLED };
+            on_ground_relief: datum_metres.is_some(),
+            datum_metres: datum_metres.unwrap_or(0.0),
+            mountainousness: self.flat_tiles.terrain_surroundings().map_or(0.0, |surroundings| f64::from(surroundings.mountainousness)),
+            for_buildings: false,
+        };
+        let ground_fog = ground_fog::resolve(&fog_input);
+        let building_fog = ground_fog::resolve(&GroundFogInput { for_buildings: true, ..fog_input });
         // The style's colours follow the planning zoom, and nothing of the surface.
         let palette = self.palette.resolve_frame(self.camera.planning_zoom());
         let base_colors = FrameBaseColors::resolve(&self.base_colors, self.camera.planning_zoom());

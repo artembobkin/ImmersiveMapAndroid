@@ -548,6 +548,51 @@ pub struct DebugReport {
     pub frame: FrameReport,
 }
 
+/// Mountains or a plain (the Swift `ImmersiveMapTerrainSurroundings.Kind`).
+#[derive(uniffi::Enum, Clone, Copy, PartialEq, Eq)]
+pub enum EngineTerrainSurroundingsKind {
+    Plain,
+    Mountains,
+}
+
+/// What the country around the point the camera looks at is like, read
+/// off the relief's heights (the Swift `ImmersiveMapTerrainSurroundings`):
+/// the span of the heights over a disc around the point, smoothed, placed
+/// between the style file's two thresholds (`tiles.groundRelief.surroundings`).
+#[derive(uniffi::Record, Clone, Copy, PartialEq)]
+pub struct EngineTerrainSurroundings {
+    /// Mountains or a plain, held in the band between the thresholds.
+    pub kind: EngineTerrainSurroundingsKind,
+    /// 0 on a plain and 1 in the mountains, linear between the thresholds.
+    pub mountainousness: f32,
+    /// The span of the heights over the disc, in metres, as smoothed.
+    pub height_span_metres: f32,
+    /// The terrain under the point the camera looks at, in metres over the sea.
+    pub ground_metres: f32,
+}
+
+impl From<map_renderer::TerrainSurroundings> for EngineTerrainSurroundings {
+    fn from(surroundings: map_renderer::TerrainSurroundings) -> EngineTerrainSurroundings {
+        EngineTerrainSurroundings {
+            kind: match surroundings.kind {
+                map_renderer::TerrainSurroundingsKind::Plain => EngineTerrainSurroundingsKind::Plain,
+                map_renderer::TerrainSurroundingsKind::Mountains => EngineTerrainSurroundingsKind::Mountains,
+            },
+            mountainousness: surroundings.mountainousness,
+            height_span_metres: surroundings.height_span_metres,
+            ground_metres: surroundings.ground_metres,
+        }
+    }
+}
+
+/// A new reading of the country around the camera, for the app's
+/// `onTerrainSurroundingsChange`: `surroundings` is null while the map is
+/// off the terrain or nothing of it is known yet.
+#[derive(uniffi::Record)]
+pub struct TerrainSurroundingsChange {
+    pub surroundings: Option<EngineTerrainSurroundings>,
+}
+
 /// Whether a map that left the screen keeps its engine, and for how many seconds (the style file's `viewReuse`).
 #[derive(uniffi::Record)]
 pub struct ViewReuse {
@@ -897,6 +942,34 @@ impl ImmersiveMapEngine {
     /// How many tiles the map asked for that are not in yet.
     pub fn pending_tile_count(&self) -> u32 {
         self.engine().pending_tiles() as u32
+    }
+
+    /// How many of the relief's terrain tiles the last frames wanted that
+    /// are not in yet: what a still or a video of the map waits for beside
+    /// its tiles, 0 without the relief.
+    pub fn pending_terrain_tile_count(&self) -> u32 {
+        self.engine().pending_terrain_tiles() as u32
+    }
+
+    /// Mountains or a plain around the point the camera looks at, as the
+    /// last frame read it, null off the terrain.
+    pub fn terrain_surroundings(&self) -> Option<EngineTerrainSurroundings> {
+        self.engine().terrain_surroundings().map(EngineTerrainSurroundings::from)
+    }
+
+    /// The reading of `terrain_surroundings` when it differs from the last
+    /// one this handed out, or on the first call: the view asks after
+    /// every frame and tells the app only of a change. Null with nothing new.
+    pub fn take_terrain_surroundings_change(&self) -> Option<TerrainSurroundingsChange> {
+        let change = self.engine().take_terrain_surroundings_change()?;
+        Some(TerrainSurroundingsChange { surroundings: change.map(EngineTerrainSurroundings::from) })
+    }
+
+    /// Forgets what the view was told of the surroundings: the next
+    /// `take_terrain_surroundings_change` hands out the reading whatever it
+    /// is. For an app that starts listening.
+    pub fn forget_reported_terrain_surroundings(&self) {
+        self.engine().forget_reported_terrain_surroundings();
     }
 
     /// The credits of the map's data to show at the camera's zoom now, in

@@ -6,14 +6,16 @@
 //! `RenderFrameEngine.collectInput` that sets the relief's state once a
 //! frame. The camera reads the terrain it follows off the frame's state
 //! between frames (`GroundReliefFrameState::camera_terrain`). The
-//! surroundings come later, next to `settle_frame`.
+//! country around the camera, mountains or a plain, is read once the frame
+//! is settled (`settle_frame`, the Swift `GroundReliefSurroundings`).
 
 use map_style::style::{Hillshade, TerrainOcclusion};
 use map_visibility::rules::FlatRingBand;
 
 use crate::relief::frame::{GroundReliefFrame, GroundReliefFrameState, GroundReliefHillshadeAmounts, GroundReliefHillshadeFade};
 use crate::relief::lifts::ground_relief_camera_lift;
-use crate::relief::settings::GroundReliefSettings;
+use crate::relief::lifts::{GroundReliefSurroundings, TerrainSurroundings};
+use crate::relief::settings::{GroundReliefSettings, TerrainSurroundingsSettings};
 use crate::relief::store::{ClosedRange, GroundReliefOcclusionKey, GroundReliefStore, GroundReliefTerrainSource, GroundReliefTextures};
 
 /// What the relief reads of a frame before its coverage.
@@ -63,13 +65,27 @@ pub struct GroundReliefFrameCoverage<'a> {
 pub struct GroundReliefRuntime<X: GroundReliefTextures, S: GroundReliefTerrainSource> {
     pub state: GroundReliefFrameState<X, S>,
     casts_shadows: bool,
+    /// The country around the camera across frames, for the smoothing and the hysteresis.
+    surroundings: GroundReliefSurroundings,
+    surroundings_settings: TerrainSurroundingsSettings,
+    /// The frame's seconds since the last, which the surroundings are smoothed over.
+    delta_time: f64,
+    /// The frame's reading of the country around the camera, `None` off the terrain.
+    terrain_surroundings: Option<TerrainSurroundings>,
 }
 
 impl<X: GroundReliefTextures, S: GroundReliefTerrainSource> GroundReliefRuntime<X, S> {
     /// `deepest_tile_zoom` is the tileset's deepest zoom.
     pub fn new(relief: &GroundReliefSettings, deepest_tile_zoom: i32, hillshade: &Hillshade, occlusion: &TerrainOcclusion, source: S, textures: X) -> GroundReliefRuntime<X, S> {
         let store = GroundReliefStore::new(relief, source, textures, GroundReliefOcclusionKey::of_style(occlusion));
-        GroundReliefRuntime { state: GroundReliefFrameState::new(store, relief, deepest_tile_zoom, hillshade, occlusion), casts_shadows: relief.casts_shadows }
+        GroundReliefRuntime {
+            state: GroundReliefFrameState::new(store, relief, deepest_tile_zoom, hillshade, occlusion),
+            casts_shadows: relief.casts_shadows,
+            surroundings: GroundReliefSurroundings::default(),
+            surroundings_settings: relief.surroundings,
+            delta_time: 0.0,
+            terrain_surroundings: None,
+        }
     }
 
     pub fn store(&self) -> &GroundReliefStore<X, S> {
@@ -82,10 +98,11 @@ impl<X: GroundReliefTextures, S: GroundReliefTerrainSource> GroundReliefRuntime<
 
     /// The settings a running map changes in place: the mountains' shadows,
     /// the exaggeration, the collapse, the transition, the camera's
-    /// clearance and the style's shading and occlusion. The rest of the
-    /// relief is built with it.
+    /// clearance, the surroundings' measure and the style's shading and
+    /// occlusion. The rest of the relief is built with it.
     pub fn apply_settings(&mut self, relief: &GroundReliefSettings, hillshade: &Hillshade, occlusion: &TerrainOcclusion) {
         self.casts_shadows = relief.casts_shadows;
+        self.surroundings_settings = relief.surroundings;
         self.state.apply(relief);
         self.state.set_style(hillshade, occlusion);
     }
@@ -101,6 +118,8 @@ impl<X: GroundReliefTextures, S: GroundReliefTerrainSource> GroundReliefRuntime<
     /// world scale, the light, the occlusion and the shadows. Whether the
     /// terrain changed, which the frame draws again for.
     pub fn start_frame(&mut self, input: &GroundReliefFrameStart) -> bool {
+        // The first frame took no time: its surroundings are what it finds.
+        self.delta_time = input.delta_time.unwrap_or(0.0);
         let state = &mut self.state;
         let landed = state.store.take_landed(input.now);
         let welded = state.begin_frame();
@@ -131,7 +150,9 @@ impl<X: GroundReliefTextures, S: GroundReliefTerrainSource> GroundReliefRuntime<
 
     /// The frame once its coverage is resolved: the rings' terrain, whether
     /// the frame is on the terrain and the datum, read off the terrain as
-    /// the frame now draws it.
+    /// the frame now draws it, then the country around the point the
+    /// camera looks at (`terrain_surroundings`), a few dozen height lookups
+    /// on the CPU.
     pub fn settle_frame(&mut self, input: &GroundReliefFrameCoverage<'_>) {
         let state = &mut self.state;
         state.set_bands(if input.is_flat { input.flat_ring_bands } else { &[] });
@@ -145,6 +166,14 @@ impl<X: GroundReliefTextures, S: GroundReliefTerrainSource> GroundReliefRuntime<
             state.set_active(false);
             state.set_datum(0.0);
         }
+        self.terrain_surroundings = self.surroundings.update(&self.state.frame(), input.center_world_mercator, &self.surroundings_settings, self.delta_time);
+    }
+
+    /// Mountains or a plain around the point the camera looks at, as the
+    /// last frame read it: `None` off the terrain, and while the terrain
+    /// under the point is on its way the first time.
+    pub fn terrain_surroundings(&self) -> Option<TerrainSurroundings> {
+        self.terrain_surroundings
     }
 
     /// The view depth the point-locked road widths are stated at on the relief, `None` off it.

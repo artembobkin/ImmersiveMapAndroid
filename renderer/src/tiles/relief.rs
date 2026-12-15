@@ -206,6 +206,11 @@ impl TileRelief {
         self.runtime.state.camera_terrain(camera_zoom)
     }
 
+    /// The altitude of the plane the frame's ground is drawn from, in metres.
+    pub fn datum_metres(&self) -> f64 {
+        self.runtime.frame().datum_metres
+    }
+
     /// Whether the frame is on the terrain: off it every tile lies on the plane.
     pub fn is_active(&self) -> bool {
         self.runtime.state.is_active()
@@ -219,6 +224,19 @@ impl TileRelief {
     /// Whether terrain is on its way: the host draws again when it lands.
     pub fn is_loading(&self) -> bool {
         self.runtime.store().is_busy()
+    }
+
+    /// The terrain tiles the frames want that are still on their way, at
+    /// `now` on the store's clock (`GroundReliefStore::pending_wanted_count`):
+    /// what a still or a video of the map waits for beside its tiles.
+    pub fn pending_terrain_tiles(&self, now: f64) -> usize {
+        self.runtime.store().pending_wanted_count(now)
+    }
+
+    /// Mountains or a plain around the point the camera looks at, as the
+    /// last frame read it (`GroundReliefRuntime::terrain_surroundings`).
+    pub fn terrain_surroundings(&self) -> Option<crate::relief::lifts::TerrainSurroundings> {
+        self.runtime.terrain_surroundings()
     }
 
     /// What the planner asks of the terrain: the plan's terrain found out is kept for the frame's demand.
