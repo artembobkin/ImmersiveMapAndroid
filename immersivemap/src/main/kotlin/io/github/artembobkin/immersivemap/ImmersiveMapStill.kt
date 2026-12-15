@@ -204,7 +204,10 @@ class ImmersiveMapStillRecorder(context: Context) {
 
     /**
      * Renders one frame and returns it. [camera] is where to look from,
-     * and null is where an untouched map starts. Safe to call from the
+     * and null is where an untouched map starts. [layers] is the
+     * controller whose layers of the app's own data to draw, as they are
+     * when the capture starts: the capture waits for their sources to be
+     * read and for them to be prepared. Safe to call from the
      * main thread: the work is done off it. Throws
      * [ImmersiveMapStillCaptureException].
      */
@@ -212,18 +215,19 @@ class ImmersiveMapStillRecorder(context: Context) {
         settings: ImmersiveMapSettings,
         camera: ImmersiveMapCameraPosition? = null,
         pins: List<ImmersiveMapPin> = emptyList(),
+        layers: ImmersiveMapLayersController? = null,
         configuration: ImmersiveMapStillConfiguration = ImmersiveMapStillConfiguration.default,
     ): Bitmap {
         if (!capturing.compareAndSet(false, true)) throw ImmersiveMapStillCaptureException.CaptureAlreadyInProgress()
         try {
             configuration.validate()
-            return withContext(Dispatchers.Default) { captured(settings, camera, pins, configuration) }
+            return withContext(Dispatchers.Default) { captured(settings, camera, pins, layers, configuration) }
         } finally {
             capturing.set(false)
         }
     }
 
-    private suspend fun captured(settings: ImmersiveMapSettings, camera: ImmersiveMapCameraPosition?, pins: List<ImmersiveMapPin>, configuration: ImmersiveMapStillConfiguration): Bitmap {
+    private suspend fun captured(settings: ImmersiveMapSettings, camera: ImmersiveMapCameraPosition?, pins: List<ImmersiveMapPin>, layers: ImmersiveMapLayersController?, configuration: ImmersiveMapStillConfiguration): Bitmap {
         val bytes = try {
             settings.read(context)
         } catch (failure: IOException) {
@@ -250,6 +254,11 @@ class ImmersiveMapStillRecorder(context: Context) {
                 controller.set(pins)
                 engine.setPinImages(controller.pictures)
                 engine.setPins(controller.snapshot())
+            }
+            layers?.takeIf { it.layers.isNotEmpty() }?.let { controller ->
+                engine.setLayerLimits(controller.inputLimitBytes.coerceAtLeast(0L).toULong(), controller.cacheLimitBytes.coerceAtLeast(0L).toULong())
+                for ((name, registration) in controller.registrations()) registration.giveTo(engine, name)
+                engine.setLayers(controller.engineLayers())
             }
             settle(engine, configuration.settleTimeout)
             // The frame that is read back, at a time that does not depend on how long the settling took.
@@ -283,7 +292,7 @@ class ImmersiveMapStillRecorder(context: Context) {
             engine.setFrameTime(passes * SCENE_TIME_STEP)
             if (engine.render() < 0) throw ImmersiveMapStillCaptureException.RenderFrameFailure()
             passes += 1
-            val waits = engine.pendingTileCount() > 0u
+            val waits = engine.pendingTileCount() > 0u || engine.pendingLayerMeshes() > 0u
             if (!waits && !engine.isFading()) return
             if (passes >= MINIMUM_SETTLE_PASSES && started.elapsedNow() >= timeout) return
             if (passes >= MAXIMUM_SETTLE_PASSES) return

@@ -59,6 +59,8 @@ import io.github.artembobkin.immersivemap.ImmersiveMapCameraFollowOptions
 import io.github.artembobkin.immersivemap.ImmersiveMapCameraPadding
 import io.github.artembobkin.immersivemap.ImmersiveMapCameraPosition
 import io.github.artembobkin.immersivemap.ImmersiveMapGeoPath
+import io.github.artembobkin.immersivemap.ImmersiveMapLayer
+import io.github.artembobkin.immersivemap.ImmersiveMapLayersController
 import io.github.artembobkin.immersivemap.ImmersiveMapNotices
 import io.github.artembobkin.immersivemap.ImmersiveMapPathAnimationCurve
 import io.github.artembobkin.immersivemap.ImmersiveMapPin
@@ -85,7 +87,7 @@ import android.graphics.Color as AndroidColor
 /**
  * The app the work in progress is run in: the map full screen, with the
  * frame's tile count, the tilt, New York, the globe, a flight to Paris, night or day, the
- * labels on or off, the edges smooth or not, pins or none, a grid of tiles to pick or none, the space round the
+ * labels on or off, the edges smooth or not, pins or none, a grid of tiles to pick or none, layers of the app's own data or none, the space round the
  * globe painted or not, and the open source notices over it.
  */
 class MainActivity : ComponentActivity() {
@@ -131,6 +133,10 @@ class MainActivity : ComponentActivity() {
             var gridded by remember { mutableStateOf(false) }
             var picked by remember { mutableIntStateOf(0) }
             grid.onSelectionChanged = { picked = it.selectedTiles.size }
+            // The app's own data over Moscow, drawn while the button has it on, and the shape tapped last.
+            val layers = remember { ImmersiveMapLayersController().apply { register("moscow", DEMO_SHAPES, identity = "1") } }
+            var layered by remember { mutableStateOf(false) }
+            var tappedShape by remember { mutableStateOf<Long?>(null) }
             selection.onMapBackgroundTap = { x, y ->
                 val coordinate = camera.coordinateAt(x, y)
                 if (pinned && coordinate != null) pins.add(ImmersiveMapPin(1000L + dropped, coordinate, numberPicture(++dropped)))
@@ -158,7 +164,7 @@ class MainActivity : ComponentActivity() {
                 }
                 // A tap on a pin selects it, and one on the bare map lets it go and, with the pins on, drops a pin there.
                 // Off the screen and back: the map that left is taken over warm (`viewReuse`).
-                if (mounted) ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
+                if (mounted) ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, layers = layers, onLayerTap = { tappedShape = it.shapeId }, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
                 Row(
                     Modifier
                         .align(Alignment.BottomCenter)
@@ -258,6 +264,16 @@ class MainActivity : ComponentActivity() {
                         if (pinned) pins.set(demoPins()) else pins.clear()
                     }) { Text(if (pinned) "No pins" else "Pins") }
                     FilledTonalButton(onClick = { gridded = !gridded }) { Text(if (gridded) "No grid ($picked)" else "Grid") }
+                    FilledTonalButton(onClick = {
+                        layered = !layered
+                        tappedShape = null
+                        if (layered) {
+                            layers.set(listOf(ImmersiveMapLayer("moscow")))
+                            map.setCameraPosition(55.755, 37.62, 9.5)
+                        } else {
+                            layers.clear()
+                        }
+                    }) { Text(if (!layered) "Layers" else tappedShape?.let { "No layers (shape $it)" } ?: "No layers") }
                     FilledTonalButton(onClick = { clearSpace = !clearSpace }) { Text(if (clearSpace) "Space" else "Clear space") }
                     FilledTonalButton(onClick = { fxaa = !fxaa }) { Text(if (fxaa) "No FXAA" else "FXAA") }
                     FilledTonalButton(onClick = { notices = true }) { Text("Notices") }
@@ -273,6 +289,18 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
+/**
+ * Data of the app's own to try the layers with: a zone over the middle of
+ * Moscow, a line across it and three points, each with an id a tap tells.
+ * The second point carries a colour of its own.
+ */
+private const val DEMO_SHAPES = """{"type":"FeatureCollection","features":[
+    {"type":"Feature","id":1,"geometry":{"type":"Polygon","coordinates":[[[37.58,55.73],[37.66,55.73],[37.67,55.77],[37.60,55.78],[37.58,55.73]]]}},
+    {"type":"Feature","id":2,"geometry":{"type":"LineString","coordinates":[[37.54,55.74],[37.60,55.75],[37.64,55.76],[37.70,55.75]]}},
+    {"type":"Feature","id":3,"geometry":{"type":"Point","coordinates":[37.6175,55.7520]}},
+    {"type":"Feature","id":4,"properties":{"marker-color":"#d81b60"},"geometry":{"type":"Point","coordinates":[37.6400,55.7450]}},
+    {"type":"Feature","id":5,"geometry":{"type":"Point","coordinates":[37.5900,55.7650]}}]}"""
 
 /** A numbered square, a pin's picture where the app has none of its own. */
 private fun numberPicture(number: Int): Bitmap {

@@ -20,6 +20,7 @@ pub mod ground_fog;
 pub mod ground_scale;
 pub mod horizon;
 pub mod labels;
+pub mod layers;
 pub mod output;
 pub mod pins;
 pub mod render_layer;

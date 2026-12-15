@@ -19,6 +19,7 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JObject};
 use jni::sys::jlong;
 use map_renderer::labels::atlases::LabelImages;
+use map_renderer::layers::{FlatShapes, GeoJsonError, Layer, LayerSourceData, LayerSourceError, LayerStyles};
 use map_renderer::pins::{Pin, PinImages};
 use map_renderer::settings::PinShape;
 use map_renderer::{FlightAltitude, FlightRoute, GlyphChoice, GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
@@ -214,6 +215,111 @@ pub struct Gestures {
     pub is_zoom_zone_enabled: bool,
     /// Whether the controls drawn over the map are hidden for a clean frame (`controls.isHidden`).
     pub are_controls_hidden: bool,
+}
+
+/// The data of a layer's source, as the app's Kotlin holds it
+/// (`ImmersiveMapLayersController`): asked for on a thread of the layers'
+/// own when the source's shapes are needed, to build a layer's mesh or to
+/// test a tap against, and not kept by the engine past that.
+#[uniffi::export(with_foreign)]
+pub trait EngineLayerSource: Send + Sync {
+    /// The GeoJSON document, nothing for a source the app let go of.
+    fn geo_json(&self) -> Option<Vec<u8>>;
+    /// The shapes built in code, nothing for a source the app let go of.
+    fn shapes(&self) -> Option<EngineLayerShapes>;
+}
+
+/// Shapes built in code, in flat arrays (the core's `FlatShapes`): the
+/// zones first, then the lines, then the points, the coordinates of all of
+/// them one after the other in that order.
+#[derive(uniffi::Record)]
+pub struct EngineLayerShapes {
+    /// Longitude and latitude, degrees, as little-endian doubles.
+    pub coordinates: Vec<u8>,
+    /// The rings of each zone, the exterior first.
+    pub polygon_ring_counts: Vec<u32>,
+    /// The coordinates of each ring.
+    pub ring_sizes: Vec<u32>,
+    /// The coordinates of each line.
+    pub polyline_sizes: Vec<u32>,
+    pub point_count: u32,
+    /// One a shape, nothing for a shape that goes by its place.
+    pub ids: Vec<Option<u64>>,
+    /// The styles shapes carry of their own: nine floats a zone's (fill,
+    /// stroke, stroke width), five a line's (colour, width), ten a point's
+    /// (colour, radius, stroke, stroke width). Colours are red, green, blue
+    /// and alpha from 0 to 1, sizes are points.
+    pub polygon_styles: Vec<f32>,
+    pub polyline_styles: Vec<f32>,
+    pub point_styles: Vec<f32>,
+    /// One a shape: the place of its style among its kind's, negative for a shape that draws in its layer's.
+    pub style_of: Vec<i32>,
+}
+
+/// A layer of the app's data (the Kotlin `ImmersiveMapLayer`, the core's `Layer`).
+#[derive(uniffi::Record)]
+pub struct EngineLayer {
+    pub id: String,
+    /// The name of the registered source it draws.
+    pub source: String,
+    /// The styles of the three kinds of shape, 24 floats: a zone's nine, a line's five, a point's ten, as in `EngineLayerShapes`.
+    pub styles: Vec<f32>,
+    pub is_visible: bool,
+    pub minimum_zoom: f64,
+    pub maximum_zoom: f64,
+    pub hides_behind_terrain: bool,
+}
+
+/// The shape of a layer under a point, with the place on the map there, degrees.
+#[derive(uniffi::Record)]
+pub struct LayerShapeHit {
+    pub layer_id: String,
+    pub shape_id: u64,
+    pub latitude: f64,
+    pub longitude: f64,
+}
+
+/// Why a source cannot be drawn.
+#[derive(uniffi::Enum)]
+pub enum LayerSourceFailureKind {
+    /// The file could not be read: `message` says why.
+    UnreadableFile,
+    /// The document is not JSON.
+    InvalidJson,
+    /// The document's `type` is `message`, which GeoJSON has none of.
+    UnknownType,
+    /// The coordinates at the path `message` are not coordinates.
+    InvalidCoordinates,
+    /// The shapes take `bytes`, over the input limit of `limit` bytes with the other sources drawn.
+    LimitExceeded,
+}
+
+#[derive(uniffi::Record)]
+pub struct LayerSourceFailure {
+    /// The source's name.
+    pub source: String,
+    pub kind: LayerSourceFailureKind,
+    pub message: String,
+    pub bytes: u64,
+    pub limit: u64,
+}
+
+/// The sources that cannot be drawn, and the ones among them the app has not been told of.
+#[derive(uniffi::Record)]
+pub struct LayerSourceFailures {
+    pub current: Vec<LayerSourceFailure>,
+    pub reported: Vec<LayerSourceFailure>,
+}
+
+fn layer_source_failure((source, error): (String, LayerSourceError)) -> LayerSourceFailure {
+    let (kind, message, bytes, limit) = match error {
+        LayerSourceError::UnreadableFile(why) => (LayerSourceFailureKind::UnreadableFile, why, 0, 0),
+        LayerSourceError::InvalidGeoJson(GeoJsonError::InvalidJson) => (LayerSourceFailureKind::InvalidJson, String::new(), 0, 0),
+        LayerSourceError::InvalidGeoJson(GeoJsonError::UnknownType(name)) => (LayerSourceFailureKind::UnknownType, name, 0, 0),
+        LayerSourceError::InvalidGeoJson(GeoJsonError::InvalidCoordinates(path)) => (LayerSourceFailureKind::InvalidCoordinates, path, 0, 0),
+        LayerSourceError::LimitExceeded { bytes, limit } => (LayerSourceFailureKind::LimitExceeded, String::new(), bytes, limit),
+    };
+    LayerSourceFailure { source, kind, message, bytes, limit }
 }
 
 /// A tile of the grid under a point, with the place on the map there, degrees.
@@ -975,6 +1081,97 @@ impl ImmersiveMapEngine {
     /// top left corner: the topmost one, what a tap there finds.
     pub fn pin_at(&self, x: f64, y: f64) -> Option<u64> {
         self.engine().pin_at(x, y)
+    }
+
+    /// The most memory the layers' shapes may take while they are read,
+    /// and the most disk their prepared meshes may take, in bytes. A cache
+    /// limit of zero keeps nothing on disk.
+    pub fn set_layer_limits(&self, input_limit_bytes: u64, cache_limit_bytes: u64) {
+        self.engine().set_layer_limits(input_limit_bytes, cache_limit_bytes);
+    }
+
+    /// Registers the GeoJSON file at `path` under `name`, in the place of
+    /// what was there. The file is read when a layer of it is first drawn
+    /// and the disk holds no mesh of it, and the same file again changes nothing.
+    pub fn register_layer_geo_json_file(&self, name: String, path: String) {
+        self.engine().register_layer_source(&name, LayerSourceData::GeoJsonFile(path.into()));
+    }
+
+    /// Registers a GeoJSON document the app holds under `name`. `identity`
+    /// tells the data apart from other data given under the name, and
+    /// `source` hands the document over when its shapes are needed.
+    pub fn register_layer_geo_json(&self, name: String, identity: String, source: Arc<dyn EngineLayerSource>) {
+        self.engine().register_layer_source(&name, LayerSourceData::GeoJson { identity, bytes: Arc::new(move || source.geo_json()) });
+    }
+
+    /// Registers shapes built in code under `name`, told apart by
+    /// `identity`: `source` hands them over when they are needed.
+    pub fn register_layer_shapes(&self, name: String, identity: String, source: Arc<dyn EngineLayerSource>) {
+        let shapes = move || {
+            let shapes = source.shapes()?;
+            FlatShapes {
+                coordinates: shapes.coordinates,
+                polygon_ring_counts: shapes.polygon_ring_counts,
+                ring_sizes: shapes.ring_sizes,
+                polyline_sizes: shapes.polyline_sizes,
+                point_count: shapes.point_count,
+                ids: shapes.ids,
+                polygon_styles: shapes.polygon_styles,
+                polyline_styles: shapes.polyline_styles,
+                point_styles: shapes.point_styles,
+                style_of: shapes.style_of,
+            }
+            .into_shapes()
+        };
+        self.engine().register_layer_source(&name, LayerSourceData::Shapes { identity, shapes: Arc::new(shapes) });
+    }
+
+    /// Removes a source. A layer that names it draws nothing until a source is registered under the name again.
+    pub fn unregister_layer_source(&self, name: String) {
+        self.engine().unregister_layer_source(&name);
+    }
+
+    /// The layers of the app's data as they are now, all of them, in the
+    /// order they draw. A layer whose styles are not 24 floats is left out.
+    pub fn set_layers(&self, layers: Vec<EngineLayer>) {
+        let layers = layers
+            .into_iter()
+            .filter_map(|layer| {
+                Some(Layer { id: layer.id, source: layer.source, styles: LayerStyles::from_floats(&layer.styles)?, is_visible: layer.is_visible, zoom_range: (layer.minimum_zoom, layer.maximum_zoom), hides_behind_terrain: layer.hides_behind_terrain })
+            })
+            .collect();
+        self.engine().set_layers(layers);
+    }
+
+    /// Whether the shapes of the drawn layers are kept at hand for
+    /// `layer_shape_at`: on while the app listens to taps on its layers.
+    pub fn set_layer_picks_wanted(&self, wanted: bool) {
+        self.engine().set_layer_picks_wanted(wanted);
+    }
+
+    /// The shape of a layer the last frame drew at a point, in points from
+    /// the view's top left corner: of the layer drawn last first, and
+    /// within a layer its points, then its lines, then its zones.
+    pub fn layer_shape_at(&self, x: f64, y: f64) -> Option<LayerShapeHit> {
+        self.engine().layer_shape_at(x, y).map(|hit| LayerShapeHit { layer_id: hit.layer_id, shape_id: hit.shape_id, latitude: hit.coordinate[0], longitude: hit.coordinate[1] })
+    }
+
+    /// The sources that cannot be drawn, when one failed or a failure went
+    /// since this was last asked, and nothing otherwise.
+    pub fn take_layer_source_failures(&self) -> Option<LayerSourceFailures> {
+        let (current, reported) = self.engine().take_layer_source_failures()?;
+        Some(LayerSourceFailures { current: current.into_iter().map(layer_source_failure).collect(), reported: reported.into_iter().map(layer_source_failure).collect() })
+    }
+
+    /// The layers the last frame drew whose mesh is on its way.
+    pub fn pending_layer_meshes(&self) -> u32 {
+        self.engine().pending_layer_meshes() as u32
+    }
+
+    /// Lets go of the meshes of the layers that are not drawn and of the
+    /// shapes nothing needs, for an app short of memory.
+    pub fn release_undrawn_layers(&self) {
+        self.engine().release_undrawn_layers();
     }
 
     /// The latitude and longitude, degrees, under a point of the view, in

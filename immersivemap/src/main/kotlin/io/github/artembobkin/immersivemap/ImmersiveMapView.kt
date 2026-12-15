@@ -240,31 +240,85 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /** The pins as a feature a tap picks from and the selection marks. */
     private val pinSelection = object : SelectableMapFeature {
-        override val kind = ImmersiveMapSelection.Kind.pin
+        override fun owns(kind: ImmersiveMapSelection.Kind) = kind == ImmersiveMapSelection.Kind.pin
 
-        override fun contains(objectId: Long) = pins?.pin(objectId) != null
+        override fun contains(selection: ImmersiveMapSelection) = pins?.pin(selection.objectId) != null
 
-        override fun setSelected(isSelected: Boolean, objectId: Long) {
-            pins?.update(objectId, isSelected = isSelected)
+        override fun setSelected(isSelected: Boolean, selection: ImmersiveMapSelection) {
+            pins?.update(selection.objectId, isSelected = isSelected)
         }
 
-        override fun deliverTap(objectId: Long, x: Float, y: Float): Boolean {
+        override fun deliverTap(selection: ImmersiveMapSelection, coordinate: GeoCoordinate?, x: Float, y: Float): Boolean {
             val listener = onPinTap ?: return false
-            val pin = pins?.pin(objectId) ?: return false
+            val pin = pins?.pin(selection.objectId) ?: return false
             listener(ImmersiveMapPinTapEvent(pin, x, y))
             return true
         }
     }
-    private val selectionHandler = SelectionHandler(listOf(pinSelection))
 
     /**
-     * What the map has selected: a tap on a pin selects it, one on the bare
-     * map lets go of it, and the app selects and clears from code. Main thread.
+     * The layers of the app's own data the map draws, none with null: the
+     * app registers its data and sets the layers through the controller.
+     * Main thread.
+     */
+    var layers: ImmersiveMapLayersController? = null
+        set(value) {
+            if (field === value) return
+            field?.removeListener(layersListener)
+            field = value
+            if (isAttachedToWindow) value?.addListener(layersListener)
+            render.post {
+                shownLayers = value
+                giveLayers()
+            }
+            // The layer of a selected shape may be gone.
+            selectionHandler.featureChanged()
+            requestFrame()
+        }
+
+    /**
+     * Called on the main thread for a tap on a shape of a layer of the
+     * app's data. While it is set, or the map has a [selection], the
+     * shapes of the drawn layers are kept in memory for the taps to be
+     * tested against.
+     */
+    var onLayerTap: ((ImmersiveMapLayerTapEvent) -> Unit)? = null
+        set(value) {
+            field = value
+            wantLayerPicks()
+        }
+
+    /**
+     * The layers' shapes as a feature a tap picks from. A selection stands
+     * while the map holds the shape's layer, and a shape carries no
+     * selected appearance.
+     */
+    private val layerSelection = object : SelectableMapFeature {
+        override fun owns(kind: ImmersiveMapSelection.Kind) = kind.layerId != null
+
+        override fun contains(selection: ImmersiveMapSelection) = selection.kind.layerId?.let { layers?.layer(it) } != null
+
+        override fun setSelected(isSelected: Boolean, selection: ImmersiveMapSelection) = Unit
+
+        override fun deliverTap(selection: ImmersiveMapSelection, coordinate: GeoCoordinate?, x: Float, y: Float): Boolean {
+            val listener = onLayerTap ?: return false
+            val layer = selection.kind.layerId?.let { layers?.layer(it) } ?: return false
+            listener(ImmersiveMapLayerTapEvent(layer, selection.objectId, coordinate ?: return false, x, y))
+            return true
+        }
+    }
+    private val selectionHandler = SelectionHandler(listOf(pinSelection, layerSelection))
+
+    /**
+     * What the map has selected: a tap on a pin or on a shape of a layer
+     * selects it, one on the bare map lets go of it, and the app selects
+     * and clears from code. Main thread.
      */
     var selection: ImmersiveMapSelectionController?
         get() = selectionHandler.controller
         set(value) {
             selectionHandler.controller = value
+            wantLayerPicks()
         }
 
     /**
@@ -570,6 +624,93 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         engine.setPins(controller?.snapshot().orEmpty())
     }
 
+    /** The controller whose layers the engine draws. Render thread only. */
+    private var shownLayers: ImmersiveMapLayersController? = null
+
+    /** The sources the engine has, each by the registration it was given with. A new engine has none. Render thread only. */
+    private val givenSources = HashMap<String, Long>()
+
+    /** Whether the layers or the sources changed since the engine took them: many changes in a row are taken once. */
+    private val layersAwaited = AtomicBoolean(false)
+
+    /** Whether a tap is tested against the layers' shapes: the app listens to them, or the map has a selection. */
+    @Volatile
+    private var layerPicksWanted = false
+
+    /** The controller's layers and sources changed, on any thread. */
+    private val layersListener = object : ImmersiveMapLayersController.Listener {
+        override fun layersChanged() {
+            // The layer of a selected shape may be gone.
+            main.post { selectionHandler.featureChanged() }
+            sourcesChanged()
+        }
+
+        override fun sourcesChanged() {
+            if (layersAwaited.compareAndSet(false, true)) {
+                render.post {
+                    layersAwaited.set(false)
+                    giveLayers()
+                }
+                requestFrame()
+            }
+        }
+    }
+
+    /** Says whether the taps are tested against the layers' shapes, when that changed. Main thread. */
+    private fun wantLayerPicks() {
+        val wanted = onLayerTap != null || selection != null
+        if (wanted == layerPicksWanted) return
+        layerPicksWanted = wanted
+        render.post { if (shownLayers != null) engine?.setLayerPicksWanted(wanted) }
+        requestFrame()
+    }
+
+    /** Gives the engine the sources that are new to it and the layers as they are now. Render thread. */
+    private fun giveLayers() {
+        val engine = engine ?: return
+        val controller = shownLayers
+        val registrations = controller?.registrations().orEmpty()
+        // A map that never had a layer makes nothing of them in the engine.
+        if (controller == null && givenSources.isEmpty()) return
+        controller?.let { engine.setLayerLimits(it.inputLimitBytes.coerceAtLeast(0L).toULong(), it.cacheLimitBytes.coerceAtLeast(0L).toULong()) }
+        givenSources.keys.filter { it !in registrations }.forEach { name ->
+            engine.unregisterLayerSource(name)
+            givenSources -= name
+        }
+        for ((name, registration) in registrations) {
+            if (givenSources[name] == registration.serial) continue
+            registration.giveTo(engine, name)
+            givenSources[name] = registration.serial
+        }
+        engine.setLayers(controller?.engineLayers().orEmpty())
+        engine.setLayerPicksWanted(controller != null && layerPicksWanted)
+    }
+
+    /** Tells the controller which sources cannot be drawn, when that changed, and the app of the new ones. Render thread, after a frame. */
+    private fun reportLayerFailures(engine: ImmersiveMapEngine) {
+        val controller = shownLayers ?: return
+        val failures = engine.takeLayerSourceFailures() ?: return
+        controller.failuresChanged(failures.current.associate { it.source to ImmersiveMapLayerSourceError.of(it) })
+        if (failures.reported.isEmpty()) return
+        main.post {
+            for (failure in failures.reported) controller.onSourceFailed?.invoke(failure.source, ImmersiveMapLayerSourceError.of(failure))
+        }
+    }
+
+    /** An app short of memory: the engine lets go of the layers it does not draw, which come back when they are drawn again. */
+    private val memoryCallbacks = object : ComponentCallbacks2 {
+        override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+        @Deprecated("The system calls it on the devices that still do.")
+        override fun onLowMemory() {
+            render.post { engine?.releaseUndrawnLayers() }
+        }
+
+        override fun onTrimMemory(level: Int) {
+            if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) render.post { engine?.releaseUndrawnLayers() }
+        }
+    }
+
     /** The controller whose grid the engine shows. Render thread only. */
     private var shownGrid: ImmersiveMapTileGridController? = null
 
@@ -670,6 +811,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             reportCamera(engine)
             reportAnnotations(engine)
             if (gridAsksLabels) askGridLabels(engine)
+            reportLayerFailures(engine)
             onFrame?.let { listener -> main.post { listener(tiles) } }
             // A frame that changes no credit reads no words.
             val shown = engine.visibleCreditsMask()
@@ -902,6 +1044,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         if (labelsEnabled != null || labelLanguage != null) made.setLabels(labelsEnabled, labelLanguage)
         givePins(newController = true)
         giveGrid()
+        // A new engine has none of the sources.
+        givenSources.clear()
+        giveLayers()
         // The engine made anew has none of the annotations' places.
         shownAnnotations?.let(made::setAnnotations)
         reportedAnnotations = null
@@ -968,6 +1113,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             // for again when their pauses end.
         }
         pins?.addListener(pinsChanged)
+        layers?.addListener(layersListener)
+        context.registerComponentCallbacks(memoryCallbacks)
     }
 
     /** Asks for one frame at the next vsync. Any thread. */
@@ -1117,6 +1264,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
         // A controller that outlives the view has nothing to tell it.
         pins?.removeListener(pinsChanged)
+        layers?.removeListener(layersListener)
+        context.unregisterComponentCallbacks(memoryCallbacks)
         tileGrid?.detach(gridListener)
         unregisterTrim()
         inWindow = false
@@ -1173,7 +1322,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
         /**
          * A tap, or the gesture the tile grid picks by. A single tap on a
-         * pin is the app's ([onPinTap], [selection]). Then the grid is
+         * pin is the app's ([onPinTap], [selection]), and so is one on a
+         * shape of a layer ([onLayerTap]). Then the grid is
          * asked, when the gesture is its own: a tile selected, deselected
          * or refused spends the tap and ends the map's selection. A single
          * tap nothing took is one on the bare map.
@@ -1187,6 +1337,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 val engine = engine
                 val (pointX, pointY) = x / density.toDouble() to y / density.toDouble()
                 val pin = if (gesture == GRID_TAP) engine?.pinAt(pointX, pointY) else null
+                val shape = if (gesture == GRID_TAP && layerPicksWanted) engine?.layerShapeAt(pointX, pointY) else null
                 val tile = if (grid != null) engine?.tileGridTileAt(pointX, pointY) else null
                 val rules = gridRules
                 if (gesture == GRID_DOUBLE_TAP && tile == null) {
@@ -1199,6 +1350,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 }
                 main.post {
                     if (pin != null && selectionHandler.tapObject(ImmersiveMapSelection(ImmersiveMapSelection.Kind.pin, pin.toLong()), x, y)) return@post
+                    if (shape != null) {
+                        val hit = ImmersiveMapSelection(ImmersiveMapSelection.Kind.layer(shape.layerId), shape.shapeId.toLong())
+                        if (selectionHandler.tapObject(hit, x, y, GeoCoordinate(shape.latitude, shape.longitude))) return@post
+                    }
                     if (grid != null && tile != null && rules != null && grid === tileGrid) {
                         val bounds = rules.bounds?.let { ImmersiveMapGeoBounds(GeoCoordinate(it[0], it[1]), GeoCoordinate(it[2], it[3])) }
                         val outcome = grid.applyTap(ImmersiveMapTileID(tile.zoom, tile.x, tile.y), rules.isSingle, rules.limit?.toInt(), bounds, GeoCoordinate(tile.latitude, tile.longitude), x, y)

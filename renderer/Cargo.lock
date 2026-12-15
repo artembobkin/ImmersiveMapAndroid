@@ -335,6 +335,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "layer-mesh"
+version = "0.1.0"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=d2148da30b9f63557cac4978d254a2e312c58c80#d2148da30b9f63557cac4978d254a2e312c58c80"
+dependencies = [
+ "earcut",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -430,6 +440,7 @@ dependencies = [
  "flate2",
  "gpu-allocator",
  "image-webp",
+ "layer-mesh",
  "log",
  "map-assets",
  "map-camera",

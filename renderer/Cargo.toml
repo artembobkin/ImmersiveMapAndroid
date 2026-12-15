@@ -22,6 +22,8 @@ tile-parse = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d
 tile-loading = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d2148da30b9f63557cac4978d254a2e312c58c80" }
 # The glyphs the label atlases carry, which the parse lays labels out in.
 text-layout = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d2148da30b9f63557cac4978d254a2e312c58c80" }
+# The layers of the app's data: GeoJSON read into shapes, the shapes made a mesh, the mesh as a file.
+layer-mesh = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d2148da30b9f63557cac4978d254a2e312c58c80" }
 # The pieces of text a host's fonts measure and draw, for the text in every script.
 system-glyphs = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d2148da30b9f63557cac4978d254a2e312c58c80" }
 ash = { version = "0.38", default-features = false, features = ["std", "debug", "loaded"] }

@@ -67,6 +67,8 @@ use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
 use crate::screen::{ProjectionBasis, ScreenProjection};
 use crate::coverage_grid::CoverageGridSubsystem;
+use crate::layers::{Layer, LayerHit, LayersSubsystem};
+use crate::layers::source::{LayerSourceData, LayerSourceError};
 use crate::tile_grid::TileGridSubsystem;
 use map_style::style::{Attribution, AttributionCredit, BaseColors};
 
@@ -340,6 +342,10 @@ pub struct FrameStats {
     /// The tiles of the tile grid the frame draws, and the glyphs of their texts.
     pub grid_tiles: usize,
     pub grid_glyphs: usize,
+    /// The app's layers the frame draws, their draw calls, and the drawn layers whose mesh is on its way.
+    pub layers_drawn: usize,
+    pub layer_draws: usize,
+    pub layers_pending: usize,
 }
 
 pub struct MapEngine {
@@ -366,6 +372,10 @@ pub struct MapEngine {
     tile_grid_settings: crate::settings::TileGridSettings,
     /// The labels' bold atlas, where the map draws its names from the baked atlases: the grid's texts are drawn from it too.
     tile_grid_atlas: Option<crate::vulkan::Image>,
+    /// The layers of the app's data, made when the app first registers a source or sets a layer.
+    app_layers: Option<LayersSubsystem>,
+    /// Where the layers keep their meshes: the host's cache folder.
+    layer_cache_dir: Option<std::path::PathBuf>,
     /// The app's pins, made when the map first has one.
     pins: Option<PinsSubsystem>,
     /// What draws the pins' pictures, and the settings they are drawn by:
@@ -641,6 +651,8 @@ impl MapEngine {
             tile_grid: None,
             tile_grid_settings: settings.tile_grid.clone(),
             tile_grid_atlas,
+            app_layers: None,
+            layer_cache_dir: tiles.cache_dir.clone(),
             pins: None,
             pin_images: None,
             pin_settings: pin_settings(settings),
@@ -872,6 +884,86 @@ impl MapEngine {
         self.tile_grid.is_some()
     }
 
+    /// The layers of the app's data, made when they are first spoken to.
+    fn layers_mut(&mut self) -> &mut LayersSubsystem {
+        if self.app_layers.is_none() {
+            self.app_layers = Some(LayersSubsystem::new(&self.device, self.output.pass(), self.flat_tiles.frame_bindings(), self.layer_cache_dir.as_deref()));
+        }
+        self.app_layers.as_mut().expect("made above")
+    }
+
+    /// The most memory the layers' shapes may take while they are read
+    /// (`layers::DEFAULT_INPUT_LIMIT_BYTES` until said), and the most disk
+    /// their prepared meshes may take (`layers::DEFAULT_CACHE_LIMIT_BYTES`),
+    /// in bytes. A cache limit of zero keeps nothing on disk.
+    pub fn set_layer_limits(&mut self, input_limit_bytes: u64, cache_limit_bytes: u64) {
+        self.layers_mut().set_limits(input_limit_bytes, cache_limit_bytes);
+    }
+
+    /// Registers the data a layer draws under `name`, in the place of what
+    /// was there. Nothing is read until a frame draws a layer of it, and
+    /// the same data again changes nothing.
+    pub fn register_layer_source(&mut self, name: &str, data: LayerSourceData) {
+        self.layers_mut().register(name, data);
+    }
+
+    /// Removes a source. A layer that names it draws nothing until a source is registered under the name again.
+    pub fn unregister_layer_source(&mut self, name: &str) {
+        if let Some(layers) = &mut self.app_layers {
+            layers.unregister(name);
+        }
+    }
+
+    /// Replaces the layers of the app's data, in the order they draw. A
+    /// layer is prepared off the render thread when a frame first draws
+    /// it, and `is_loading` says so until it is in.
+    pub fn set_layers(&mut self, layers: Vec<Layer>) {
+        if !layers.is_empty() || self.app_layers.is_some() {
+            self.layers_mut().set_layers(layers);
+        }
+    }
+
+    /// Whether the shapes of the drawn layers are kept at hand for
+    /// `layer_shape_at`. Off, as it starts, a layer whose mesh is on disk
+    /// never reads its source.
+    pub fn set_layer_picks_wanted(&mut self, wanted: bool) {
+        if wanted || self.app_layers.is_some() {
+            self.layers_mut().set_picks_wanted(wanted);
+        }
+    }
+
+    /// The shape of a layer under a point of the view, in points from its
+    /// top left corner, by the frame last drawn: of the layer drawn last
+    /// first, and within a layer its points, then its lines, then its
+    /// zones. `None` where there is none, off the map, and until the
+    /// layers' shapes are read (`set_layer_picks_wanted`).
+    pub fn layer_shape_at(&self, x: f64, y: f64) -> Option<LayerHit> {
+        let place = self.projection.as_ref()?.place_at(x * self.pixels_per_point, y * self.pixels_per_point)?;
+        self.app_layers.as_ref()?.shape_at(&place, self.pixels_per_point)
+    }
+
+    /// The sources that cannot be drawn, by name, and the ones among them
+    /// the host has not been told of yet, when either changed since this
+    /// was last asked.
+    #[allow(clippy::type_complexity)]
+    pub fn take_layer_source_failures(&mut self) -> Option<(Vec<(String, LayerSourceError)>, Vec<(String, LayerSourceError)>)> {
+        self.app_layers.as_mut()?.take_failures()
+    }
+
+    /// The layers the last frame drew whose mesh is on its way.
+    pub fn pending_layer_meshes(&self) -> usize {
+        self.app_layers.as_ref().map_or(0, LayersSubsystem::pending)
+    }
+
+    /// Lets go of the meshes of the layers the last frame did not draw and
+    /// of the shapes nothing needs, for a host short of memory. They come
+    /// back when a frame draws the layer again.
+    pub fn release_undrawn_layers(&mut self) {
+        if let Some(layers) = &mut self.app_layers {
+            layers.release_undrawn();
+        }
+    }
+
     /// The grid's settings, the file's `tileGrid`: what a tap on a tile is answered by is among them.
     pub fn tile_grid_settings(&self) -> &crate::settings::TileGridSettings {
         &self.tile_grid_settings
@@ -1097,7 +1189,7 @@ impl MapEngine {
 
     /// Whether tiles are on their way: the host draws again until they land.
     pub fn is_loading(&self) -> bool {
-        self.flat_tiles.is_loading() || self.tile_grid.as_ref().is_some_and(TileGridSubsystem::is_loading)
+        self.flat_tiles.is_loading() || self.tile_grid.as_ref().is_some_and(TileGridSubsystem::is_loading) || self.app_layers.as_ref().is_some_and(LayersSubsystem::is_loading)
     }
 
     /// How many tiles the map asked for that are not in yet.
@@ -1707,6 +1799,10 @@ impl MapEngine {
         if labels_enabled && let Some(labels) = &mut self.surface_labels {
             subsystems.push(labels);
         }
+        // On the ground, under the names: the frame's layers say where.
+        if let Some(layers) = self.app_layers.as_mut().filter(|layers| layers.has_layers()) {
+            subsystems.push(layers);
+        }
         // Over the world and the names, under the pins.
         if let Some(grid) = &mut self.tile_grid {
             subsystems.push(grid);
@@ -1723,6 +1819,9 @@ impl MapEngine {
         self.projection = Some(projection);
         stats.pins_shown = self.pins.as_ref().map_or(0, |pins| pins.drawn_count() as usize);
         (stats.grid_tiles, stats.grid_glyphs) = self.tile_grid.as_ref().map_or((0, 0), |grid| (grid.drawn_tiles(), grid.drawn_glyphs()));
+        if let Some(layers) = self.app_layers.as_ref().filter(|layers| layers.has_layers()) {
+            (stats.layers_drawn, stats.layer_draws, stats.layers_pending) = (layers.drawn_layers(), layers.draw_count(), layers.pending());
+        }
         if labels_enabled {
             stats.labels_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::shown_count);
             stats.road_names_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::road_names_shown);

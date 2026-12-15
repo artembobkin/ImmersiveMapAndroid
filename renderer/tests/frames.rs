@@ -7,8 +7,11 @@
 //! fixture archive load and draw. A machine with no GPU skips them.
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use map_renderer::layers::{GeoJsonError, Layer, LayerSourceData, LayerSourceError, LayerStyles, NO_STYLE, PointStyle, PolygonStyle, PolylineStyle, ShapesBuilder, SourceShapes};
 use map_renderer::vulkan::Turn;
 use map_renderer::{EngineError, MapEngine, MapSettings, SceneSettings, StarfieldSettings, TileArchiveLocation, TileSettings};
 
@@ -1845,4 +1848,272 @@ fn a_camera_padding_draws_the_centre_off_the_middle() {
     let lowered = engine.point_for(20.0, 30.0).expect("the centre");
     assert!((lowered[1] - 1260.0).abs() < 0.5, "{lowered:?}");
     keep_frame(&engine.read_pixels().expect("offscreen"), 1080, 1920, "padding-globe");
+}
+
+/// A zone over the middle of Moscow with a hole in it, a line across it and three points, one of them at the camera's place.
+const LAYER_SHAPES: &str = r##"{"type":"FeatureCollection","features":[
+    {"type":"Feature","id":1,"geometry":{"type":"Polygon","coordinates":[
+        [[37.52,55.70],[37.72,55.70],[37.72,55.80],[37.52,55.80],[37.52,55.70]],
+        [[37.66,55.77],[37.66,55.79],[37.70,55.79],[37.70,55.77],[37.66,55.77]]]}},
+    {"type":"Feature","id":2,"geometry":{"type":"LineString","coordinates":[[37.45,55.72],[37.60,55.73],[37.80,55.79]]}},
+    {"type":"Feature","id":7,"geometry":{"type":"Point","coordinates":[37.618423,55.751244]}},
+    {"type":"Feature","id":8,"geometry":{"type":"Point","coordinates":[37.56,55.78]}},
+    {"type":"Feature","id":9,"properties":{"marker-color":"#000000"},"geometry":{"type":"Point","coordinates":[37.76,55.72]}}]}"##;
+
+const LAYER_FILL: [u8; 3] = [255, 128, 0];
+const LAYER_LINE: [u8; 3] = [0, 200, 60];
+const LAYER_POINT: [u8; 3] = [220, 0, 40];
+
+fn layer_color(color: [u8; 3]) -> [f32; 4] {
+    [f32::from(color[0]) / 255.0, f32::from(color[1]) / 255.0, f32::from(color[2]) / 255.0, 1.0]
+}
+
+/// Opaque styles in colours the map has none of, so a pixel says which shape it is of.
+fn layer_styles() -> LayerStyles {
+    LayerStyles {
+        polygon: PolygonStyle { fill_color: layer_color(LAYER_FILL), stroke_color: [0.0, 0.0, 0.0, 1.0], stroke_width_points: 4.0 },
+        polyline: PolylineStyle { color: layer_color(LAYER_LINE), width_points: 10.0 },
+        point: PointStyle { color: layer_color(LAYER_POINT), radius_points: 14.0, stroke_color: [1.0, 1.0, 1.0, 1.0], stroke_width_points: 3.0 },
+    }
+}
+
+/// A GeoJSON source that counts how many times it is read.
+fn counted_source(identity: &str, text: &'static str, reads: &Arc<AtomicUsize>) -> LayerSourceData {
+    let reads = reads.clone();
+    LayerSourceData::GeoJson {
+        identity: identity.to_owned(),
+        bytes: Arc::new(move || {
+            reads.fetch_add(1, Ordering::Relaxed);
+            Some(text.as_bytes().to_vec())
+        }),
+    }
+}
+
+fn pixels_near(pixels: &[u8], color: [u8; 3], tolerance: u8) -> usize {
+    pixels.as_chunks::<4>().0.iter().filter(|pixel| near([pixel[0], pixel[1], pixel[2]], color, tolerance)).count()
+}
+
+/// Draws until the tiles and the layers are in.
+fn frame_with_layers(engine: &mut MapEngine) -> map_renderer::FrameStats {
+    let stats = frame_with_tiles(engine);
+    assert_eq!(stats.layers_pending, 0, "{stats:?}");
+    assert_eq!(engine.pending_layer_meshes(), 0);
+    stats
+}
+
+#[test]
+fn the_app_layers_draw_their_zones_lines_and_points_on_the_flat_map() {
+    let folder = std::env::temp_dir().join(format!("immersivemap-layer-frames-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let tiles = TileSettings { loader_threads: Some(2), ..TileSettings::new(Some(folder.clone())) };
+    let Some(mut engine) = engine_with(&tiles) else { return };
+    engine.set_camera_position(55.751244, 37.618423, 9.0, 0.0, 0.0).expect("Moscow");
+    let bare_stats = frame_with_tiles(&mut engine);
+    assert_eq!((bare_stats.layers_drawn, bare_stats.layer_draws), (0, 0), "a map without layers draws none");
+    let bare = engine.read_pixels().expect("an offscreen frame");
+    for color in [LAYER_FILL, LAYER_LINE, LAYER_POINT] {
+        assert_eq!(pixels_near(&bare, color, 12), 0, "the map has nothing of the layers' colours");
+    }
+
+    // A source costs nothing until a layer draws it.
+    let reads = Arc::new(AtomicUsize::new(0));
+    engine.register_layer_source("places", counted_source("v1", LAYER_SHAPES, &reads));
+    frame_with_tiles(&mut engine);
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    // A layer of a source that is not registered draws nothing, and waits for nothing.
+    engine.set_layers(vec![Layer::new("missing")]);
+    assert_eq!(frame_with_layers(&mut engine).layer_draws, 0);
+
+    let layer = Layer { styles: layer_styles(), ..Layer::new("places") };
+    engine.set_layers(vec![layer.clone()]);
+    assert!(engine.is_loading(), "the layer is on its way");
+    let stats = frame_with_layers(&mut engine);
+    assert!(!stats.spherical && stats.layers_drawn == 1, "{stats:?}");
+    assert!(stats.layer_draws >= 3, "a zone, a line and the points: {stats:?}");
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "read once, for the build");
+    let drawn = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&drawn, 1080, 1920, "layers-flat");
+    let (fill, line, point) = (pixels_near(&drawn, LAYER_FILL, 12), pixels_near(&drawn, LAYER_LINE, 12), pixels_near(&drawn, LAYER_POINT, 12));
+    assert!(fill > 150_000 && line > 5000 && point > 1000, "{fill} of the zone, {line} of the line, {point} of the points");
+    // The point at the camera's place is over the zone, and the hole shows the map.
+    assert!(near(pixel_at(&drawn, 540, 960), LAYER_POINT, 12), "{:?}", pixel_at(&drawn, 540, 960));
+    let hole = engine.point_for(55.78, 37.68).expect("in view");
+    assert_eq!(pixel_at(&drawn, hole[0] as usize, hole[1] as usize), pixel_at(&bare, hole[0] as usize, hole[1] as usize), "the hole is not filled");
+    // The point that carries a colour of its own draws in it.
+    let own = engine.point_for(55.72, 37.76).expect("in view");
+    assert!(near(pixel_at(&drawn, own[0] as usize, own[1] as usize), [0, 0, 0], 12), "{:?}", pixel_at(&drawn, own[0] as usize, own[1] as usize));
+    // The same layers are drawn from what the buffers hold, both frames on their way.
+    for _ in 0..2 {
+        assert_eq!(validated_frame(&mut engine).layer_draws, stats.layer_draws);
+        assert_eq!(differing_pixels(&drawn, &engine.read_pixels().expect("an offscreen frame")), 0);
+    }
+
+    // No tap lands on a shape until the app listens, and then the source is read for it.
+    assert_eq!(engine.layer_shape_at(540.0, 960.0), None);
+    engine.set_layer_picks_wanted(true);
+    frame_with_layers(&mut engine);
+    assert_eq!(reads.load(Ordering::Relaxed), 2, "the build let the shapes go, the taps read them again");
+    let hit = engine.layer_shape_at(540.0, 960.0).expect("the point at the camera's place");
+    assert_eq!((hit.layer_id.as_str(), hit.shape_id), ("places", 7));
+    assert!((hit.coordinate[0] - 55.751244).abs() < 1e-3 && (hit.coordinate[1] - 37.618423).abs() < 1e-3, "{hit:?}");
+    assert_eq!(engine.layer_shape_at(540.0 + 15.0, 960.0).map(|hit| hit.shape_id), Some(7), "within the point's touch target");
+    let on_line = engine.point_for(55.73, 37.60).expect("in view");
+    assert_eq!(engine.layer_shape_at(on_line[0], on_line[1] - 7.0).map(|hit| hit.shape_id), Some(2), "the line over the zone");
+    assert_eq!(engine.layer_shape_at(540.0, 800.0).map(|hit| hit.shape_id), Some(1), "the zone");
+    assert_eq!(engine.layer_shape_at(hole[0], hole[1]), None, "the zone's hole");
+    assert_eq!(engine.layer_shape_at(30.0, 30.0), None, "the bare map");
+
+    // A hidden layer and one outside its zooms draw nothing and take no tap. Neither is a new mesh.
+    for hidden in [Layer { is_visible: false, ..layer.clone() }, Layer { zoom_range: (12.0, 30.0), ..layer.clone() }] {
+        engine.set_layers(vec![hidden]);
+        assert_eq!(frame_with_layers(&mut engine).layer_draws, 0);
+        assert_eq!(differing_pixels(&bare, &engine.read_pixels().expect("an offscreen frame")), 0);
+        assert_eq!(engine.layer_shape_at(540.0, 960.0), None);
+    }
+    engine.set_layers(vec![layer.clone()]);
+    frame_with_layers(&mut engine);
+    assert_eq!(differing_pixels(&drawn, &engine.read_pixels().expect("an offscreen frame")), 0);
+
+    // Two layers of one source: the one set last draws over the other and takes the tap first.
+    let mut over = Layer { id: "over".to_owned(), ..layer.clone() };
+    over.styles.polygon.fill_color = [0.0, 0.0, 1.0, 1.0];
+    over.styles.point.radius_points = 0.0;
+    over.styles.point.stroke_width_points = 0.0;
+    engine.set_layers(vec![layer.clone(), over.clone()]);
+    let stats = frame_with_layers(&mut engine);
+    assert_eq!(stats.layers_drawn, 2, "{stats:?}");
+    let both = engine.read_pixels().expect("an offscreen frame");
+    assert_eq!(pixels_near(&both, LAYER_FILL, 12), 0, "the first layer's zone is covered");
+    assert!(pixels_near(&both, [0, 0, 255], 12) > 150_000);
+    assert_eq!(pixels_near(&both, LAYER_POINT, 12), 0, "and so are its points");
+    assert_eq!(engine.layer_shape_at(540.0, 960.0).map(|hit| (hit.layer_id, hit.shape_id)), Some(("over".to_owned(), 1)), "the upper layer's zone, its points drawing nothing");
+    engine.set_layers(vec![over, layer.clone()]);
+    frame_with_layers(&mut engine);
+    assert_eq!(engine.layer_shape_at(540.0, 960.0).map(|hit| (hit.layer_id, hit.shape_id)), Some(("places".to_owned(), 7)));
+
+    // Tilted and turned, with the layer behind the terrain: the frame is valid and the shapes are where the map is.
+    engine.set_layers(vec![Layer { hides_behind_terrain: true, ..layer.clone() }]);
+    engine.set_camera_position(55.751244, 37.618423, 9.5, 0.6, 0.9).expect("Moscow");
+    let stats = frame_with_layers(&mut engine);
+    assert_eq!(stats.layers_drawn, 1, "{stats:?}");
+    let tilted = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&tilted, 1080, 1920, "layers-flat-tilted");
+    assert!(pixels_near(&tilted, LAYER_FILL, 12) > 100_000);
+    let place = engine.point_for(55.78, 37.56).expect("in view");
+    assert_eq!(engine.layer_shape_at(place[0], place[1]).map(|hit| hit.shape_id), Some(8));
+    // In the styles a layer starts with, over the city: the zone's fill lets the map through.
+    engine.set_layers(vec![Layer::new("places")]);
+    engine.set_camera_position(55.775, 37.67, 12.5, 0.0, 0.0).expect("Moscow");
+    assert_eq!(frame_with_layers(&mut engine).layers_drawn, 1);
+    keep_frame(&engine.read_pixels().expect("an offscreen frame"), 1080, 1920, "layers-flat-default");
+    engine.set_layers(vec![Layer { hides_behind_terrain: true, ..layer.clone() }]);
+    // Far from the shapes nothing of the layer is drawn: its chunks are outside the view.
+    engine.set_camera_position(40.0, -100.0, 9.0, 0.0, 0.0).expect("elsewhere");
+    assert_eq!(frame_with_layers(&mut engine).layer_draws, 0);
+
+    // A source that is not GeoJSON is reported once, and its layer draws nothing.
+    assert_eq!(engine.take_layer_source_failures(), None);
+    engine.register_layer_source("broken", LayerSourceData::GeoJson { identity: "1".to_owned(), bytes: Arc::new(|| Some(b"{\"type\":".to_vec())) });
+    engine.set_layers(vec![Layer::new("broken")]);
+    assert_eq!(frame_with_layers(&mut engine).layer_draws, 0);
+    let (current, reported) = engine.take_layer_source_failures().expect("a failure");
+    assert_eq!(current, reported);
+    assert_eq!(current, [("broken".to_owned(), LayerSourceError::InvalidGeoJson(GeoJsonError::InvalidJson))]);
+    assert_eq!(engine.take_layer_source_failures(), None);
+    engine.unregister_layer_source("broken");
+    assert_eq!(engine.take_layer_source_failures(), Some((Vec::new(), Vec::new())), "the failure goes with its source");
+    drop(engine);
+
+    // Another launch loads the layer from the disk: the source is not read at all.
+    assert!(std::fs::read_dir(folder.join("MapLayerMeshes")).expect("the cache").count() >= 2, "a mesh for each of the styles drawn");
+    let Some(mut engine) = engine_with(&tiles) else { return };
+    engine.set_camera_position(55.751244, 37.618423, 9.0, 0.0, 0.0).expect("Moscow");
+    let reads = Arc::new(AtomicUsize::new(0));
+    engine.register_layer_source("places", counted_source("v1", LAYER_SHAPES, &reads));
+    engine.set_layers(vec![layer.clone()]);
+    assert_eq!(frame_with_layers(&mut engine).layers_drawn, 1);
+    assert_eq!(reads.load(Ordering::Relaxed), 0);
+    assert_eq!(differing_pixels(&drawn, &engine.read_pixels().expect("an offscreen frame")), 0, "the same picture from the mesh on disk");
+    // Other data under the name is another mesh, built from its shapes.
+    engine.register_layer_source("places", counted_source("v2", r#"{"type":"Point","coordinates":[37.618423,55.751244]}"#, &reads));
+    let stats = frame_with_layers(&mut engine);
+    assert_eq!((stats.layers_drawn, stats.layer_draws, reads.load(Ordering::Relaxed)), (1, 1, 1));
+    // Over the input limit the source is refused, and drawn again once there is room.
+    engine.set_layer_limits(8, 0);
+    engine.register_layer_source("places", counted_source("v3", LAYER_SHAPES, &reads));
+    assert_eq!(frame_with_layers(&mut engine).layer_draws, 0);
+    let (current, _) = engine.take_layer_source_failures().expect("refused");
+    assert!(matches!(current[..], [(_, LayerSourceError::LimitExceeded { limit: 8, .. })]), "{current:?}");
+    engine.set_layer_limits(1 << 20, 0);
+    assert_eq!(frame_with_layers(&mut engine).layers_drawn, 1);
+    assert_eq!(engine.take_layer_source_failures(), Some((Vec::new(), Vec::new())));
+    // Short of memory with nothing hidden: the drawn layer stays.
+    engine.release_undrawn_layers();
+    assert_eq!(frame_with_layers(&mut engine).layers_drawn, 1);
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&folder);
+}
+
+#[test]
+fn the_app_layers_lie_on_the_globe_and_through_the_unroll() {
+    let Some(mut engine) = engine() else { return };
+    starless(&mut engine);
+    airless(&mut engine);
+    // A zone over the middle of Europe, a line from Lisbon to Moscow and beyond the limb, points on four cities.
+    let shapes = || {
+        let mut builder = ShapesBuilder::new();
+        builder.push_polygon(&[&[[0.0, 40.0], [30.0, 40.0], [30.0, 58.0], [0.0, 58.0]]], None, NO_STYLE);
+        builder.push_polyline(&[[-9.14, 38.72], [37.62, 55.75], [139.7, 35.7]], None, NO_STYLE);
+        for position in [[2.35, 48.86], [13.4, 52.52], [37.62, 55.75], [-74.0, 40.7]] {
+            builder.push_point(position, None, NO_STYLE);
+        }
+        Some(SourceShapes { shapes: builder.finish(), ids: vec![Some(100), Some(200), Some(1), Some(2), Some(3), None] })
+    };
+    engine.register_layer_source("europe", LayerSourceData::Shapes { identity: "1".to_owned(), shapes: Arc::new(shapes) });
+    let layer = Layer { styles: layer_styles(), ..Layer::new("europe") };
+    engine.set_camera_position(48.0, 15.0, 2.5, 0.0, 0.0).expect("the globe");
+    let bare = {
+        frame_with_tiles(&mut engine);
+        engine.read_pixels().expect("an offscreen frame")
+    };
+    engine.set_layers(vec![layer.clone()]);
+    engine.set_layer_picks_wanted(true);
+    let stats = frame_with_layers(&mut engine);
+    assert!(stats.spherical && stats.layers_drawn == 1 && stats.layer_draws >= 3, "{stats:?}");
+    let globe = engine.read_pixels().expect("an offscreen frame");
+    keep_frame(&globe, 1080, 1920, "layers-globe");
+    let (fill, line, point) = (pixels_near(&globe, LAYER_FILL, 40), pixels_near(&globe, LAYER_LINE, 40), pixels_near(&globe, LAYER_POINT, 40));
+    assert!(fill > 20_000 && line > 2000 && point > 500, "{fill} of the zone, {line} of the line, {point} of the points");
+    // Off the planet nothing is drawn: the space round it is as it was.
+    for (x, y) in [(20, 20), (1060, 20), (20, 1900), (1060, 1900)] {
+        assert_eq!(pixel_at(&globe, x, y), pixel_at(&bare, x, y));
+    }
+    // A tap finds the shapes where the globe shows them, and nothing on the far side.
+    let berlin = engine.point_for(52.52, 13.4).expect("the near side");
+    assert_eq!(engine.layer_shape_at(berlin[0], berlin[1]).map(|hit| hit.shape_id), Some(2));
+    let zone = engine.point_for(45.0, 20.0).expect("the near side");
+    assert_eq!(engine.layer_shape_at(zone[0], zone[1]).map(|hit| hit.shape_id), Some(100));
+    assert_eq!(engine.layer_shape_at(5.0, 5.0), None, "off the planet");
+    for _ in 0..2 {
+        validated_frame(&mut engine);
+        assert_eq!(differing_pixels(&globe, &engine.read_pixels().expect("an offscreen frame")), 0);
+    }
+
+    // From the other side of the planet the zone is not seen: the far side is cut.
+    engine.set_camera_position(-40.0, -165.0, 2.5, 0.0, 0.0).expect("the far side");
+    frame_with_layers(&mut engine);
+    let far = engine.read_pixels().expect("an offscreen frame");
+    assert_eq!(pixels_near(&far, LAYER_FILL, 40), 0, "the zone is behind the planet");
+
+    // Half way through the unroll, tilted, the layer behind the terrain as well as over it.
+    engine.set_camera_position(57.6, 29.4, 6.5, 0.2, 0.3).expect("the unroll");
+    for hides_behind_terrain in [false, true] {
+        engine.set_layers(vec![Layer { hides_behind_terrain, ..layer.clone() }]);
+        let stats = frame_with_layers(&mut engine);
+        assert!(stats.layers_drawn == 1, "{stats:?}");
+        assert!(pixels_near(&engine.read_pixels().expect("an offscreen frame"), LAYER_FILL, 40) > 100_000);
+    }
+    keep_frame(&engine.read_pixels().expect("an offscreen frame"), 1080, 1920, "layers-unroll");
+    let zone = engine.point_for(57.3, 29.0).expect("in view");
+    assert_eq!(engine.layer_shape_at(zone[0], zone[1]).map(|hit| hit.shape_id), Some(100));
 }

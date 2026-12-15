@@ -7,14 +7,28 @@ package io.github.artembobkin.immersivemap
 data class ImmersiveMapSelection(val kind: Kind, val objectId: Long) {
     /**
      * The feature a selected object belongs to. An open set: each
-     * selectable feature has a value of its own ([pin]), so a `when` over a
-     * kind needs an `else`.
+     * selectable feature has a value of its own ([pin], [layer]), so a
+     * `when` over a kind needs an `else`.
      */
     @JvmInline
     value class Kind(val rawValue: String) {
+        /** The id of the layer a selection of this kind names a shape of, null for the kind of another feature. */
+        val layerId: String?
+            get() = if (rawValue.startsWith(LAYER_PREFIX)) rawValue.substring(LAYER_PREFIX.length) else null
+
         companion object {
+            private const val LAYER_PREFIX = "layer:"
+
             /** A pin: the object's id is [ImmersiveMapPin.id]. */
             val pin = Kind("pin")
+
+            /**
+             * A shape of the layer with [id] ([ImmersiveMapLayer.id]), named
+             * by the shape's id within the layer's source:
+             *
+             *     ImmersiveMapSelection(ImmersiveMapSelection.Kind.layer("zones"), 42)
+             */
+            fun layer(id: String) = Kind(LAYER_PREFIX + id)
         }
     }
 }
@@ -40,7 +54,9 @@ data class ImmersiveMapSelectionClearEvent(val previousSelection: ImmersiveMapSe
  * The map's selection, as the Swift engine's
  * `ImmersiveMapSelectionController`: one object of the map at a time, which
  * a tap on it selects and a tap on the bare map lets go of, and which the
- * app selects and clears from code. A selected pin breathes. Given to the
+ * app selects and clears from code. A selected pin breathes. A shape of a
+ * layer of the app's data carries no selected appearance: an app that
+ * wants one draws it, as a layer over the selected shape. Given to the
  * map as [ImmersiveMap]'s `selection` or [ImmersiveMapView.selection], and
  * used on the main thread, where its callbacks come.
  */
@@ -91,14 +107,19 @@ class ImmersiveMapSelectionController {
  * own. Main thread.
  */
 internal interface SelectableMapFeature {
-    val kind: ImmersiveMapSelection.Kind
+    /** Whether selections of a kind are this feature's. */
+    fun owns(kind: ImmersiveMapSelection.Kind): Boolean
 
-    fun contains(objectId: Long): Boolean
+    fun contains(selection: ImmersiveMapSelection): Boolean
 
-    fun setSelected(isSelected: Boolean, objectId: Long)
+    fun setSelected(isSelected: Boolean, selection: ImmersiveMapSelection)
 
-    /** Hands the app the feature's own tap event. False when the app listens for none. */
-    fun deliverTap(objectId: Long, x: Float, y: Float): Boolean
+    /**
+     * Hands the app the feature's own tap event, with the place on the
+     * map under the tap when the hit came with one. False when the app
+     * listens for none.
+     */
+    fun deliverTap(selection: ImmersiveMapSelection, coordinate: GeoCoordinate?, x: Float, y: Float): Boolean
 }
 
 /**
@@ -118,13 +139,13 @@ internal class SelectionHandler(private val features: List<SelectableMapFeature>
 
     private var current: ImmersiveMapSelection? = null
 
-    private fun feature(kind: ImmersiveMapSelection.Kind) = features.firstOrNull { it.kind == kind }
+    private fun feature(kind: ImmersiveMapSelection.Kind) = features.firstOrNull { it.owns(kind) }
 
     fun select(selection: ImmersiveMapSelection, source: ImmersiveMapSelectionSource, x: Float? = null, y: Float? = null): Boolean {
-        val feature = feature(selection.kind)?.takeIf { it.contains(selection.objectId) } ?: return false
+        val feature = feature(selection.kind)?.takeIf { it.contains(selection) } ?: return false
         if (current == selection) return true
-        current?.let { feature(it.kind)?.setSelected(false, it.objectId) }
-        feature.setSelected(true, selection.objectId)
+        current?.let { feature(it.kind)?.setSelected(false, it) }
+        feature.setSelected(true, selection)
         current = selection
         controller?.changed(ImmersiveMapSelectionChangeEvent(selection, source, x, y))
         return true
@@ -132,7 +153,7 @@ internal class SelectionHandler(private val features: List<SelectableMapFeature>
 
     fun clear(source: ImmersiveMapSelectionSource, x: Float? = null, y: Float? = null): Boolean {
         val previous = current ?: return false
-        feature(previous.kind)?.setSelected(false, previous.objectId)
+        feature(previous.kind)?.setSelected(false, previous)
         current = null
         controller?.cleared(ImmersiveMapSelectionClearEvent(previous, source, x, y))
         return true
@@ -141,7 +162,7 @@ internal class SelectionHandler(private val features: List<SelectableMapFeature>
     /** A feature's objects changed: the selected one may be gone. */
     fun featureChanged() {
         val selection = current ?: return
-        if (feature(selection.kind)?.contains(selection.objectId) != true) clear(ImmersiveMapSelectionSource.SYSTEM)
+        if (feature(selection.kind)?.contains(selection) != true) clear(ImmersiveMapSelectionSource.SYSTEM)
     }
 
     /**
@@ -151,10 +172,10 @@ internal class SelectionHandler(private val features: List<SelectableMapFeature>
      * when nothing takes the tap: the object is not interactive at all,
      * and what is under it still gets its chance.
      */
-    fun tapObject(hit: ImmersiveMapSelection, x: Float, y: Float): Boolean {
+    fun tapObject(hit: ImmersiveMapSelection, x: Float, y: Float, coordinate: GeoCoordinate? = null): Boolean {
         val feature = feature(hit.kind) ?: return false
-        var consumed = feature.deliverTap(hit.objectId, x, y)
-        if (controller != null && feature.contains(hit.objectId)) {
+        var consumed = feature.deliverTap(hit, coordinate, x, y)
+        if (controller != null && feature.contains(hit)) {
             select(hit, ImmersiveMapSelectionSource.TAP, x, y)
             consumed = true
         }
