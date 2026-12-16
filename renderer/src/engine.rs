@@ -1082,7 +1082,7 @@ impl MapEngine {
                 log::warn!("the map has pins and nothing to draw their pictures with (set_pin_images)");
                 return;
             };
-            match PinsSubsystem::new(&self.device, self.output.pass(), &self.pin_settings.0, self.pin_settings.1, images) {
+            match PinsSubsystem::new(&self.device, self.output.pass(), &self.pin_settings.0, self.pin_settings.1, self.pixels_per_point, images) {
                 Ok(made) => self.pins = Some(made),
                 Err(error) => {
                     log::error!("the pins were not made: {error}");
@@ -1142,9 +1142,14 @@ impl MapEngine {
         self.scene_models.as_ref()?.model_at(x * scale, y * scale, crate::scene_models::MINIMUM_TOUCH_POINTS * scale)
     }
 
-    /// The files of the app's models being read.
+    /// The files of the app's models the last frame showed whose mesh is not in yet.
     pub fn pending_scene_models(&self) -> usize {
         self.scene_models.as_ref().map_or(0, SceneModelsSubsystem::pending)
+    }
+
+    /// The model archive's tiles the last frame wanted.
+    pub fn wanted_model_tiles(&self) -> usize {
+        self.model_tiles.as_ref().map_or(0, |tiles| tiles.stats().wanted)
     }
 
     /// The model archive's tiles the last frame wanted that are not in yet.
@@ -1175,7 +1180,7 @@ impl MapEngine {
         }
         let casters = self.flat_tiles.share_casters();
         let (cache_dir, clears) = self.model_cache.clone();
-        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.standing_bindings(), casters, &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
+        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.standing_bindings(), casters, self.flat_tiles.replaced_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
             Ok(made) => self.model_tiles = Some(made),
             Err(error) => {
                 log::error!("the model archive's tiles were not made: {error}");

@@ -1027,7 +1027,9 @@ class ImmersiveMapSettings private constructor(
      * they push each other up to [maxOffsetPx] from their places, shrink
      * down to [compressedScale] and, [groupingThreshold] and more in one
      * place, gather into a flower: with [spreadsApart] false each stands
-     * where it is put. The widths and distances are pixels of the screen.
+     * where it is put. The sides, widths and distances on the screen are
+     * pixels of a display of two pixels a point, and grow or shrink with
+     * the map's density, so a pin keeps its size beside the labels.
      * [atlasSizePx] and [atlasPagesMax] bound the memory of the pins'
      * pictures, which is taken a page at a time as pictures come.
      */

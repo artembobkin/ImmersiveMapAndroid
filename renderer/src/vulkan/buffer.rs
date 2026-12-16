@@ -147,6 +147,14 @@ impl Buffer {
         self.memory().allocation.memory_properties()
     }
 
+    /// `count` bytes from `offset` of a buffer filled once, which the GPU
+    /// only reads: the copy a working buffer is made of.
+    pub fn bytes(&self, offset: u64, count: u64) -> Vec<u8> {
+        assert!(!self.is_per_frame() && offset + count <= self.0.size, "{count} bytes at {offset} of a buffer of {}", self.0.size);
+        // Safety: within the buffer's memory, mapped, which nothing writes after it is made.
+        unsafe { std::slice::from_raw_parts(self.mapped().add(offset as usize), count as usize) }.to_vec()
+    }
+
     /// What the GPU wrote into a buffer made `for_reading`. The GPU must be done.
     pub fn read(&self) -> Vec<u8> {
         // Safety: the memory is mapped and at least `size` bytes long.

@@ -14,6 +14,9 @@ use map_renderer::{EngineError, MapEngine, MapSettings, TileArchiveLocation, Til
 
 const WIDTH: u32 = 720;
 const HEIGHT: u32 = 1280;
+/// The display the pins' sizes are given at: two pixels a point, where a
+/// pin is the settings' pixels.
+const PIXELS_PER_POINT: f64 = 2.0;
 
 /// An app's pictures: each one colour all over, by its name, and white counters.
 struct Pictures;
@@ -52,7 +55,12 @@ fn settings() -> MapSettings {
 
 /// An engine with no tiles, its clock held at zero, looking down at Moscow.
 fn engine(settings: &MapSettings) -> Option<MapEngine> {
-    let mut engine = match MapEngine::offscreen(WIDTH, HEIGHT, &TileSettings { loader_threads: Some(1), ..TileSettings::new(None) }, settings) {
+    engine_at(settings, PIXELS_PER_POINT)
+}
+
+/// The same, on a display of `pixels_per_point` pixels a point.
+fn engine_at(settings: &MapSettings, pixels_per_point: f64) -> Option<MapEngine> {
+    let mut engine = match MapEngine::offscreen_scaled(WIDTH, HEIGHT, pixels_per_point, &TileSettings { loader_threads: Some(1), ..TileSettings::new(None) }, settings) {
         Ok(engine) => engine,
         Err(EngineError::NoDevice(why)) => {
             eprintln!("no GPU, the pin tests are skipped: {why}");
@@ -74,6 +82,11 @@ fn frame(engine: &mut MapEngine) -> map_renderer::FrameStats {
 
 fn pin(id: u64, latitude: f64, longitude: f64, image: u64) -> Pin {
     Pin { id, latitude, longitude, image, ..Pin::default() }
+}
+
+/// The pin a tap finds at a pixel of the picture: a tap is in points.
+fn pin_at(engine: &MapEngine, x: f64, y: f64) -> Option<u64> {
+    engine.pin_at(x / PIXELS_PER_POINT, y / PIXELS_PER_POINT)
 }
 
 fn pixel(pixels: &[u8], x: u32, y: u32) -> [u8; 3] {
@@ -112,16 +125,16 @@ fn a_pin_stands_on_its_coordinate_and_a_tap_finds_it() {
     let red = count_of(&pixels, 1);
     assert!((5000..109 * 109).contains(&red), "{red}");
 
-    assert_eq!(engine.pin_at(f64::from(x), f64::from(y - 55)), Some(7));
-    assert_eq!(engine.pin_at(f64::from(x), f64::from(y + 20)), None);
-    assert_eq!(engine.pin_at(100.0, 100.0), None);
+    assert_eq!(pin_at(&engine, f64::from(x), f64::from(y - 55)), Some(7));
+    assert_eq!(pin_at(&engine, f64::from(x), f64::from(y + 20)), None);
+    assert_eq!(pin_at(&engine, 100.0, 100.0), None);
     assert!(!engine.is_fading(), "a pin that stands still asks for no frames");
 
     // Without its pins the map is as it was.
     engine.set_pins(Vec::new());
     assert_eq!(frame(&mut engine).pins_shown, 0);
     assert_eq!(count_of(&engine.read_pixels().expect("offscreen"), 1), 0);
-    assert_eq!(engine.pin_at(f64::from(x), f64::from(y - 55)), None);
+    assert_eq!(pin_at(&engine, f64::from(x), f64::from(y - 55)), None);
 }
 
 #[test]
@@ -162,7 +175,7 @@ fn a_pin_glides_to_a_new_coordinate() {
     engine.set_pins(vec![pin(1, 55.75, 37.62, 1)]);
     frame(&mut engine);
     let middle = (f64::from(WIDTH / 2), f64::from(HEIGHT / 2 - 55));
-    assert_eq!(engine.pin_at(middle.0, middle.1), Some(1));
+    assert_eq!(pin_at(&engine, middle.0, middle.1), Some(1));
 
     // East, by less than half the screen.
     engine.set_pins(vec![pin(1, 55.75, 37.63, 1)]);
@@ -173,8 +186,8 @@ fn a_pin_glides_to_a_new_coordinate() {
     engine.set_frame_time(Some(1.0));
     frame(&mut engine);
     assert!(!engine.is_fading());
-    assert_eq!(engine.pin_at(middle.0, middle.1), None);
-    let east = (0..WIDTH).step_by(8).find(|&x| engine.pin_at(f64::from(x), middle.1) == Some(1)).expect("the pin is on the row it was");
+    assert_eq!(pin_at(&engine, middle.0, middle.1), None);
+    let east = (0..WIDTH).step_by(8).find(|&x| pin_at(&engine, f64::from(x), middle.1) == Some(1)).expect("the pin is on the row it was");
     assert!(east > WIDTH / 2 + 20, "{east}");
 }
 
@@ -222,7 +235,7 @@ fn the_pins_take_the_shape_the_file_names() {
     assert_eq!(pixel(&pixels, x, y), [255, 0, 0]);
     assert_eq!(pixel(&pixels, x + 30, y), [255, 0, 0]);
     assert_ne!(pixel(&pixels, x + 48, y - 48), [255, 0, 0]);
-    assert_eq!(engine.pin_at(f64::from(x), f64::from(y + 30)), Some(1));
+    assert_eq!(pin_at(&engine, f64::from(x), f64::from(y + 30)), Some(1));
 
     // A bare picture is its whole square.
     let mut bare = settings();
@@ -234,4 +247,22 @@ fn the_pins_take_the_shape_the_file_names() {
     assert_eq!(pixel(&pixels, x + 48, y - 48), [255, 0, 0]);
     let red = count_of(&pixels, 1);
     assert!((108 * 108..=110 * 110).contains(&red), "{red}");
+}
+
+#[test]
+fn a_pin_keeps_its_points_on_a_coarser_display() {
+    // At one pixel a point the bare picture is half the reference's side.
+    let mut bare = settings();
+    bare.pins.shape.kind = PinShapeKind::Picture;
+    let Some(mut engine) = engine_at(&bare, 1.0) else { return };
+    engine.set_pins(vec![pin(1, 55.75, 37.62, 1)]);
+    assert_eq!(frame(&mut engine).pins_shown, 1);
+    let pixels = engine.read_pixels().expect("offscreen");
+    keep(&pixels, "pin-coarse");
+    let red = count_of(&pixels, 1);
+    assert!((53 * 53..=56 * 56).contains(&red), "{red}");
+    // A tap finds it on its half, and not beyond.
+    let (x, y) = (f64::from(WIDTH / 2), f64::from(HEIGHT / 2));
+    assert_eq!(engine.pin_at(x, y - 27.0), Some(1));
+    assert_eq!(engine.pin_at(x, y - 60.0), None);
 }

@@ -119,6 +119,10 @@ pub struct ExtrudedGeometry {
     /// Each building's anchor by its ordinal, the middle of its footprint in
     /// the tile's render units (y up, 0 to 4096): where the relief lifts it from.
     pub anchors: Vec<[f32; 2]>,
+    /// Each building's indices (`TileBuildingRange`): its feature id, its
+    /// first index from `first_index` and its count, sorted by id then
+    /// start. What a model standing in for it leaves out (`hidden_buildings`).
+    pub building_ranges: Vec<(u64, u32, u32)>,
 }
 
 impl ExtrudedGeometry {
@@ -278,6 +282,8 @@ impl TileMaker {
                 styles: Group::new(&self.extruded_styles, "extruded styles", &[Resource::Span { buffer: &buffer, offset: styles.byte_offset as u64, size: styles.byte_count as u64 }])?,
                 quarter_index_starts: meta.building_quarter_index_starts.clone(),
                 anchors: meta.building_anchors.clone(),
+                // The ids come as decimal strings, which a JS number could not hold.
+                building_ranges: meta.building_ranges.iter().filter_map(|(id, start, count)| Some((id.parse().ok()?, *start, *count))).collect(),
             })
         } else {
             None

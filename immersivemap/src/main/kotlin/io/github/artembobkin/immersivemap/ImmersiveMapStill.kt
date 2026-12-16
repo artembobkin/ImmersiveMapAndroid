@@ -286,9 +286,10 @@ class ImmersiveMapStillRecorder(context: Context) {
     }
 
     /**
-     * Draws until the scene has stopped changing: no tile, terrain tile or model on its way and
-     * no fade, rise or move going on. The scene's time goes on by a step
-     * with every pass, so the fades end in a handful of frames.
+     * Draws until the scene has stopped changing: no tile, terrain tile,
+     * model mesh, model tile or layer mesh on its way and no fade, rise or
+     * move going on. The scene's time goes on by a step with every pass, so
+     * the fades end in a handful of frames.
      */
     private suspend fun settle(engine: ImmersiveMapEngine, timeout: Duration) {
         val started = TimeSource.Monotonic.markNow()

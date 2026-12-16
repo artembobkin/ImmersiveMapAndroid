@@ -24,7 +24,7 @@ pub mod planner;
 pub mod source;
 pub mod store;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -33,7 +33,9 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use map_camera::SurfaceMode;
 use map_geo::matrix::{self, Mat4};
-use model_tile::ModelTileContents;
+use map_style::schema::default::ProtomapsBasemapSchema;
+use map_style::schema::{OsmElement, TileSchema};
+use model_tile::{ModelTileContents, ModelTileElement};
 
 use planner::{Detail, DetailZooms, Tile, TileState, VisibleTile, WantedTile};
 use source::{ModelTileBytes, ModelTileSource, Outcome};
@@ -44,6 +46,7 @@ use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::scene_models::math::Volume;
 use crate::settings::ModelArchiveSettings;
 use crate::tiles::buildings::{ExtrusionRise, STANDING_DEPTH, STANDING_STENCIL};
+use crate::tiles::hidden_buildings::{ReplacedBuildings, SharedReplacedBuildings};
 use crate::tiles::pipelines::{globe_shader, stencil};
 use crate::tiles::subsystem::{SharedCasters, SharedGroup};
 use crate::vulkan::image::LevelTexels;
@@ -69,6 +72,10 @@ pub struct ModelTileMesh {
     pub bounds_maximum: [f32; 3],
     /// The vertices' stored positions into tile space: the first matrix a vertex of the tile takes.
     pub position_matrix: Mat4,
+    /// The tile feature ids of the map buildings the tile's models stand
+    /// in for, the ones the map's schema can name, by the zoom of the map
+    /// tiles each list is for.
+    pub replaced_building_ids: BTreeMap<i32, BTreeSet<u64>>,
     vertices: Buffer,
     indices: Buffer,
     /// The array of the tile's textures and how it is read.
@@ -100,6 +107,24 @@ fn texture_levels(texture: &model_tile::contents::Texture, layer_bytes: impl Fn(
         }
     }
     levels
+}
+
+/// The map buildings a tile's models stand in for, by the zoom of the map
+/// tiles each list is for, as the map's tiles name them (the default
+/// schema's feature ids): an element they cannot name is left out.
+fn replaced_building_ids(contents: &ModelTileContents) -> BTreeMap<i32, BTreeSet<u64>> {
+    let mut replaced: BTreeMap<i32, BTreeSet<u64>> = BTreeMap::new();
+    for building in contents.models.iter().flat_map(|model| &model.replaced_buildings) {
+        let element = match building.element {
+            ModelTileElement::Node(id) => OsmElement::Node(id),
+            ModelTileElement::Way(id) => OsmElement::Way(id),
+            ModelTileElement::Relation(id) => OsmElement::Relation(id),
+        };
+        if let Some(id) = ProtomapsBasemapSchema.tile_feature_id(element) {
+            replaced.entry(building.map_tile_zoom as i32).or_default().insert(id);
+        }
+    }
+    replaced
 }
 
 /// What a thread of the store makes a tile's mesh with.
@@ -158,6 +183,7 @@ impl Maker {
             bounds_minimum: contents.bounds_minimum,
             bounds_maximum: contents.bounds_maximum,
             position_matrix: contents.position_matrix().map(f64::from),
+            replaced_building_ids: replaced_building_ids(&contents),
             vertices: vertex_buffer,
             indices: index_buffer,
             material,
@@ -315,6 +341,8 @@ pub struct ModelTilesSubsystem {
     written: [u64; FRAMES],
     standing: SharedGroup,
     casters: SharedCasters,
+    /// Where the drawn tiles name the map buildings their models stand in for.
+    replaced: SharedReplacedBuildings,
     settings: ModelArchiveSettings,
     rise_seconds: f64,
     cache_dir: Option<PathBuf>,
@@ -347,9 +375,11 @@ pub struct ModelTilesSubsystem {
 impl ModelTilesSubsystem {
     /// `standing` is the frame the buildings are drawn by, and `casters`
     /// where the tiles read what of the models casts into the light's
-    /// windows. `cache_dir` is the host's folder for what is kept on disk.
+    /// windows. `replaced` is where the drawn tiles name the map buildings
+    /// their models stand in for, which the map's tiles leave out.
+    /// `cache_dir` is the host's folder for what is kept on disk.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, standing: (GroupLayout, SharedGroup), casters: SharedCasters, settings: &ModelArchiveSettings, rise_seconds: f64, cache_dir: Option<PathBuf>, clears_disk: bool) -> Result<ModelTilesSubsystem, VulkanError> {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, standing: (GroupLayout, SharedGroup), casters: SharedCasters, replaced: SharedReplacedBuildings, settings: &ModelArchiveSettings, rise_seconds: f64, cache_dir: Option<PathBuf>, clears_disk: bool) -> Result<ModelTilesSubsystem, VulkanError> {
         let draws_layout = GroupLayout::new(device, "model tile draws", &[Binding::Storage])?;
         let material_layout = GroupLayout::new(device, "model tile textures", &[Binding::Image, Binding::Sampler])?;
         let pipelines = Pipelines::new(device, pass, caster_pass, &standing.0, &draws_layout, &material_layout)?;
@@ -366,6 +396,7 @@ impl ModelTilesSubsystem {
             written: [0; FRAMES],
             standing: standing.1,
             casters,
+            replaced,
             settings: settings.clone(),
             rise_seconds,
             cache_dir,
@@ -489,6 +520,7 @@ impl ModelTilesSubsystem {
         self.stats = ModelTileStats::default();
         let Some((_, store)) = &mut self.store else {
             *self.casters.lock().expect("the model tiles' casters") = Default::default();
+            *self.replaced.lock().expect("the replaced buildings") = ReplacedBuildings::default();
             return;
         };
         let view = context.view;
@@ -564,8 +596,14 @@ impl ModelTilesSubsystem {
         let windows = context.shadows.map(|shadows| [Some(&shadows.near), shadows.far.as_ref()]).unwrap_or([None, None]);
         let lights = windows.map(|window| window.map(|window| (window.light_projection_view, Volume::new(&window.light_projection_view))));
         let mut contents = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
+        // A drawn tile, in view or not, names the buildings its models stand in for. A tile not yet in names nothing, and the buildings stand.
+        let mut replaced = ReplacedBuildings::default();
+        let mut named = HashSet::new();
         for drawn_tile in &self.drawn {
             let Some(mesh) = self.ready.get(&drawn_tile.tile) else { continue };
+            if named.insert(mesh.tile) {
+                replaced.form_union(&mesh.replaced_building_ids);
+            }
             let (placed, scale) = placement(&view.presentation.flat, mesh.tile, drawn_tile.wrap);
             // Coming up out of the ground whole: the tile is lowered by what
             // is left of its tallest model's height, so its models keep
@@ -605,6 +643,7 @@ impl ModelTilesSubsystem {
         let mut casters = self.casters.lock().expect("the model tiles' casters");
         casters.casts = [!self.caster_items[0].is_empty(), !self.caster_items[1].is_empty()];
         casters.contents = contents.map(|contents| contents.finish());
+        *self.replaced.lock().expect("the replaced buildings") = replaced;
     }
 
     fn encode_tiles(&self, pass: &mut Pass<'_>) {

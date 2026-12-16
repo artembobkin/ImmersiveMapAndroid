@@ -93,6 +93,10 @@ const UPLOADS_PER_FRAME: usize = 24;
 const BADGE_CELLS_PER_SIDE: u32 = 8;
 /// A pin pushed farther than this from its place has its cone drawn (`displacedMorphStartPx`).
 const DISPLACED_START_PX: f32 = 2.0;
+/// The pixels a point the pins' sizes are given at (Swift's
+/// `ScreenScale.reference`): a map of more or fewer draws them larger or
+/// smaller, so a pin keeps its size in points beside the labels.
+pub const REFERENCE_PIXELS_PER_POINT: f64 = 2.0;
 
 /// The words of a record, by field.
 mod record {
@@ -124,6 +128,12 @@ fn put(bytes: &mut [u8], word: usize, values: &[f32]) {
 
 fn put_u32(bytes: &mut [u8], word: usize, value: u32) {
     bytes[word * 4..(word + 1) * 4].copy_from_slice(&value.to_le_bytes());
+}
+
+/// What the pins' sizes on the screen are multiplied by on a map of
+/// `pixels_per_point` pixels a point: one on the reference display.
+pub fn density_scale(pixels_per_point: f64) -> f64 {
+    pixels_per_point.max(0.1) / REFERENCE_PIXELS_PER_POINT
 }
 
 /// What the frame's style and counters are to the shader, after the screen matrix.
@@ -172,6 +182,7 @@ struct Hit {
 }
 
 /// What is made of the settings: the style, and what the atlases hold.
+/// Its sizes on the screen are the settings' at the map's pixels per point.
 struct Look {
     settings: PinSettings,
     fade_seconds: [f64; 2],
@@ -183,7 +194,7 @@ struct Look {
 }
 
 impl Look {
-    fn new(device: &Arc<Device>, settings: &PinSettings, fade_seconds: [f64; 2], images: &dyn PinImages) -> Result<Look, VulkanError> {
+    fn new(device: &Arc<Device>, settings: &PinSettings, fade_seconds: [f64; 2], pixels_per_point: f64, images: &dyn PinImages) -> Result<Look, VulkanError> {
         let mut shape_settings = settings.shape.clone();
         // A shape the host cannot draw is the bubble.
         let coverage = if shape_settings.is_baked() { images.shape_coverage(&shape_settings, shape::COVERAGE_SIZE, shape::COVERAGE_MARGIN).filter(|coverage| coverage.len() == (shape::COVERAGE_SIZE * shape::COVERAGE_SIZE) as usize) } else { None };
@@ -203,11 +214,12 @@ impl Look {
                 (Image::sampled(device, "pin shape", vk::Format::R16_SFLOAT, shape::TEXTURE_SIZE, shape::TEXTURE_SIZE, Some(&halves(&field)))?, shape::DISTANCE_RANGE_TEXELS, false)
             }
         };
-        let size_px = (f64::from(settings.size) * settings.size_scale) as f32;
+        let scale = density_scale(pixels_per_point);
+        let size_px = (f64::from(settings.size) * settings.size_scale * scale) as f32;
         let style = PinStyle {
             size_px,
             metrics: PinShapeMetrics::new(&shape_settings, shape::BUBBLE_TAIL_HEIGHT),
-            outline_width_px: settings.border_width_px.max(0.0) as f32,
+            outline_width_px: (settings.border_width_px * scale).max(0.0) as f32,
             content_inset_px: (f64::from(size_px) * settings.content_inset).max(0.0) as f32,
             distance_range_texels,
             fill_color: settings.fill_color,
@@ -222,9 +234,9 @@ impl Look {
             body_center_offset_x: f64::from(offset_x),
             body_center_offset_y: f64::from(offset_y),
             compressed_scale: settings.compressed_scale,
-            collision_padding_px: settings.collision_padding_px,
+            collision_padding_px: settings.collision_padding_px * scale,
             grouping_threshold: settings.grouping_threshold,
-            max_offset_px: settings.max_offset_px,
+            max_offset_px: settings.max_offset_px * scale,
             collision_iterations: settings.collision_iterations,
             spring_k: settings.spring_k,
             smoothing: settings.smoothing,
@@ -246,6 +258,8 @@ pub struct PinsSubsystem {
     empty_badges: Image,
     group: Option<Group>,
     images: Arc<dyn PinImages>,
+    /// The map's, which the look's sizes on the screen follow.
+    pixels_per_point: f64,
     look: Look,
 
     presentation: PinPresentation,
@@ -273,7 +287,8 @@ pub struct PinsSubsystem {
 }
 
 impl PinsSubsystem {
-    pub fn new(device: &Arc<Device>, pass: &FramePass, settings: &PinSettings, fade_seconds: [f64; 2], images: Arc<dyn PinImages>) -> Result<PinsSubsystem, VulkanError> {
+    /// Pins for a map of `pixels_per_point` pixels a point.
+    pub fn new(device: &Arc<Device>, pass: &FramePass, settings: &PinSettings, fade_seconds: [f64; 2], pixels_per_point: f64, images: Arc<dyn PinImages>) -> Result<PinsSubsystem, VulkanError> {
         let source = map_shaders::module("pins/shaders/pin.wgsl").unwrap_or_else(|error| panic!("{error}"));
         // The shader's corner table is named `quad`, a word Metal keeps to itself: under MoltenVK, where the tests
         // run on a Mac, the name would reach Metal as it is.
@@ -299,7 +314,7 @@ impl PinsSubsystem {
         };
         let descriptions = [description("pin beams", "pinBeamVertex", "pinBeamFragment"), description("pins", "pinVertex", "pinFragment"), description("pin counters", "pinCountBadgeVertex", "pinCountBadgeFragment")];
         let pipelines: [Pipeline; 3] = Pipeline::all(device, pass, &descriptions)?.try_into().unwrap_or_else(|_| unreachable!("three were asked for"));
-        let look = Look::new(device, settings, fade_seconds, images.as_ref())?;
+        let look = Look::new(device, settings, fade_seconds, pixels_per_point, images.as_ref())?;
         let (cells, badge_cells) = Self::cells(&look);
         Ok(PinsSubsystem {
             device: device.clone(),
@@ -312,6 +327,7 @@ impl PinsSubsystem {
             empty_badges: Image::sampled(device, "pin counters (empty)", vk::Format::R8G8B8A8_UNORM, 1, 1, None)?,
             group: None,
             images,
+            pixels_per_point,
             look,
             presentation: PinPresentation::default(),
             fades: PinFades::default(),
@@ -362,7 +378,7 @@ impl PinsSubsystem {
         if *settings == self.look.settings && fade_seconds == self.look.fade_seconds {
             return Ok(());
         }
-        self.look = Look::new(&self.device, settings, fade_seconds, self.images.as_ref())?;
+        self.look = Look::new(&self.device, settings, fade_seconds, self.pixels_per_point, self.images.as_ref())?;
         (self.cells, self.badge_cells) = Self::cells(&self.look);
         (self.pages, self.page_count, self.badge_page, self.group) = (None, 0, None, None);
         self.missing.clear();
@@ -477,7 +493,7 @@ impl PinsSubsystem {
         let projection = ScreenProjection::new(context);
         let (width, height) = (context.draw_width as f32, context.draw_height as f32);
         // The cull margin: the farthest a pin is pushed plus twice its size (the body, the flower's ring, the cone to its place).
-        let cull_margin = (self.look.settings.max_offset_px + self.look.parameters.pin_size_px * 2.0) as f32;
+        let cull_margin = (self.look.parameters.max_offset_px + self.look.parameters.pin_size_px * 2.0) as f32;
         for presented in &self.presented {
             let Some((position, alpha)) = projection.project(&presented.basis) else { continue };
             let margin = cull_margin * self.presentation.pin(presented.index).screen_size_scale.max(1.0);
@@ -652,5 +668,19 @@ impl RenderSubsystem for PinsSubsystem {
             pass.set_group(0, group);
             pass.draw(0..6, 0..self.pin_count);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::density_scale;
+
+    #[test]
+    fn a_pin_keeps_its_points_on_any_display() {
+        // The reference display draws the settings' pixels as they are.
+        assert_eq!(density_scale(2.0), 1.0);
+        // A denser one draws them larger, a coarser one smaller, as the labels.
+        assert_eq!(density_scale(3.0), 1.5);
+        assert_eq!(density_scale(1.25), 0.625);
     }
 }

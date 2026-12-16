@@ -926,6 +926,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 val frame = ImmersiveMapRenderedFrame(
                     frameIndex, (System.nanoTime() - woke).nanoseconds, frameTimeNanos + refresh, tiles.coerceAtLeast(0),
                     engine.pendingTileCount().toInt(), engine.pendingTerrainTileCount().toInt(),
+                    engine.pendingSceneModelMeshCount().toInt(), engine.modelTileCount().toInt(),
+                    engine.pendingModelTileCount().toInt(), engine.pendingLayerMeshes().toInt(),
                 )
                 main.post { listener(frame) }
             }

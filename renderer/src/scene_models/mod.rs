@@ -158,6 +158,8 @@ pub struct SceneModelsSubsystem {
     /// What casts into each of the light's windows: the mesh and its record.
     caster_items: [Vec<(Arc<GpuMesh>, u32)>; 2],
     hits: Vec<Hit>,
+    /// The files of the models the last frame showed whose mesh is not in (`pendingSceneModelMeshes`).
+    pending_meshes: usize,
     /// The frame the hits were drawn by: its projection-view, its eye and its size in pixels.
     hit_frame: (Mat4, [f64; 3], [f64; 2]),
 }
@@ -203,6 +205,7 @@ impl SceneModelsSubsystem {
             items: Vec::new(),
             caster_items: [Vec::new(), Vec::new()],
             hits: Vec::new(),
+            pending_meshes: 0,
             hit_frame: (matrix::IDENTITY, [0.0; 3], [0.0; 2]),
         })
     }
@@ -240,9 +243,12 @@ impl SceneModelsSubsystem {
         self.store.retry_after()
     }
 
-    /// The files being read.
+    /// The files of the models the last frame showed whose mesh has not
+    /// finished loading: being read, or waiting to be read again after a
+    /// failure (the Swift `pendingSceneModelMeshes`, the files asked for
+    /// less the meshes in).
     pub fn pending(&self) -> usize {
-        self.store.pending()
+        self.pending_meshes
     }
 
     /// The models the last frame drew.
@@ -304,8 +310,13 @@ impl SceneModelsSubsystem {
         let mut contents = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
         self.presentation.advance(context.time_seconds);
         let (presentation, store) = (&self.presentation, &mut self.store);
+        let mut missing = std::collections::HashSet::new();
         for presented in presentation.shown() {
-            let Some(mesh) = store.mesh(presentation.source(presented.entry)) else { continue };
+            let source = presentation.source(presented.entry);
+            let Some(mesh) = store.mesh(source) else {
+                missing.insert(source);
+                continue;
+            };
             let anchor: Anchor = math::anchor(&constants.resolve(&presented.basis), &presented.placed, &mesh.bounds);
             if !anchor.is_visible {
                 continue;
@@ -333,6 +344,7 @@ impl SceneModelsSubsystem {
             self.items.push(Item { mesh, first_record, cuts_into_ground: presented.cuts_into_ground });
         }
         store.end_frame();
+        self.pending_meshes = missing.len();
         self.hit_frame = (view.camera.projection_view, view.camera.eye, [f64::from(context.draw_width), f64::from(context.draw_height)]);
         let mut casters = self.casters.lock().expect("the models' casters");
         for window in 0..2 {

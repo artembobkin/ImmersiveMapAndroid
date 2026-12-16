@@ -108,6 +108,17 @@ fun rememberImmersiveMapState(): ImmersiveMapState = remember { ImmersiveMapStat
  * [pendingTerrainTileCount] is the terrain tiles the frame wants that have
  * not arrived: on the relief a tile is placed with its terrain or not at
  * all, so the ground is empty where terrain waits.
+ * [pendingSceneModelMeshCount] is the scene models whose mesh has not
+ * finished loading: the models the app placed itself
+ * ([ImmersiveMapSceneModelsController]). The tiles of a model archive are
+ * counted apart: [modelTileCount] is the archive's tiles the frame wants,
+ * those under the map tiles in view at the level of detail the frame
+ * shows (zero on a map without an archive, on the globe and below the
+ * zoom the models appear at), and [pendingModelTileCount] those of them
+ * not loaded yet. The buildings their models stand in for are drawn until
+ * they are, so the frame has no hole there, but the city is not yet the
+ * one the archive holds. [pendingLayerMeshCount] is the app's layers
+ * whose mesh is not built yet.
  */
 data class ImmersiveMapRenderedFrame(
     /** Counts the frames drawn since the map's view was made. */
@@ -117,9 +128,20 @@ data class ImmersiveMapRenderedFrame(
     val visibleTileCount: Int,
     val pendingTileCount: Int,
     val pendingTerrainTileCount: Int = 0,
+    val pendingSceneModelMeshCount: Int = 0,
+    val modelTileCount: Int = 0,
+    val pendingModelTileCount: Int = 0,
+    val pendingLayerMeshCount: Int = 0,
 ) {
-    /** Whether anything the frame wants is still on its way, map tiles or terrain. A frame with no tiles yet is not a drawn map either: check [visibleTileCount] too. */
-    val hasPendingWork: Boolean get() = pendingTileCount > 0 || pendingTerrainTileCount > 0
+    /**
+     * Whether anything the frame wants is still on its way: map tiles,
+     * terrain, scene model meshes, model tiles or layer meshes. A frame
+     * with no tiles yet is not a drawn map either: check [visibleTileCount] too.
+     */
+    val hasPendingWork: Boolean
+        get() = pendingTileCount > 0 || pendingTerrainTileCount > 0 ||
+            pendingSceneModelMeshCount > 0 || pendingModelTileCount > 0 ||
+            pendingLayerMeshCount > 0
 }
 
 /**

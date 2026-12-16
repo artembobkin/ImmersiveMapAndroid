@@ -12,6 +12,7 @@ pub mod archive;
 pub mod buildings;
 pub mod cache;
 pub mod gpu;
+pub mod hidden_buildings;
 pub mod loader;
 pub mod pipelines;
 pub mod raster;

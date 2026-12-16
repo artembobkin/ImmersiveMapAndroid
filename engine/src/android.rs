@@ -1312,12 +1312,32 @@ impl ImmersiveMapEngine {
         self.engine().scene_model_at(x, y).map(|hit| EngineSceneModelHit { id: hit.id, latitude: hit.coordinate[0], longitude: hit.coordinate[1] })
     }
 
-    /// The files of the app's models being read, and the model archive's
+    /// The app's models whose mesh is not in, and the model archive's
     /// tiles the last frame wanted that are not in yet: what a still of
     /// the map waits for beside its tiles.
     pub fn pending_model_count(&self) -> u32 {
         let engine = self.engine();
         (engine.pending_scene_models() + engine.pending_model_tiles()) as u32
+    }
+
+    /// The files of the app's models the last frame showed whose mesh has
+    /// not finished loading (the Swift `pendingSceneModelMeshCount`): the
+    /// model archive's tiles are counted apart.
+    pub fn pending_scene_model_mesh_count(&self) -> u32 {
+        self.engine().pending_scene_models() as u32
+    }
+
+    /// The model archive's tiles the last frame wanted: those under the
+    /// map tiles in view, at the level of detail it shows. Zero without an
+    /// archive, on the globe and below the zoom the models appear at.
+    pub fn model_tile_count(&self) -> u32 {
+        self.engine().wanted_model_tiles() as u32
+    }
+
+    /// Those of `model_tile_count` that are not loaded yet: the buildings
+    /// their models stand in for are drawn until they are.
+    pub fn pending_model_tile_count(&self) -> u32 {
+        self.engine().pending_model_tiles() as u32
     }
 
     /// Lets go of the models and the model tiles the last frame did not draw: the system is short of memory.

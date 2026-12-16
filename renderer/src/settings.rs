@@ -440,7 +440,11 @@ impl PinShape {
     }
 }
 
-/// The file's `pins` (`PinSettings`). Sizes are device pixels.
+/// The file's `pins` (`PinSettings`). Sizes on the screen are the pixels
+/// of the reference display, two pixels a point (Swift's
+/// `ScreenScale.reference`): the pins grow and shrink with the map's pixels
+/// per point (`PinsSubsystem`), as the labels do. The atlas's sizes are
+/// texels.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PinSettings {

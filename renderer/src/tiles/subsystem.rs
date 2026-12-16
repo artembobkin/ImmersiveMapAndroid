@@ -70,6 +70,7 @@ use tile_loading::retry::TileRetryController;
 use tile_parse::unification::{GroundStyleRun, RUN_ALPHA_OPAQUE, RUN_FLATTENED, RUN_LINES_CLASS};
 
 use super::buildings::{self, BuildingLayouts, BuildingSource, ExtrusionRise};
+use super::hidden_buildings::{HiddenBuildingIndexBuffers, HiddenIndices, SharedReplacedBuildings};
 use super::trees::{self, TreeModelMesh};
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use super::pipelines::SphereTileClass;
@@ -502,6 +503,12 @@ pub struct FlatTilesSubsystem {
     shared_standing_group: SharedGroup,
     /// What casts beside the buildings (`OtherCasters`).
     other_casters: Vec<SharedCasters>,
+    /// The buildings the models drawn this frame stand in for, written by the model tiles.
+    replaced_buildings: SharedReplacedBuildings,
+    /// The tiles' indices without them, kept while their tiles live.
+    hidden_buildings: HiddenBuildingIndexBuffers,
+    /// What each tile whose buildings stand this frame draws them from.
+    building_indices: HashMap<TileKey, HiddenIndices>,
     building_fog_buffer: Buffer,
     empty_lifts: Group,
     extrusion: ExtrusionSettings,
@@ -692,6 +699,12 @@ impl FlatTilesSubsystem {
         (self.standing_layout.clone(), self.shared_standing_group.clone())
     }
 
+    /// Where the model tiles name the buildings their drawn models stand
+    /// in for: the frame's buildings leave those out (`hidden_buildings`).
+    pub fn replaced_buildings(&self) -> SharedReplacedBuildings {
+        self.replaced_buildings.clone()
+    }
+
     /// Takes what casts beside the buildings into account: a frame has
     /// shadows when it casts, and a window's map is drawn again when it changes.
     pub fn share_casters(&mut self) -> SharedCasters {
@@ -874,6 +887,9 @@ impl FlatTilesSubsystem {
             shared_frame_group: Arc::new(Mutex::new(nothing.clone())),
             shared_standing_group: Arc::new(Mutex::new(nothing)),
             other_casters: Vec::new(),
+            replaced_buildings: SharedReplacedBuildings::default(),
+            hidden_buildings: HiddenBuildingIndexBuffers::new(),
+            building_indices: HashMap::new(),
             building_fog_buffer,
             empty_lifts,
             extrusion: settings.scene.extrusion,
@@ -1574,6 +1590,12 @@ impl FlatTilesSubsystem {
     fn record_buildings(&mut self, context: &FrameContext, placements: &[Placement]) {
         self.building_draws.clear();
         self.caster_sources.clear();
+        self.building_indices.clear();
+        // The models updated before the tiles: the buildings they stand in for go from the same frame.
+        let replaced = self.replaced_buildings.lock().expect("the replaced buildings").clone();
+        self.hidden_buildings.update(&replaced);
+        let resident = &self.resident;
+        self.hidden_buildings.retain(|tile, landed| resident.get(&tile).is_some_and(|held| held.landed == landed));
         let is_raised = !self.sphere && context.planning_zoom >= self.extrusion.buildings_minimum_zoom;
         let deepest = self.loader.max_zoom().map_or(buildings::PROVISIONAL_DEEPEST_ZOOM, i32::from);
         let floor = buildings::minimum_draw_zoom(self.extrusion.buildings_minimum_zoom, deepest);
@@ -1602,9 +1624,12 @@ impl FlatTilesSubsystem {
         // On the relief each tile's buildings stand on the terrain its ground rises by.
         let on_terrain = !self.sphere && self.relief.as_ref().is_some_and(TileRelief::is_active);
         for placement in planned {
-            let Some((extruded, landed)) = self.resident.get(&key(placement.tile)).and_then(|resident| Some((resident.gpu.as_ref()?.extruded.as_ref()?, resident.landed))) else {
+            let Some((gpu, extruded, landed)) = self.resident.get(&key(placement.tile)).and_then(|resident| { let gpu = resident.gpu.as_ref()?; Some((gpu, gpu.extruded.as_ref()?, resident.landed)) }) else {
                 continue;
             };
+            // Without the buildings a drawn model stands in for (`hidden_buildings`).
+            let indices = self.hidden_buildings.indices(&self.device, key(placement.tile), landed, &gpu.buffer, extruded);
+            self.building_indices.insert(key(placement.tile), indices);
             // The finest terrain of the tile's placements, as its ground rises by (`relief::displacements`).
             let displacement = placements.iter().filter(|other| on_terrain && other.source == placement.tile && other.place_in.wrap == placement.wrap).filter_map(|other| other.displacement).max_by_key(|terrain| terrain.z);
             let lifts = match (displacement, &mut self.relief) {
@@ -1801,6 +1826,8 @@ impl FlatTilesSubsystem {
                 }
                 draws.push((source.tile, quarters, instance, source.lifts));
                 (source.tile, quarters, source.z_scale.to_bits(), source.lifts.is_some()).hash(&mut contents);
+                // A building a model stands in for casts no more.
+                self.building_indices.get(&source.tile).map(HiddenIndices::name).hash(&mut contents);
             }
             let light = &window.light_projection_view;
             for caster in &self.relief_casters {
@@ -1850,13 +1877,7 @@ impl FlatTilesSubsystem {
                 continue;
             }
             pass.set_vertex_buffer(0, &gpu.buffer, extruded.vertex_offset);
-            pass.set_index_buffer(&gpu.buffer, 0, extruded.index_type);
-            for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), quarters) {
-                let end = end.min(extruded.index_count);
-                if end > start {
-                    pass.draw_indexed(extruded.first_index + start..extruded.first_index + end, 0, instance..instance + 1);
-                }
-            }
+            self.draw_buildings(pass, tile, gpu, extruded, quarters, instance);
         }
         self.encode_relief_casters(pass, window);
     }
@@ -1930,12 +1951,24 @@ impl FlatTilesSubsystem {
             pass.set_group(2, &extruded.styles);
             pass.set_stencil_reference(draw.stencil);
             pass.set_vertex_buffer(0, &gpu.buffer, extruded.vertex_offset);
-            pass.set_index_buffer(&gpu.buffer, 0, extruded.index_type);
-            for (start, end) in buildings::quarter_runs(&extruded.quarter_index_starts, (0, extruded.index_count), draw.quarters) {
-                let end = end.min(extruded.index_count);
-                if end > start {
-                    pass.draw_indexed(extruded.first_index + start..extruded.first_index + end, 0, draw.instance..draw.instance + 1);
-                }
+            self.draw_buildings(pass, draw.tile, gpu, extruded, draw.quarters, draw.instance);
+        }
+    }
+
+    /// A tile's buildings in the quarters of `quarters`, one draw a run of
+    /// them: from its own indices, or from its working buffer without the
+    /// buildings a model stands in for (`hidden_buildings`).
+    fn draw_buildings(&self, pass: &mut Pass<'_>, tile: TileKey, gpu: &GpuTile, extruded: &super::gpu::ExtrudedGeometry, quarters: u8, instance: u32) {
+        let (buffer, first_index, index_count, starts) = match self.building_indices.get(&tile) {
+            None | Some(HiddenIndices::Whole) => (&gpu.buffer, extruded.first_index, extruded.index_count, &extruded.quarter_index_starts),
+            Some(HiddenIndices::Working { buffer, index_count, quarter_starts }) => (buffer, 0, *index_count, quarter_starts),
+            Some(HiddenIndices::Nothing) => return,
+        };
+        pass.set_index_buffer(buffer, 0, extruded.index_type);
+        for (start, end) in buildings::quarter_runs(starts, (0, index_count), quarters) {
+            let end = end.min(index_count);
+            if end > start {
+                pass.draw_indexed(first_index + start..first_index + end, 0, instance..instance + 1);
             }
         }
     }
