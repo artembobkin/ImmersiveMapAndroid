@@ -1,6 +1,6 @@
 [package]
 name = "immersive-map-engine"
-version = "0.1.0"
+version = "0.15.0"
 edition = "2024"
 license = "MIT"
 description = "The ImmersiveMap engine for Android: the renderer (renderer/) behind a binding UniFFI generates for the Kotlin library."
