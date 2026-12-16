@@ -1,12 +1,12 @@
 # Every push to main and every pull request is built, the app kept as an
-# artifact of the run. A tag v* is built the same way and then published as a
+# artifact of the run. A version tag (0.15.0) is built the same way and then published as a
 # GitHub release with the demo app and the library.
 name: CI
 
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["[0-9]+.[0-9]+.[0-9]+"]
   pull_request:
   workflow_dispatch:
 
