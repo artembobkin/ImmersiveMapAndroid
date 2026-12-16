@@ -1048,6 +1048,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
         return try {
             file.read(context)
+        } catch (failure: ArchiveAssetException) {
+            report(failure.message)
+            null
         } catch (failure: IOException) {
             report("The style file could not be opened: ${failure.message}")
             null

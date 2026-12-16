@@ -21,7 +21,7 @@ fn main() {
     }
     let number = |at: usize| args[at].parse::<f64>().unwrap_or_else(|_| panic!("{} is not a number", args[at]));
     let (bearing, pitch) = if args.len() == 7 { (number(4).to_radians(), number(5).to_radians()) } else { (0.0, 0.0) };
-    let archive = if args[0].starts_with("http") { TileArchiveLocation::Url(args[0].clone()) } else { TileArchiveLocation::File(args[0].clone().into()) };
+    let archive = if args[0].starts_with("http") { TileArchiveLocation::Url(args[0].clone()) } else { TileArchiveLocation::File(std::path::PathBuf::from(&args[0]).into()) };
     let (width, height) = (1080, 1920);
     // The day's file, its tiles read from the archive named.
     let settings = MapSettings { tile_source: archive, ..MapSettings::day("en") };

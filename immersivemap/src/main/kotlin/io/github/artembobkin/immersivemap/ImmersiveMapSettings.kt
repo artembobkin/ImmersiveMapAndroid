@@ -88,7 +88,15 @@ class ImmersiveMapSettings private constructor(
      */
     internal fun read(context: Context): ByteArray {
         val bytes = styleFile.read(context)
-        return if (changes.isEmpty()) bytes else styleFileWith(bytes, changes.map { SettingChange(it.key, it.value) })
+        return if (changes.isEmpty()) bytes else styleFileWith(bytes, changes.map { SettingChange(it.key, resolved(it.key, it.value, context)) })
+    }
+
+    /** A change's value as the engine reads it: an archive asset's as the part of the app's package it takes ([ImmersiveMapTileArchive.resolved]). */
+    private fun resolved(path: String, value: String, context: Context): String {
+        if (path != TILE_ARCHIVE_URL && path != MODEL_ARCHIVE_URL || value == NULL) return value
+        val location = JSONArray("[$value]").getString(0)
+        val resolved = ImmersiveMapTileArchive.resolved(location, context)
+        return if (resolved == location) value else resolved.json()
     }
 
     /** These settings with each named setting at its value, a null value's setting left as it is. */
@@ -613,11 +621,30 @@ class ImmersiveMapSettings private constructor(
      * `https://tiles.example.com/planet.pmtiles`. The query string is sent
      * as written, so a key can live in the URL, and [headers] are added to
      * every request, for credentials that travel as headers.
+     *
+     * A `file:` URL or a path reads the archive from the device, which is
+     * how an app ships a map and renders it with no network at all. An
+     * archive among the app's assets is [ImmersiveMapTileArchive.asset].
      */
     fun tileArchive(archiveUrl: String, headers: Map<String, String> = emptyMap()) = changed(
-        "tiles.network.tileArchiveURL" to archiveUrl.json(),
+        TILE_ARCHIVE_URL to archiveUrl.json(),
         "tiles.network.tileRequestHeaders" to JSONObject(headers).toString(),
     )
+
+    /**
+     * The tiles from a PMTiles archive on a host, in a file of the device,
+     * or among the app's assets, read in place from the app's package. An
+     * archive on the device is how an app ships a map and renders it with
+     * no network at all:
+     *
+     *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
+     *         .tileArchive(ImmersiveMapTileArchive.asset("city.pmtiles"))
+     *
+     * [headers] are added to every request of an archive on a host. The map
+     * reads how deep the archive goes from its header, and asks for no
+     * tile deeper. The archive's data credit is stated with [attribution].
+     */
+    fun tileArchive(archive: ImmersiveMapTileArchive, headers: Map<String, String> = emptyMap()) = tileArchive(archive.location, headers)
 
     /**
      * The tiles by address, such as
@@ -625,7 +652,7 @@ class ImmersiveMapSettings private constructor(
      * every request carrying [headers].
      */
     fun tileURLTemplate(template: String, maximumZoom: Int, headers: Map<String, String> = emptyMap()) = changed(
-        "tiles.network.tileArchiveURL" to NULL,
+        TILE_ARCHIVE_URL to NULL,
         "tiles.network.tileURLTemplate" to template.json(),
         "tiles.network.tileURLMaximumZoom" to maximumZoom.json(),
         "tiles.network.tileRequestHeaders" to JSONObject(headers).toString(),
@@ -1163,7 +1190,8 @@ class ImmersiveMapSettings private constructor(
      * moves, kept on disk once loaded, and released from memory when the
      * camera has left them and the budget is passed. [headers] are added
      * to every request, and a `file:` URL or a path reads the archive from
-     * the device.
+     * the device. An archive among the app's assets is
+     * [ImmersiveMapTileArchive.asset].
      *
      * The models show on the flat map, one level of detail at a time by
      * the camera zoom, drawn a little nearer than they stand so a model
@@ -1174,9 +1202,16 @@ class ImmersiveMapSettings private constructor(
      * are written in.
      */
     fun modelArchive(archiveUrl: String?, headers: Map<String, String> = emptyMap()) = changed(
-        "modelArchive.archiveURL" to (archiveUrl?.json() ?: NULL),
+        MODEL_ARCHIVE_URL to (archiveUrl?.json() ?: NULL),
         "modelArchive.requestHeaders" to JSONObject(headers).toString(),
     )
+
+    /**
+     * The models from an archive on a host, in a file of the device, or
+     * among the app's assets, read in place from the app's package, as
+     * [modelArchive] with its URL says.
+     */
+    fun modelArchive(archive: ImmersiveMapTileArchive, headers: Map<String, String> = emptyMap()) = modelArchive(archive.location, headers)
 
     /**
      * How the models of the model archive load and draw. A null is left
@@ -1255,6 +1290,8 @@ class ImmersiveMapSettings private constructor(
     companion object {
         /** The value of a setting the file states as none. */
         private const val NULL = "null"
+        private const val TILE_ARCHIVE_URL = "tiles.network.tileArchiveURL"
+        private const val MODEL_ARCHIVE_URL = "modelArchive.archiveURL"
 
         /** The values of a ground fog, as the file names them. */
         private val MOUNTAIN_FOG_VALUES = listOf(

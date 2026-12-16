@@ -104,6 +104,7 @@ import io.github.artembobkin.immersivemap.ImmersiveMapTourVideoRecorder
 import io.github.artembobkin.immersivemap.ImmersiveMapVideoExportConfiguration
 import io.github.artembobkin.immersivemap.ImmersiveMapVideoExportException
 import java.io.File
+import io.github.artembobkin.immersivemap.ImmersiveMapTileArchive
 import io.github.artembobkin.immersivemap.ImmersiveMapTileGridController
 import io.github.artembobkin.immersivemap.rememberImmersiveMapState
 import kotlin.random.Random
@@ -183,6 +184,8 @@ class MainActivity : ComponentActivity() {
             var tappedShape by remember { mutableStateOf<Long?>(null) }
             // The ground relief on the style file's own terrain, and what the country around the camera reads as.
             var relief by remember { mutableStateOf(false) }
+            // The map's tiles from an archive on the device, from an intent: a file's path, or `asset:` and an asset's name.
+            var archive by remember { mutableStateOf<String?>(null) }
             // When the map last drew, whether that frame still waited for anything (1) and how many tiles it drew. Then the pictures the pins still wait for.
             val settle = remember { longArrayOf(0, 1, 0) }
             var awaitedPictures by remember { mutableIntStateOf(0) }
@@ -191,6 +194,7 @@ class MainActivity : ComponentActivity() {
             // A place, the relief, the debug panel, the night, pins and the spot model from an intent, for scripted runs:
             // adb shell am start -n …/.MainActivity --es camera 35.68,139.76,15,0.4,1.0 --ez relief true --ez debug true
             //   --ez night true --es pins "1,35.66,139.70,https://…;2,…" --es spot 48.857,2.2952,210,160
+            //   --es archive /data/user/0/…/files/city.pmtiles (or asset:city.pmtiles)
             DisposableEffect(Unit) {
                 val take = { intent: Intent ->
                     intent.getStringExtra("camera")?.split(',')?.mapNotNull(String::toDoubleOrNull)?.takeIf { it.size == 5 }?.let { (latitude, longitude, zoom, bearing, pitch) ->
@@ -199,6 +203,7 @@ class MainActivity : ComponentActivity() {
                     if (intent.hasExtra("relief")) relief = intent.getBooleanExtra("relief", false)
                     if (intent.hasExtra("debug")) debug = intent.getBooleanExtra("debug", false)
                     if (intent.hasExtra("night")) night = intent.getBooleanExtra("night", false)
+                    intent.getStringExtra("archive")?.let { archive = it }
                     // Pins with remote pictures (id, latitude, longitude, URL), each downloaded by the app.
                     intent.getStringExtra("pins")?.split(';')?.mapNotNull { it.split(',', limit = 4).takeIf { parts -> parts.size == 4 } }?.let { list ->
                         awaitedPictures = list.size
@@ -245,12 +250,13 @@ class MainActivity : ComponentActivity() {
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF2B1055), Color(0xFFD76D77))))) {
                 // The map is drawn by a style file, the day's or the night's the library ships,
                 // with what the buttons set over it.
-                val settings = remember(debug, night, smooth, clearSpace, fxaa, relief) {
+                val settings = remember(debug, night, smooth, clearSpace, fxaa, relief, archive) {
                     ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).debugPanel(debug).msaa(smooth).fxaa(fxaa).transparentSpace(clearSpace)
                         .groundRelief(isEnabled = relief)
                         // The grid, when it is on, is the tiles of one zoom.
                         .tileGridSettings(zoomRange = 14..14)
                         // The Swift engine's README frames: the buildings risen at once from zoom 14, the names in English, the hosted model archive.
+                        .let { settings -> archive?.let { settings.tileArchive(if (it.startsWith("asset:")) ImmersiveMapTileArchive.asset(it.removePrefix("asset:")) else ImmersiveMapTileArchive.file(File(it))) } ?: settings }
                         .let { if (clean) it.mapTheme { flag("features.buildingExtrusion", true) }.buildingExtrusion(buildingsMinimumZoom = 14.0, riseSeconds = 0.0).labelSettings(language = "en").modelArchive(HOSTED_MODEL_ARCHIVE) else it }
                 }
                 // Composables of the app's own over places of the map: each counts its taps.

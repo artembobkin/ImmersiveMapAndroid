@@ -21,6 +21,7 @@ use crate::engine::{OverviewSettings, OverviewSource, TileArchiveLocation};
 use crate::labels::prepare::LabelBaseSettings;
 use crate::relief::settings::{GroundReliefRepr, GroundReliefSettings};
 use crate::scene::SceneSettings;
+use crate::tiles::archive::ArchiveFile;
 use crate::tiles::loader::{GroundFlatteningSettings, LabelSettings};
 
 /// How a gesture of the host turns into a move of the camera, beyond what
@@ -946,7 +947,8 @@ impl MapSettings {
         });
         let network = repr.tiles.network;
         let tile_source = match network.tile_archive_url {
-            Some(url) => TileArchiveLocation::Url(url),
+            // A file URL reads the archive from disk: an app ships a map and renders it with no network at all.
+            Some(url) => ArchiveFile::of_location(&url).map_or(TileArchiveLocation::Url(url), TileArchiveLocation::File),
             None => TileArchiveLocation::Addresses { template: network.tile_url_template, max_zoom: network.tile_url_maximum_zoom },
         };
         let presentation = repr.presentation;
@@ -1195,6 +1197,19 @@ mod tests {
         assert_eq!(settings.camera.minimum_zoom, MapSettings::day("en").camera.minimum_zoom);
         // No change leaves the file's settings as they were.
         assert!(!MapSettings::from_style_file(&style_file_with(day, &[]).unwrap(), "en").unwrap().smooths_edges());
+    }
+
+    /// A file URL or a path reads the map's archive from disk, and an
+    /// address on a host over the network.
+    #[test]
+    fn a_file_archive_is_read_from_disk() {
+        let day = map_style_file::presets::DAY_FILE;
+        let source = |url: &str| MapSettings::from_style_file(&style_file_with(day, &[change("tiles.network.tileArchiveURL", &serde_json::to_string(url).unwrap())]).unwrap(), "en").unwrap().tile_source;
+        let file = |path: &str, part| TileArchiveLocation::File(ArchiveFile { path: path.into(), part });
+        assert_eq!(source("file:///data/user/0/app/files/city.pmtiles"), file("/data/user/0/app/files/city.pmtiles", None));
+        assert_eq!(source("/data/user/0/app/files/city.pmtiles"), file("/data/user/0/app/files/city.pmtiles", None));
+        assert_eq!(source("file:///data/app/base.apk#offset=4096&length=7000"), file("/data/app/base.apk", Some((4096, 7000))));
+        assert_eq!(source("https://example.com/planet.pmtiles"), TileArchiveLocation::Url("https://example.com/planet.pmtiles".to_owned()));
     }
 
     /// A setting the file does not have and a value it may not hold are refused.

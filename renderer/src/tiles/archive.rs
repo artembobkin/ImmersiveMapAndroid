@@ -144,33 +144,118 @@ impl ByteRanges for HttpRanges {
     }
 }
 
-/// An archive in a file.
+/// An archive on disk: a whole file, or the bytes of one from an offset,
+/// which is how an asset kept uncompressed sits in an Android app's package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveFile {
+    pub path: std::path::PathBuf,
+    /// The archive's offset and length in the file, none for the whole file.
+    pub part: Option<(u64, u64)>,
+}
+
+impl From<std::path::PathBuf> for ArchiveFile {
+    fn from(path: std::path::PathBuf) -> ArchiveFile {
+        ArchiveFile { path, part: None }
+    }
+}
+
+impl ArchiveFile {
+    /// The file an archive's location names, as the Swift engine reads a
+    /// file URL from disk: a `file:` URL or an absolute path, and none for
+    /// an address on a host. A file URL's fragment `offset=N&length=M`
+    /// names the part of the file the archive takes, which is how the
+    /// library names an asset of the app's package.
+    pub fn of_location(location: &str) -> Option<ArchiveFile> {
+        if location.starts_with('/') {
+            return Some(ArchiveFile { path: location.into(), part: None });
+        }
+        let rest = location.strip_prefix("file:")?;
+        let (rest, fragment) = rest.split_once('#').map_or((rest, None), |(rest, fragment)| (rest, Some(fragment)));
+        let path = match rest.strip_prefix("//") {
+            // The host of a file URL is empty or the device itself.
+            Some(authority) => authority.strip_prefix("localhost").unwrap_or(authority),
+            None => rest,
+        };
+        if !path.starts_with('/') {
+            return None;
+        }
+        let part = fragment.and_then(|fragment| {
+            let mut offset = None;
+            let mut length = None;
+            for pair in fragment.split('&') {
+                match pair.split_once('=') {
+                    Some(("offset", value)) => offset = value.parse::<u64>().ok(),
+                    Some(("length", value)) => length = value.parse::<u64>().ok(),
+                    _ => {}
+                }
+            }
+            Some((offset?, length?))
+        });
+        Some(ArchiveFile { path: percent_decoded(path).into(), part })
+    }
+}
+
+/// A URL's path with its `%XX` escapes as the bytes they stand for.
+fn percent_decoded(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escaped = (bytes[index] == b'%').then(|| path.get(index + 1..index + 3)).flatten().and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        match escaped {
+            Some(byte) => {
+                out.push(byte);
+                index += 3;
+            }
+            None => {
+                out.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// An archive in a file, or in a part of one.
 pub struct FileRanges {
-    path: std::path::PathBuf,
+    file: ArchiveFile,
 }
 
 impl FileRanges {
     pub fn new(path: impl Into<std::path::PathBuf>) -> FileRanges {
-        FileRanges { path: path.into() }
+        FileRanges { file: ArchiveFile::from(path.into()) }
+    }
+
+    pub fn of(file: ArchiveFile) -> FileRanges {
+        FileRanges { file }
     }
 }
 
 impl ByteRanges for FileRanges {
     fn read(&self, offset: u64, length: u64) -> Result<Vec<u8>, ArchiveError> {
         use std::io::{Seek, SeekFrom};
-        let mut file = std::fs::File::open(&self.path).map_err(|error| ArchiveError::Unreachable(format!("{}: {error}", self.path.display())))?;
-        file.seek(SeekFrom::Start(offset)).map_err(|error| ArchiveError::Unreachable(error.to_string()))?;
+        let path = &self.file.path;
+        // A file that cannot be opened is worth another try, as an archive out of reach is; one that cannot be read is not (the Swift `makeFileFetcher`).
+        let mut file = std::fs::File::open(path).map_err(|error| ArchiveError::Unreachable(format!("{}: {error}", path.display())))?;
+        let (start, length) = match self.file.part {
+            Some((start, size)) => (start.saturating_add(offset), length.min(size.saturating_sub(offset))),
+            None => (offset, length),
+        };
+        file.seek(SeekFrom::Start(start)).map_err(|error| ArchiveError::Unreadable(format!("{}: {error}", path.display())))?;
         let mut bytes = Vec::with_capacity(length as usize);
-        file.take(length).read_to_end(&mut bytes).map_err(|error| ArchiveError::Unreachable(error.to_string()))?;
+        file.take(length).read_to_end(&mut bytes).map_err(|error| ArchiveError::Unreadable(format!("{}: {error}", path.display())))?;
         Ok(bytes)
     }
 
     fn identity(&self) -> String {
-        self.path.display().to_string()
+        match self.file.part {
+            Some((offset, length)) => format!("{}#offset={offset}&length={length}", self.file.path.display()),
+            None => self.file.path.display().to_string(),
+        }
     }
 
     fn version(&self) -> String {
-        let modified = std::fs::metadata(&self.path).and_then(|metadata| metadata.modified()).ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs());
+        let modified = std::fs::metadata(&self.file.path).and_then(|metadata| metadata.modified()).ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |since| since.as_secs());
         modified.to_string()
     }
 }
@@ -334,3 +419,54 @@ impl Archive {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_location_names_a_file_by_its_url_or_its_path() {
+        let whole = |path: &str| Some(ArchiveFile { path: path.into(), part: None });
+        assert_eq!(ArchiveFile::of_location("file:///sdcard/city.pmtiles"), whole("/sdcard/city.pmtiles"));
+        assert_eq!(ArchiveFile::of_location("file://localhost/sdcard/city.pmtiles"), whole("/sdcard/city.pmtiles"));
+        assert_eq!(ArchiveFile::of_location("file:/sdcard/my%20city.pmtiles"), whole("/sdcard/my city.pmtiles"));
+        assert_eq!(ArchiveFile::of_location("/sdcard/city.pmtiles"), whole("/sdcard/city.pmtiles"));
+        assert_eq!(ArchiveFile::of_location("file:///data/app/base.apk#offset=12&length=34"), Some(ArchiveFile { path: "/data/app/base.apk".into(), part: Some((12, 34)) }));
+        assert_eq!(ArchiveFile::of_location("https://example.com/planet.pmtiles"), None);
+        assert_eq!(ArchiveFile::of_location("file://server/city.pmtiles"), None);
+        assert_eq!(ArchiveFile::of_location("city.pmtiles"), None);
+    }
+
+    /// The fixtures' archive, none where they are not (CI).
+    fn fixture() -> Option<std::path::PathBuf> {
+        let root = std::env::var_os("FIXTURES").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ImmersiveMapWeb/fixtures"));
+        let path = root.join("fixtures.pmtiles");
+        if !path.is_file() {
+            eprintln!("no fixtures at {}, the file archive test is skipped", path.display());
+            return None;
+        }
+        Some(path)
+    }
+
+    /// The tiles of an archive on disk, read by its file URL, and the same
+    /// tiles of the archive laid into a larger file at an offset, as an
+    /// uncompressed asset lies in an app's package.
+    #[test]
+    fn a_file_archive_reads_its_tiles_whole_or_from_a_part_of_a_file() {
+        let Some(path) = fixture() else { return };
+        let location = format!("file://{}", path.display());
+        let whole = Archive::new(Box::new(FileRanges::of(ArchiveFile::of_location(&location).expect("a file URL"))));
+        let tile = whole.tile(2, 2, 1).expect("readable").expect("the fixture tile");
+        assert!(!tile.is_empty());
+
+        let archive = std::fs::read(&path).expect("the fixture");
+        let package = std::env::temp_dir().join(format!("immersivemap-archive-part-{}.bin", std::process::id()));
+        let padding = vec![0x5a_u8; 4099];
+        std::fs::write(&package, [padding.as_slice(), archive.as_slice(), padding.as_slice()].concat()).expect("written");
+        let asset = format!("file://{}#offset={}&length={}", package.display(), padding.len(), archive.len());
+        let part = Archive::new(Box::new(FileRanges::of(ArchiveFile::of_location(&asset).expect("a file URL with a part"))));
+        let read = part.tile(2, 2, 1);
+        let _ = std::fs::remove_file(&package);
+        assert_eq!(read.expect("readable").expect("the fixture tile"), tile);
+    }
+}

@@ -36,7 +36,7 @@ fn settings_of(file: fn(&str) -> MapSettings) -> MapSettings {
     let archive = fixture_archive().unwrap_or_else(|| PathBuf::from("no-archive.pmtiles"));
     // With SMOOTH set every test draws its world in samples.
     let multisample_count = if std::env::var_os("SMOOTH").is_some() { 4 } else { 1 };
-    let mut settings = MapSettings { tile_source: TileArchiveLocation::File(archive), multisample_count, ..file("en") };
+    let mut settings = MapSettings { tile_source: TileArchiveLocation::File(archive.into()), multisample_count, ..file("en") };
     // The shipped files name the hosted archive of models: the tests draw without the network.
     settings.model_archive.archive_url = None;
     settings
@@ -1950,7 +1950,7 @@ fn frames_until_idle(engine: &mut MapEngine) {
 #[test]
 fn a_tile_that_failed_is_asked_for_again_when_its_pause_ends_or_the_network_returns() {
     // An archive that cannot be reached: every tile fails as it does offline.
-    let settings = MapSettings { tile_source: TileArchiveLocation::File(PathBuf::from("no-archive.pmtiles")), ..shipped_day() };
+    let settings = MapSettings { tile_source: TileArchiveLocation::File(PathBuf::from("no-archive.pmtiles").into()), ..shipped_day() };
     let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else {
         return;
     };

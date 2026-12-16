@@ -75,7 +75,7 @@ use crate::layers::source::{LayerSourceData, LayerSourceError};
 use crate::tile_grid::TileGridSubsystem;
 use map_style::style::{Attribution, AttributionCredit, BaseColors};
 
-use crate::tiles::archive::{Archive, FileRanges, HttpRanges, MemoryRanges};
+use crate::tiles::archive::{Archive, ArchiveFile, FileRanges, HttpRanges, MemoryRanges};
 use crate::tiles::cache::DiskCache;
 use crate::tiles::loader::{LabelSettings, ParseSettings, TileLoader};
 use map_style::style::default::ProtomapsBasemapMapStyle;
@@ -101,8 +101,9 @@ pub enum TileArchiveLocation {
     Addresses { template: String, max_zoom: u8 },
     /// A PMTiles archive over HTTP range requests.
     Url(String),
-    /// A PMTiles archive on disk.
-    File(std::path::PathBuf),
+    /// A PMTiles archive on disk, which is how an app ships a map and
+    /// renders it with no network at all: a file, or an asset of its package.
+    File(ArchiveFile),
 }
 
 /// Where the overview's tiles come from (the Swift
@@ -246,8 +247,8 @@ impl TileSettings {
         let ranges: Box<dyn crate::tiles::archive::ByteRanges> = match &overview.source {
             OverviewSource::BuiltIn => Box::new(MemoryRanges::new("overview", self.overview_archive.clone()?)),
             OverviewSource::Asset { name, bytes } => Box::new(MemoryRanges::new(name.clone(), bytes.clone())),
-            OverviewSource::Url(url) => match url.strip_prefix("file://").or_else(|| url.starts_with('/').then_some(url.as_str())) {
-                Some(path) => Box::new(FileRanges::new(path)),
+            OverviewSource::Url(url) => match ArchiveFile::of_location(url) {
+                Some(file) => Box::new(FileRanges::of(file)),
                 // The tiles' own headers are their host's, and are not sent to another.
                 None => Box::new(HttpRanges::new(url.clone(), Vec::new())),
             },
@@ -275,7 +276,7 @@ impl TileSettings {
         let source = match &settings.tile_source {
             TileArchiveLocation::Addresses { template, max_zoom } => TileSource::Addresses(TileAddresses::new(template.clone(), *max_zoom, loading.request_headers.clone())),
             TileArchiveLocation::Url(url) => TileSource::Archive(Box::new(Archive::new(Box::new(HttpRanges::new(url.clone(), loading.request_headers.clone()))))),
-            TileArchiveLocation::File(path) => TileSource::Archive(Box::new(Archive::new(Box::new(FileRanges::new(path.clone()))))),
+            TileArchiveLocation::File(file) => TileSource::Archive(Box::new(Archive::new(Box::new(FileRanges::of(file.clone()))))),
         };
         // Named by the source's identity alone: made without the network, read offline.
         let time_to_live = std::time::Duration::try_from_secs_f64(loading.disk_time_to_live).unwrap_or(std::time::Duration::MAX);

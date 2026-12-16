@@ -89,7 +89,7 @@ fn main() {
         eprintln!("usage: measure ARCHIVE NAME:LAT,LON,ZOOM[,PITCH] ...");
         std::process::exit(2);
     }
-    let archive = if args[0].starts_with("http") { TileArchiveLocation::Url(args[0].clone()) } else { TileArchiveLocation::File(args[0].clone().into()) };
+    let archive = if args[0].starts_with("http") { TileArchiveLocation::Url(args[0].clone()) } else { TileArchiveLocation::File(std::path::PathBuf::from(&args[0]).into()) };
     let size = |key: &str, fallback: u32| std::env::var(key).ok().and_then(|value| value.parse().ok()).unwrap_or(fallback);
     let (width, height) = (size("WIDTH", 1080), size("HEIGHT", 1920));
     println!("frame {width}x{height}");

@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use super::planner::Tile;
-use crate::tiles::archive::{Archive, ArchiveError, ByteRanges, FileRanges, Held, HttpRanges};
+use crate::tiles::archive::{Archive, ArchiveError, ArchiveFile, ByteRanges, FileRanges, Held, HttpRanges};
 use crate::tiles::source::TileAddresses;
 
 /// The archive of models the engine's style files name.
@@ -101,14 +101,14 @@ fn version_name(etag: &str) -> String {
 }
 
 impl ModelTileSource {
-    /// The source of the archive at `url`, an address or a file's path,
-    /// keeping up to `quota` bytes of its tiles under `cache_dir`.
+    /// The source of the archive at `url`, an address, or a `file:` URL or
+    /// an absolute path that reads it from disk (`ArchiveFile::of_location`), keeping up to `quota` bytes of its tiles under `cache_dir`.
     pub fn new(url: &str, headers: &[(String, String)], cache_dir: Option<&Path>, quota: u64, clears: bool) -> ModelTileSource {
         let (location, headers_of) = (url.to_owned(), headers.to_vec());
-        let path = url.strip_prefix("file://").or_else(|| (!url.contains("://")).then_some(url)).map(str::to_owned);
+        let file = ArchiveFile::of_location(url);
         let opens = move || {
-            let ranges: Box<dyn ByteRanges> = match &path {
-                Some(path) => Box::new(FileRanges::new(path)),
+            let ranges: Box<dyn ByteRanges> = match &file {
+                Some(file) => Box::new(FileRanges::of(file.clone())),
                 None => Box::new(HttpRanges::new(location.clone(), headers_of.clone())),
             };
             Archive::of_model_tiles(ranges)
