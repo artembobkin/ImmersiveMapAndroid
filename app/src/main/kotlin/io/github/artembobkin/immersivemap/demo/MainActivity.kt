@@ -3,6 +3,27 @@
 
 package io.github.artembobkin.immersivemap.demo
 
+import androidx.core.util.Consumer
+import androidx.compose.runtime.DisposableEffect
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
+import android.graphics.BitmapFactory
+import android.os.SystemClock
+import android.view.ContextThemeWrapper
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.net.URL
+import kotlin.math.roundToInt
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -48,6 +69,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.platform.LocalDensity
 import io.github.artembobkin.immersivemap.GeoCoordinate
 import io.github.artembobkin.immersivemap.ImmersiveMap
 import io.github.artembobkin.immersivemap.ImmersiveMapAnnotationAnchor
@@ -97,6 +120,21 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // The README's pictures (scripts/readme-screenshots.sh): `clean` hides the buttons, the
+        // annotations and the system's bars, `landscape` turns the screen, `aspect` (width over
+        // height) shapes the map in the middle of the screen, and `mapHeightPoints` draws it at the
+        // density that makes its height that many points, as tall as the Swift engine's frames.
+        val clean = intent.getBooleanExtra("clean", false)
+        if (intent.getBooleanExtra("landscape", false)) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        if (clean) WindowCompat.getInsetsController(window, window.decorView).run {
+            systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            hide(WindowInsetsCompat.Type.systemBars())
+        }
+        val aspect = intent.getFloatExtra("aspect", 0f)
+        val mapContext = intent.getFloatExtra("mapHeightPoints", 0f).takeIf { it > 0f }?.let { points ->
+            val shortSide = minOf(resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+            ContextThemeWrapper(this, theme).apply { applyOverrideConfiguration(Configuration().apply { densityDpi = (shortSide / points * 160).roundToInt() }) }
+        }
         setContent {
             val map = rememberImmersiveMapState()
             var tiles by remember { mutableIntStateOf(0) }
@@ -145,6 +183,59 @@ class MainActivity : ComponentActivity() {
             var tappedShape by remember { mutableStateOf<Long?>(null) }
             // The ground relief on the style file's own terrain, and what the country around the camera reads as.
             var relief by remember { mutableStateOf(false) }
+            // When the map last drew, whether that frame still waited for anything (1) and how many tiles it drew. Then the pictures the pins still wait for.
+            val settle = remember { longArrayOf(0, 1, 0) }
+            var awaitedPictures by remember { mutableIntStateOf(0) }
+            var settledLogged by remember { mutableStateOf(false) }
+            var mapBounds by remember { mutableStateOf("") }
+            // A place, the relief, the debug panel, the night, pins and the spot model from an intent, for scripted runs:
+            // adb shell am start -n …/.MainActivity --es camera 35.68,139.76,15,0.4,1.0 --ez relief true --ez debug true
+            //   --ez night true --es pins "1,35.66,139.70,https://…;2,…" --es spot 48.857,2.2952,210,160
+            DisposableEffect(Unit) {
+                val take = { intent: Intent ->
+                    intent.getStringExtra("camera")?.split(',')?.mapNotNull(String::toDoubleOrNull)?.takeIf { it.size == 5 }?.let { (latitude, longitude, zoom, bearing, pitch) ->
+                        camera.jump(ImmersiveMapCameraPosition(latitude, longitude, zoom, bearing.toFloat(), pitch.toFloat()))
+                    }
+                    if (intent.hasExtra("relief")) relief = intent.getBooleanExtra("relief", false)
+                    if (intent.hasExtra("debug")) debug = intent.getBooleanExtra("debug", false)
+                    if (intent.hasExtra("night")) night = intent.getBooleanExtra("night", false)
+                    // Pins with remote pictures (id, latitude, longitude, URL), each downloaded by the app.
+                    intent.getStringExtra("pins")?.split(';')?.mapNotNull { it.split(',', limit = 4).takeIf { parts -> parts.size == 4 } }?.let { list ->
+                        awaitedPictures = list.size
+                        list.forEach { (id, latitude, longitude, url) ->
+                            scope.launch {
+                                val picture = withContext(Dispatchers.IO) { runCatching { URL(url).openStream().use(BitmapFactory::decodeStream) }.getOrNull() }
+                                if (picture == null) Log.w("ImmersiveMapDemo", "no pin picture from $url")
+                                pins.add(ImmersiveMapPin(id.toLong(), GeoCoordinate(latitude.toDouble(), longitude.toDouble()), picture ?: numberPicture(id.toInt())))
+                                awaitedPictures -= 1
+                            }
+                        }
+                    }
+                    // The spot model of the app's assets (latitude, longitude, heading in degrees, the diameter it is fitted to in metres).
+                    intent.getStringExtra("spot")?.split(',')?.mapNotNull(String::toDoubleOrNull)?.takeIf { it.size == 4 }?.let { (latitude, longitude, heading, diameter) ->
+                        models.set(listOf(ImmersiveMapSceneModel(9001, ImmersiveMapSceneModel.Source.asset("models/spot.obj"), GeoCoordinate(latitude, longitude), headingDegrees = heading, fitDiameterMeters = diameter)))
+                    }
+                    settle[1] = 1
+                    settledLogged = false
+                }
+                take(intent)
+                val listener = Consumer<Intent> { take(it) }
+                addOnNewIntentListener(listener)
+                onDispose { removeOnNewIntentListener(listener) }
+            }
+            // One line once the view is settled: tiles drawn, nothing on its way in the last frame (tiles, terrain, model
+            // meshes, model tiles, layer meshes), every pin's picture in, and a short quiet after it. The frame says nothing
+            // of the fades and the rises, but the map draws while one runs: the quiet is their end.
+            LaunchedEffect(Unit) {
+                while (true) {
+                    delay(100)
+                    val now = SystemClock.uptimeMillis()
+                    if (!settledLogged && awaitedPictures == 0 && settle[2] > 0 && settle[1] == 0L && now - settle[0] > 500) {
+                        settledLogged = true
+                        Log.i("ImmersiveMapDemo", "settled $mapBounds")
+                    }
+                }
+            }
             var surroundings by remember { mutableStateOf<ImmersiveMapTerrainSurroundings?>(null) }
             selection.onMapBackgroundTap = { x, y ->
                 val coordinate = camera.coordinateAt(x, y)
@@ -159,6 +250,8 @@ class MainActivity : ComponentActivity() {
                         .groundRelief(isEnabled = relief)
                         // The grid, when it is on, is the tiles of one zoom.
                         .tileGridSettings(zoomRange = 14..14)
+                        // The Swift engine's README frames: the buildings risen at once from zoom 14, the names in English, the hosted model archive.
+                        .let { if (clean) it.mapTheme { flag("features.buildingExtrusion", true) }.buildingExtrusion(buildingsMinimumZoom = 14.0, riseSeconds = 0.0).labelSettings(language = "en").modelArchive(HOSTED_MODEL_ARCHIVE) else it }
                 }
                 // Composables of the app's own over places of the map: each counts its taps.
                 val annotations = remember {
@@ -174,8 +267,20 @@ class MainActivity : ComponentActivity() {
                 }
                 // A tap on a pin selects it, and one on the bare map lets it go and, with the pins on, drops a pin there.
                 // Off the screen and back: the map that left is taken over warm (`viewReuse`).
-                if (mounted) ImmersiveMap(settings, Modifier.fillMaxSize(), map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, layers = layers, onLayerTap = { tappedShape = it.shapeId }, sceneModels = models, onSceneModelTap = { tap -> models.setOrientation(tap.model.id, headingDegrees = tap.model.headingDegrees + 90.0) }, onTerrainSurroundingsChange = { surroundings = it }, onFrameRendered = { tiles = it.visibleTileCount; pending = it.pendingTileCount })
-                Row(
+                val mapModifier = (if (aspect > 0f) Modifier.align(Alignment.Center).fillMaxHeight().aspectRatio(aspect) else Modifier.fillMaxSize())
+                    .onGloballyPositioned { it.boundsInWindow().run { mapBounds = "${left.roundToInt()} ${top.roundToInt()} ${width.roundToInt()} ${height.roundToInt()}" } }
+                // The map's density, its badge's included, is the one the intent asked for.
+                if (mounted) CompositionLocalProvider(LocalContext provides (mapContext ?: context), LocalDensity provides (mapContext?.let(::Density) ?: LocalDensity.current)) {
+                    ImmersiveMap(settings, mapModifier, map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations.takeUnless { clean }, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, layers = layers, onLayerTap = { tappedShape = it.shapeId }, sceneModels = models, onSceneModelTap = { tap -> models.setOrientation(tap.model.id, headingDegrees = tap.model.headingDegrees + 90.0) }, onTerrainSurroundingsChange = { surroundings = it }, onFrameRendered = {
+                        tiles = it.visibleTileCount
+                        pending = it.pendingTileCount
+                        val now = SystemClock.uptimeMillis()
+                        settle[0] = now
+                        settle[2] = it.visibleTileCount.toLong()
+                        settle[1] = if (it.hasPendingWork || it.visibleTileCount == 0) 1 else 0
+                    })
+                }
+                if (!clean) Row(
                     Modifier
                         .align(Alignment.BottomCenter)
                         .safeDrawingPadding()
@@ -316,6 +421,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
+/** The hosted archive of building models, which the README's frames of the Swift engine read. */
+private const val HOSTED_MODEL_ARCHIVE = "https://tiles.immersivemap.dev/models.pmtiles"
 
 /**
  * Data of the app's own to try the layers with: a zone over the middle of
