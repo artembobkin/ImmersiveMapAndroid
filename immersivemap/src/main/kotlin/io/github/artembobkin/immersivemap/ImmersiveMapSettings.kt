@@ -259,10 +259,10 @@ class ImmersiveMapSettings private constructor(
     /**
      * The drag zones in the bottom corners of the map that let one thumb
      * drive the camera: a vertical drag in the leading corner tilts it,
-     * and one in the trailing corner zooms. Both are on in the engine's
-     * style files. A zone takes the drags that would pan the map there,
-     * and nothing on screen marks it: turn one off where the corner
-     * belongs to the app's own controls.
+     * and one in the trailing corner zooms. Both are off in the engine's
+     * style files: a zone takes the drags that would pan the map there,
+     * and nothing on screen marks it. Turn them on (`cameraControlZones()`)
+     * to drive a map on a phone with one hand.
      */
     fun cameraControlZones(pitch: Boolean = true, zoom: Boolean = true) = changed(
         "camera.controlZones.isPitchZoneEnabled" to pitch.json(),

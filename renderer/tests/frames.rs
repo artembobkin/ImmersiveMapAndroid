@@ -194,7 +194,11 @@ fn settled(engine: &mut MapEngine, mut now: f64) -> f64 {
 
 #[test]
 fn a_zoomed_out_globe_is_pulled_upright() {
-    let Some(mut engine) = engine() else { return };
+    // The day's file has no pull: the test sets one over zooms 3 to 6.
+    let pull = [("camera.globeUprightPull".to_owned(), r#"{"zoomRange":{"lowerBound":3,"upperBound":6},"halfLife":0.2}"#.to_owned())];
+    let file = map_renderer::settings::style_file_with(map_renderer::settings::DAY_FILE, &pull).expect("a file");
+    let pulled = MapSettings::from_style_file(&file, "en").expect("settings");
+    let Some(mut engine) = engine_drawing(&tile_settings(), &MapSettings { tile_source: day().tile_source, multisample_count: day().multisample_count, ..pulled }) else { return };
     // Above the pull's zooms the camera rests as it was put.
     engine.set_camera_position(40.0, 10.0, 7.0, 1.0, 0.8).expect("a position");
     assert!(!engine.advance_animations(0.0));
