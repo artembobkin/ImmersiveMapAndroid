@@ -1541,7 +1541,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         override fun onScroll(first: MotionEvent?, current: MotionEvent, distanceX: Float, distanceY: Float): Boolean {
             scrolledSinceDown = true
             // Two fingers that may be tilting, or are, don't also pan the map.
-            if (current.pointerCount >= 2 && tiltPhase != null && tiltPhase != TiltPhase.REJECTED) return true
+            val twoFingerMode = twoFingers?.mode
+            if (current.pointerCount >= 2 && twoFingerMode != null && twoFingerMode != TwoFingerGestureArbiter.Mode.ZOOM_ROTATE) return true
             // The distances are from the current event back to the last: the finger's move is their negative.
             val (deltaX, deltaY) = -distanceX / density.toDouble() to -distanceY / density.toDouble()
             // One thumb that came down in a corner zone drives the camera there, and pans nothing.
@@ -1565,9 +1566,18 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     private val pinch = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
         override fun onScale(detector: ScaleGestureDetector): Boolean {
-            val scale = detector.scaleFactor.toDouble()
-            val (focusX, focusY) = detector.focusX / density.toDouble() to detector.focusY / density.toDouble()
-            command { it.zoomAbout(scale, focusX, focusY) }
+            when (twoFingers?.mode) {
+                // Held: the spread so far is applied if the touch turns out a pinch.
+                TwoFingerGestureArbiter.Mode.UNDECIDED -> heldScale *= detector.scaleFactor.toDouble()
+                // A tilt never zooms.
+                TwoFingerGestureArbiter.Mode.TILT -> heldScale = 1.0
+                else -> {
+                    val scale = detector.scaleFactor.toDouble() * heldScale
+                    heldScale = 1.0
+                    val (focusX, focusY) = detector.focusX / density.toDouble() to detector.focusY / density.toDouble()
+                    command { it.zoomAbout(scale, focusX, focusY) }
+                }
+            }
             return true
         }
     })
@@ -1667,7 +1677,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /**
      * Two fingers turning about each other turn the map with them, once they
      * have turned [ROTATION_SLOP] together, as on the web: a pinch's wobble
-     * doesn't turn the map.
+     * doesn't turn the map. Not while the touch is a tilt or undecided
+     * ([TwoFingerGestureArbiter]).
      */
     private fun turn(event: MotionEvent) {
         if (event.pointerCount < 2 || event.actionMasked == MotionEvent.ACTION_POINTER_UP) {
@@ -1683,7 +1694,13 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             // positive delta, and a growing bearing turns the map clockwise on
             // screen (the core's RenderCamera::pose): the map turns with them.
             val pending = pendingTurn
-            if (pending == null) {
+            val mode = twoFingers?.mode
+            if (mode == TwoFingerGestureArbiter.Mode.TILT) {
+                // A tilt never turns.
+            } else if (mode == TwoFingerGestureArbiter.Mode.UNDECIDED) {
+                // Held: the turn so far is applied if the touch turns out a turn.
+                pendingTurn = (pending ?: 0.0) + delta
+            } else if (pending == null) {
                 if (delta != 0.0) command { it.rotateByGesture(delta) }
             } else if (abs(pending + delta) >= ROTATION_SLOP) {
                 pendingTurn = null
@@ -1696,14 +1713,20 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     }
 
     /**
-     * Where a two-finger drag stands as a tilt: undecided until the fingers
-     * have moved together far enough to tell, then tilting, or rejected and
-     * left to the pinch and the turn until the fingers lift. Null with other
-     * than two fingers down.
+     * Which one meaning the two fingers on the map have: zoom and rotation,
+     * or tilt, never both. Null until two fingers are down, and kept once
+     * settled until the last finger lifts.
      */
-    private enum class TiltPhase { UNDECIDED, TILTING, REJECTED }
+    private var twoFingers: TwoFingerGestureArbiter? = null
 
-    private var tiltPhase: TiltPhase? = null
+    /** The pinch's scale held while the touch is undecided. */
+    private var heldScale = 1.0
+
+    /** Whether a finger lifted while the touch tilted: the tilt is over until all the fingers are up. */
+    private var tiltSpent = false
+
+    /** Whether [tiltLastX] and [tiltLastY] hold the two fingers' midpoint at the last event. */
+    private var tiltTracking = false
 
     /** The two fingers' midpoint at the last event, in points. */
     private var tiltLastX = 0.0
@@ -1714,27 +1737,41 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     private var tiltTranslationY = 0.0
 
     /**
-     * Two fingers side by side dragged up or down tilt the camera, down
-     * tilting further, as on the other ports (the web's
-     * `TwoFingerTiltGestureMath`). Fingers stacked closer to vertically than
-     * horizontally are a pinch or a turn and never tilt. The drag commits once
-     * the fingers have moved [TILT_ACTIVATION_DISTANCE] together: mostly
-     * vertically it tilts, with the movement so far, otherwise it never does.
+     * Settles what two fingers mean ([TwoFingerGestureArbiter]), and tilts
+     * the camera while they are a tilt: two fingers side by side dragged up
+     * or down, down tilting further, as on the other ports. The movement
+     * held while the touch was undecided is applied when it turns out a tilt.
      */
     private fun tilt(event: MotionEvent) {
-        if (event.pointerCount != 2 || event.actionMasked == MotionEvent.ACTION_POINTER_UP ||
-            event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL
-        ) {
-            tiltPhase = null
+        if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            twoFingers = null
+            tiltSpent = false
+            tiltTracking = false
+            return
+        }
+        if (event.pointerCount != 2 || event.actionMasked == MotionEvent.ACTION_POINTER_UP) {
+            // A touch not yet settled starts again with the next two fingers.
+            when (twoFingers?.mode) {
+                TwoFingerGestureArbiter.Mode.UNDECIDED -> twoFingers = null
+                TwoFingerGestureArbiter.Mode.TILT -> tiltSpent = true
+                else -> Unit
+            }
+            tiltTracking = false
             return
         }
         val points = density.toDouble()
-        val x = (event.getX(0) + event.getX(1)) / 2 / points
-        val y = (event.getY(0) + event.getY(1)) / 2 / points
-        val phase = tiltPhase
-        if (phase == null) {
-            val sideBySide = abs(event.getY(1) - event.getY(0)) <= abs(event.getX(1) - event.getX(0))
-            tiltPhase = if (sideBySide) TiltPhase.UNDECIDED else TiltPhase.REJECTED
+        val (firstX, firstY) = event.getX(0) / points to event.getY(0) / points
+        val (secondX, secondY) = event.getX(1) / points to event.getY(1) / points
+        val x = (firstX + secondX) / 2
+        val y = (firstY + secondY) / 2
+        val arbiter = twoFingers
+        if (arbiter == null) {
+            twoFingers = TwoFingerGestureArbiter(firstX, firstY, secondX, secondY)
+            heldScale = 1.0
+            pendingTurn = 0.0
+        }
+        if (arbiter == null || !tiltTracking) {
+            tiltTracking = true
             tiltLastX = x
             tiltLastY = y
             tiltTranslationX = 0.0
@@ -1745,20 +1782,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         tiltTranslationY += y - tiltLastY
         tiltLastX = x
         tiltLastY = y
-        when (phase) {
-            TiltPhase.UNDECIDED -> {
-                if (abs(tiltTranslationX) + abs(tiltTranslationY) >= TILT_ACTIVATION_DISTANCE) {
-                    if (abs(tiltTranslationY) > abs(tiltTranslationX)) {
-                        tiltPhase = TiltPhase.TILTING
-                        applyTilt()
-                    } else {
-                        tiltPhase = TiltPhase.REJECTED
-                    }
-                }
-            }
-            TiltPhase.TILTING -> applyTilt()
-            TiltPhase.REJECTED -> Unit
-        }
+        arbiter.observe(firstX, firstY, secondX, secondY)
+        if (arbiter.mode == TwoFingerGestureArbiter.Mode.TILT && !tiltSpent) applyTilt()
     }
 
     private fun applyTilt() {
@@ -1775,9 +1800,6 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         const val PITCH_ZONE_HEIGHT = 188.0
         const val ZOOM_ZONE_WIDTH = 132.0
         const val ZOOM_ZONE_HEIGHT = 240.0
-
-        /** How far the fingers move together before a two-finger drag is or isn't a tilt, in points. */
-        const val TILT_ACTIVATION_DISTANCE = 8.0
 
         /** How far two fingers turn together before the map turns with them, radians. */
         const val ROTATION_SLOP = 0.06
