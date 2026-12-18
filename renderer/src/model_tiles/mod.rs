@@ -17,44 +17,63 @@
 //! while the camera crosses from one level of detail to the next is
 //! `planner::plan`'s answer.
 //!
+//! A model hides the map's buildings that name it: the frame's drawn tiles
+//! say the ids of their models (`SharedDrawnModels`), and the buildings'
+//! drawer leaves those out of the same frame (`tiles::hidden_buildings`).
+//! A tile coming up over standing buildings takes their height, so a model
+//! never rises out of the middle of one (`tiles::buildings::SharedStanding`).
+//!
 //! The shader is the core's `model-tile.wgsl`. A tile's textures are ASTC
 //! where the GPU samples it, and decoded as the tile loads elsewhere.
 
 pub mod planner;
-pub mod source;
-pub mod store;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ash::vk;
 use map_camera::SurfaceMode;
 use map_geo::matrix::{self, Mat4};
-use map_style::schema::default::ProtomapsBasemapSchema;
-use map_style::schema::{OsmElement, TileSchema};
-use model_tile::{ModelTileContents, ModelTileElement};
+use model_tile::ModelTileContents;
 
 use planner::{Detail, DetailZooms, Tile, TileState, VisibleTile, WantedTile};
-use source::{ModelTileBytes, ModelTileSource, Outcome};
-use store::{Fetched, Loaded, ModelTileStore};
 
 use crate::frame::{FrameContext, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::scene_models::math::Volume;
 use crate::settings::ModelArchiveSettings;
-use crate::tiles::buildings::{ExtrusionRise, STANDING_DEPTH, STANDING_STENCIL};
-use crate::tiles::hidden_buildings::{ReplacedBuildings, SharedReplacedBuildings};
+use crate::tiles::archive::Archive;
+use crate::tiles::buildings::{ExtrusionRise, STANDING_DEPTH, STANDING_STENCIL, SharedStanding};
 use crate::tiles::pipelines::{globe_shader, stencil};
 use crate::tiles::subsystem::{SharedCasters, SharedGroup};
+use crate::versioned_tiles::source::{TileBytes, VersionedTileSource};
+use crate::versioned_tiles::store::{Fetched, Loaded, VersionedTileStore};
+use crate::versioned_tiles::{Kind, share_ground};
 use crate::vulkan::image::LevelTexels;
 use crate::vulkan::passes::{FramePass, Subpass};
 use crate::vulkan::pipeline::{Color, Cull, VertexBuffer};
 use crate::vulkan::ring::FRAMES;
 use crate::vulkan::shader::Shader;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pass, Pipeline, PipelineDescription, Resource, Sampler, VulkanError};
+
+/// The archive of models the engine's style files name.
+pub const HOSTED_ARCHIVE_URL: &str = "https://tiles.immersivemap.dev/models.pmtiles";
+/// The hosted archive's tiles by address, at zooms 14, 15 and 16, each with an ETag of its own.
+pub const HOSTED_TILE_URL_TEMPLATE: &str = "https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile";
+
+/// The model tiles as they are loaded, at the zooms the levels of detail are baked into (`Detail`).
+pub const KIND: Kind = Kind { name: "model tiles", folder: "immersivemap-model-tiles", layout: "v1", extension: "immt", zooms: &[14, 15, 16], archive: Archive::of_model_tiles, loads: 4 };
+
+/// What to check when the archive does not answer.
+const SOURCE_HINT: &str = "Check that modelArchive names a PMTiles archive of model tiles.";
+
+/// The ids of the models drawn this frame, by which the map's buildings
+/// they stand in for are hidden: written by the model tiles, which update
+/// before the map's tiles, and read by these.
+pub type SharedDrawnModels = Arc<Mutex<Arc<BTreeSet<String>>>>;
 
 /// The bytes of a draw record, the shader's `ModelTileDraw`.
 pub const DRAW_BYTES: usize = 80;
@@ -72,10 +91,8 @@ pub struct ModelTileMesh {
     pub bounds_maximum: [f32; 3],
     /// The vertices' stored positions into tile space: the first matrix a vertex of the tile takes.
     pub position_matrix: Mat4,
-    /// The tile feature ids of the map buildings the tile's models stand
-    /// in for, the ones the map's schema can name, by the zoom of the map
-    /// tiles each list is for.
-    pub replaced_building_ids: BTreeMap<i32, BTreeSet<u64>>,
+    /// The ids of the tile's models, letter for letter as the buildings they stand in for name them.
+    pub model_ids: BTreeSet<String>,
     vertices: Buffer,
     indices: Buffer,
     /// The array of the tile's textures and how it is read.
@@ -107,24 +124,6 @@ fn texture_levels(texture: &model_tile::contents::Texture, layer_bytes: impl Fn(
         }
     }
     levels
-}
-
-/// The map buildings a tile's models stand in for, by the zoom of the map
-/// tiles each list is for, as the map's tiles name them (the default
-/// schema's feature ids): an element they cannot name is left out.
-fn replaced_building_ids(contents: &ModelTileContents) -> BTreeMap<i32, BTreeSet<u64>> {
-    let mut replaced: BTreeMap<i32, BTreeSet<u64>> = BTreeMap::new();
-    for building in contents.models.iter().flat_map(|model| &model.replaced_buildings) {
-        let element = match building.element {
-            ModelTileElement::Node(id) => OsmElement::Node(id),
-            ModelTileElement::Way(id) => OsmElement::Way(id),
-            ModelTileElement::Relation(id) => OsmElement::Relation(id),
-        };
-        if let Some(id) = ProtomapsBasemapSchema.tile_feature_id(element) {
-            replaced.entry(building.map_tile_zoom as i32).or_default().insert(id);
-        }
-    }
-    replaced
 }
 
 /// What a thread of the store makes a tile's mesh with.
@@ -183,7 +182,7 @@ impl Maker {
             bounds_minimum: contents.bounds_minimum,
             bounds_maximum: contents.bounds_maximum,
             position_matrix: contents.position_matrix().map(f64::from),
-            replaced_building_ids: replaced_building_ids(&contents),
+            model_ids: contents.models.iter().map(|model| model.id.clone()).collect(),
             vertices: vertex_buffer,
             indices: index_buffer,
             material,
@@ -192,7 +191,7 @@ impl Maker {
     }
 
     /// The mesh of a tile's bytes, as a thread of the store makes it.
-    fn load(&self, bytes: &dyn ModelTileBytes, tile: Tile, data: &[u8]) -> Loaded<ModelTileMesh> {
+    fn load(&self, bytes: &dyn TileBytes, tile: Tile, data: &[u8]) -> Loaded<ModelTileMesh> {
         match self.mesh(tile, data) {
             Ok((mesh, cost)) => Loaded::Mesh { mesh, cost },
             Err(MakeError::Unreadable(why)) => {
@@ -203,27 +202,8 @@ impl Maker {
             }
             Err(MakeError::Gpu(error)) => {
                 log::warn!("model tile {}/{}/{} was not put on the GPU: {error}", tile.z, tile.x, tile.y);
-                Loaded::Failed
+                Loaded::Failed { retry_after: None }
             }
-        }
-    }
-}
-
-/// A tile's bytes from the archive, as a thread of the store fetches them.
-fn fetch(bytes: &dyn ModelTileBytes, tile: Tile) -> Fetched {
-    match bytes.tile(tile) {
-        Ok(Outcome::Tile(data)) => Fetched::Tile(data),
-        Ok(Outcome::Missing) => Fetched::Empty,
-        Ok(Outcome::ZoomMissing) => Fetched::ZoomMissing,
-        Err(error) => {
-            // Every wanted tile carries the same news: said once a while.
-            static LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-            let mut last = LAST.lock().expect("the last notice");
-            if last.is_none_or(|last| last.elapsed() > Duration::from_secs(30)) {
-                *last = Some(Instant::now());
-                log::warn!("the model archive did not answer for the tile {}/{}/{} ({error}). Check that modelArchive names a PMTiles archive of model tiles.", tile.z, tile.x, tile.y);
-            }
-            Fetched::Failed
         }
     }
 }
@@ -341,15 +321,17 @@ pub struct ModelTilesSubsystem {
     written: [u64; FRAMES],
     standing: SharedGroup,
     casters: SharedCasters,
-    /// Where the drawn tiles name the map buildings their models stand in for.
-    replaced: SharedReplacedBuildings,
+    /// Where the drawn tiles name their models.
+    drawn_models: SharedDrawnModels,
+    /// The map's buildings as the last frame stood them.
+    standing_buildings: SharedStanding,
     settings: ModelArchiveSettings,
     rise_seconds: f64,
     cache_dir: Option<PathBuf>,
     clears_disk: bool,
     decodes_textures: bool,
     /// The archive's store, `None` for a map without a model archive.
-    store: Option<(StoreKey, ModelTileStore<ModelTileMesh>)>,
+    store: Option<(StoreKey, VersionedTileStore<ModelTileMesh>)>,
     rise: ExtrusionRise<WantedTile>,
     /// The level of detail the last frame showed.
     detail: Option<Detail>,
@@ -375,11 +357,12 @@ pub struct ModelTilesSubsystem {
 impl ModelTilesSubsystem {
     /// `standing` is the frame the buildings are drawn by, and `casters`
     /// where the tiles read what of the models casts into the light's
-    /// windows. `replaced` is where the drawn tiles name the map buildings
-    /// their models stand in for, which the map's tiles leave out.
+    /// windows. `drawn_models` is where the drawn tiles name their models,
+    /// whose buildings the map's tiles leave out, and `standing_buildings`
+    /// where those tiles say which buildings stand.
     /// `cache_dir` is the host's folder for what is kept on disk.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, standing: (GroupLayout, SharedGroup), casters: SharedCasters, replaced: SharedReplacedBuildings, settings: &ModelArchiveSettings, rise_seconds: f64, cache_dir: Option<PathBuf>, clears_disk: bool) -> Result<ModelTilesSubsystem, VulkanError> {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, standing: (GroupLayout, SharedGroup), casters: SharedCasters, drawn_models: SharedDrawnModels, standing_buildings: SharedStanding, settings: &ModelArchiveSettings, rise_seconds: f64, cache_dir: Option<PathBuf>, clears_disk: bool) -> Result<ModelTilesSubsystem, VulkanError> {
         let draws_layout = GroupLayout::new(device, "model tile draws", &[Binding::Storage])?;
         let material_layout = GroupLayout::new(device, "model tile textures", &[Binding::Image, Binding::Sampler])?;
         let pipelines = Pipelines::new(device, pass, caster_pass, &standing.0, &draws_layout, &material_layout)?;
@@ -396,7 +379,8 @@ impl ModelTilesSubsystem {
             written: [0; FRAMES],
             standing: standing.1,
             casters,
-            replaced,
+            drawn_models,
+            standing_buildings,
             settings: settings.clone(),
             rise_seconds,
             cache_dir,
@@ -451,7 +435,9 @@ impl ModelTilesSubsystem {
         match (key, &mut self.store) {
             (Some(key), Some((held, store))) if *held == key => store.set_cost_limit(self.settings.memory_budget_in_bytes),
             (Some(key), _) => {
-                let source = ModelTileSource::new(&key.url, &key.headers, self.cache_dir.as_deref(), key.disk_bytes, self.clears_disk);
+                // The hosted archive's tiles are read at their addresses.
+                let template = (key.url == HOSTED_ARCHIVE_URL).then_some(HOSTED_TILE_URL_TEMPLATE);
+                let source = VersionedTileSource::of_archive(KIND, &key.url, template, &key.headers, self.cache_dir.as_deref(), key.disk_bytes, self.clears_disk);
                 self.set_bytes(key, Arc::new(source));
             }
             (None, _) => self.store = None,
@@ -462,10 +448,10 @@ impl ModelTilesSubsystem {
         }
     }
 
-    fn set_bytes(&mut self, key: StoreKey, bytes: Arc<dyn ModelTileBytes>) {
+    fn set_bytes(&mut self, key: StoreKey, bytes: Arc<dyn TileBytes>) {
         let maker = Maker { device: self.device.clone(), material: self.material_layout.clone(), sampler: self.sampler.clone(), decodes: self.decodes_textures };
         let fetched = bytes.clone();
-        let store = ModelTileStore::new(Arc::new(move |tile| fetch(fetched.as_ref(), tile)), Box::new(move |tile, data| maker.load(bytes.as_ref(), tile, data)), self.settings.memory_budget_in_bytes);
+        let store = VersionedTileStore::new(KIND, Arc::new(move |tile| Fetched::from(fetched.as_ref(), tile, KIND, SOURCE_HINT)), Box::new(move |tile, data| maker.load(bytes.as_ref(), tile, data)), self.settings.memory_budget_in_bytes);
         self.store = Some((key, store));
         self.forget_plan();
     }
@@ -520,7 +506,7 @@ impl ModelTilesSubsystem {
         self.stats = ModelTileStats::default();
         let Some((_, store)) = &mut self.store else {
             *self.casters.lock().expect("the model tiles' casters") = Default::default();
-            *self.replaced.lock().expect("the replaced buildings") = ReplacedBuildings::default();
+            *self.drawn_models.lock().expect("the drawn models") = Arc::default();
             return;
         };
         let view = context.view;
@@ -589,20 +575,26 @@ impl ModelTilesSubsystem {
                 ready.insert(drawn.tile, mesh);
             }
         }
-        self.rise.advance(&self.drawn, context.time_seconds, self.rise_seconds, |a, b| a.wrap == b.wrap && a.tile.shares_ground_with(b.tile));
+        {
+            let standing = self.standing_buildings.lock().expect("the standing buildings");
+            let overlap = |a: &WantedTile, b: &WantedTile| a.wrap == b.wrap && share_ground(a.tile, b.tile);
+            // Over standing buildings a tile takes the height of the ones that have stood the longest.
+            let standing_since = |tile: &WantedTile| standing.iter().filter(|standing| standing.square.wrap == tile.wrap && share_ground(standing.square.tile, tile.tile)).map(|standing| standing.since).reduce(f64::min);
+            self.rise.advance_over(&self.drawn, context.time_seconds, self.rise_seconds, overlap, standing_since);
+        }
         self.stats = ModelTileStats { wanted: self.wanted_tiles.len(), pending: self.pending.len(), drawn: 0, resident_bytes: 0 };
         let depth_bias = settings.depth_bias_at(context.planning_zoom) as f32;
         let volume = Volume::new(&view.camera.projection_view);
         let windows = context.shadows.map(|shadows| [Some(&shadows.near), shadows.far.as_ref()]).unwrap_or([None, None]);
         let lights = windows.map(|window| window.map(|window| (window.light_projection_view, Volume::new(&window.light_projection_view))));
         let mut contents = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
-        // A drawn tile, in view or not, names the buildings its models stand in for. A tile not yet in names nothing, and the buildings stand.
-        let mut replaced = ReplacedBuildings::default();
+        // A drawn tile, in view or not, names its models. A tile not yet in names nothing, and the buildings stand.
+        let mut drawn_models = BTreeSet::new();
         let mut named = HashSet::new();
         for drawn_tile in &self.drawn {
             let Some(mesh) = self.ready.get(&drawn_tile.tile) else { continue };
             if named.insert(mesh.tile) {
-                replaced.form_union(&mesh.replaced_building_ids);
+                drawn_models.extend(mesh.model_ids.iter().cloned());
             }
             let (placed, scale) = placement(&view.presentation.flat, mesh.tile, drawn_tile.wrap);
             // Coming up out of the ground whole: the tile is lowered by what
@@ -643,7 +635,11 @@ impl ModelTilesSubsystem {
         let mut casters = self.casters.lock().expect("the model tiles' casters");
         casters.casts = [!self.caster_items[0].is_empty(), !self.caster_items[1].is_empty()];
         casters.contents = contents.map(|contents| contents.finish());
-        *self.replaced.lock().expect("the replaced buildings") = replaced;
+        // The same ids are the same set: what reads it compares the handle first.
+        let mut shared = self.drawn_models.lock().expect("the drawn models");
+        if **shared != drawn_models {
+            *shared = Arc::new(drawn_models);
+        }
     }
 
     fn encode_tiles(&self, pass: &mut Pass<'_>) {
@@ -729,6 +725,11 @@ impl RenderSubsystem for ModelTilesSubsystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_levels_are_at_the_zooms_the_tiles_are_asked_for() {
+        assert_eq!(KIND.zooms, Detail::ALL.map(Detail::tile_zoom));
+    }
 
     #[test]
     fn a_draw_record_is_laid_out_as_the_shader_reads_it() {
