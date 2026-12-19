@@ -6,7 +6,7 @@
 //! gestures move the camera and the coverage with it, and the tiles of the
 //! fixture archive load and draw. A machine with no GPU skips them.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -2910,8 +2910,8 @@ fn the_apps_models_stand_on_the_globe_and_through_the_unroll() {
 
 /// A model tile of `zoom` holding boxes of the given footprints (in tile
 /// units, x east and y north from the tile's south west) and heights, each
-/// with a layer of the texture array of its own colour.
-fn model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 3])]) -> Vec<u8> {
+/// with a layer of the texture array of its own colour, the alpha the code of its light.
+fn model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])]) -> Vec<u8> {
     use model_tile::writer::{Model, ModelTile, Texture};
     use model_tile::ModelTileVertex;
     let corners = |[x0, y0, x1, y1]: [f32; 4], height: f32| [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0], [x0, y0, height], [x1, y0, height], [x1, y1, height], [x0, y1, height]];
@@ -2942,9 +2942,9 @@ fn model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 3])]) 
         models.push(Model { id: format!("box {layer}"), latitude: 0.0, longitude: 0.0, altitude_meters: 0.0, replaced_buildings: Vec::new(), first_index, index_count: 30, first_vertex, vertex_count: 20, bounds_minimum: corners[0], bounds_maximum: corners[6] });
     }
     // A layer a box, every block of one colour (ASTC's void extent), in two levels.
-    let block = |[red, green, blue]: [u8; 3]| {
+    let block = |color: [u8; 4]| {
         let mut block = vec![0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
-        for channel in [red, green, blue, 255] {
+        for channel in color {
             block.extend((u16::from(channel) * 257).to_le_bytes());
         }
         block
@@ -2964,6 +2964,11 @@ fn tile_at(zoom: u32, latitude: f64, longitude: f64) -> (u32, u32) {
 /// An archive of model tiles written where the tests keep their files:
 /// boxes of thirty metres round Red Square, at the zooms named.
 fn model_archive(name: &str, zooms: &[u32]) -> PathBuf {
+    lit_model_archive(name, zooms, [255; 3])
+}
+
+/// The same archive, its boxes in turn with these alphas, the codes of their lights.
+fn lit_model_archive(name: &str, zooms: &[u32], alphas: [u8; 3]) -> PathBuf {
     let (latitude, longitude) = (55.7539f64, 37.6208f64);
     let mut tiles = Vec::new();
     for &zoom in zooms {
@@ -2975,11 +2980,12 @@ fn model_archive(name: &str, zooms: &[u32]) -> PathBuf {
         // A unit of a finer tile is half the ground, and a finer zoom has more boxes, to tell the zooms apart in a picture.
         let unit = 90.0 * (zoom as f32 - 14.0).exp2();
         let count = 3 + zoom.saturating_sub(14) as usize * 3;
-        let boxes: Vec<([f32; 4], f32, [u8; 3])> = (0..count)
+        let boxes: Vec<([f32; 4], f32, [u8; 4])> = (0..count)
             .map(|at| {
                 let (column, row) = ((at % 3) as f32 - 1.0, (at / 3) as f32 - 0.5);
                 let (west, south) = (east + column * 2.0 * unit - unit * 0.5, north + row * 2.0 * unit - unit * 0.5);
-                ([west, south, west + unit, south + unit], unit * (1.0 + at as f32 * 0.4), [[200, 60, 50], [60, 150, 210], [230, 190, 60], [90, 180, 90], [170, 90, 200], [230, 230, 230]][at % 6])
+                let [red, green, blue] = [[200, 60, 50], [60, 150, 210], [230, 190, 60], [90, 180, 90], [170, 90, 200], [230, 230, 230]][at % 6];
+                ([west, south, west + unit, south + unit], unit * (1.0 + at as f32 * 0.4), [red, green, blue, alphas[at % 3]])
             })
             .collect();
         tiles.push(pmtiles::WriterTile { z: zoom as u8, x, y, data: model_tile_of(zoom, x, y, &boxes) });
@@ -3096,6 +3102,64 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     assert_eq!(stats.model_tiles.drawn, 0);
     assert!(bare == engine.read_pixels().expect("offscreen"), "the models are gone, their shadows with them");
     let _ = std::fs::remove_file(archive);
+}
+
+/// The darkness lights the boxes whose texture names a light and darkens
+/// the others, with no tile loaded again, and by day the codes change nothing.
+#[test]
+fn the_models_follow_the_darkness() {
+    // A wall, the light of the code 0 in its own colour, and a sign (17) in the texture's.
+    let (plain, coded) = (model_archive("unlit", &[14]), lit_model_archive("lit", &[14], [255, 5, 175]));
+    let settings = |base: MapSettings, archive: &Path| {
+        let mut settings = base;
+        settings.model_archive.archive_url = Some(archive.to_string_lossy().into_owned());
+        settings.scene.extrusion.rise_seconds = 0.0;
+        settings.scene.ground_fog.is_enabled = false;
+        settings.scene.mountain_ground_fog = None;
+        settings
+    };
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings(day(), &plain)) else { return };
+    starless(&mut engine);
+    engine.set_frame_time(Some(10.0));
+    engine.set_camera_position(55.7539, 37.6208, 14.9, 0.4, 0.9).expect("Moscow");
+    let drawn = |engine: &mut MapEngine| {
+        assert_eq!(frame_with_models(engine).model_tiles.drawn, 1);
+        engine.read_pixels().expect("offscreen")
+    };
+    let without_codes = drawn(&mut engine);
+    engine.set_settings(&settings(day(), &coded));
+    let by_day = drawn(&mut engine);
+    assert!(by_day == without_codes, "by day the codes change nothing");
+
+    let count = |pixels: &[u8], color: [u8; 3]| pixels.chunks(4).filter(|pixel| pixel.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 2)).count();
+    let (warm, sign) = ([138, 107, 66], [230, 190, 60]);
+    for decodes in [false, true] {
+        engine.model_tiles_mut().expect("the tiles").set_decodes_textures(decodes);
+        engine.set_darkness(None);
+        assert!(count(&drawn(&mut engine), warm) < 100, "no light burns by day");
+        engine.set_darkness(Some(0.4));
+        assert!(!engine.is_loading(), "nothing is loaded for the darkness");
+        validated_frame(&mut engine);
+        assert!(!engine.is_loading(), "nor by its frame");
+        let evening = engine.read_pixels().expect("offscreen");
+        keep_frame(&evening, 1080, 1920, "model-tiles-evening");
+        let (windows, signs, walls) = (count(&evening, warm), count(&evening, sign), count(&evening, [136, 41, 35]));
+        eprintln!("evening pixels: {windows} of the windows, {signs} of the sign, {walls} of the wall");
+        assert!(windows > 1_000, "the whole box burns in its light's colour: {windows}");
+        assert!(signs > 1_000, "and the sign in its own: {signs}");
+        assert!(walls > 100, "the wall takes its share of the night's tint: {walls}");
+    }
+
+    // The app's darkness holds through a change of the style, until it is given back.
+    assert_eq!(engine.darkness(), 0.4);
+    engine.set_darkness(Some(f64::NAN));
+    engine.set_settings(&settings(MapSettings::night("en"), &coded));
+    assert_eq!(engine.darkness(), 0.4);
+    engine.set_darkness(None);
+    assert_eq!(engine.darkness(), 1.0);
+    engine.set_settings(&settings(day(), &coded));
+    assert_eq!(engine.darkness(), 0.0);
+    let _ = (std::fs::remove_file(plain), std::fs::remove_file(coded));
 }
 
 fn varint(out: &mut Vec<u8>, mut value: u64) {

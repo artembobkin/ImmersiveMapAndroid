@@ -1225,6 +1225,7 @@ pub(crate) fn day() -> MapSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::ModelLight;
 
     fn change(path: &str, value: &str) -> (String, String) {
         (path.to_owned(), value.to_owned())
@@ -1499,6 +1500,9 @@ mod tests {
             ("scene.groundFog.maximumOpacity", curve),
             ("scene.groundFog.heightsFromSeaLevel", "true"),
             ("scene.groundFog.baseAltitudeMeters", "120"),
+            ("scene.modelLighting.darkness", "0.4"),
+            ("scene.modelLighting.nightTint", rgb),
+            ("scene.modelLighting.lights", r#"[{"on":0.25,"off":0.75,"color":null,"brightness":0.5},{"on":0.5,"off":null,"color":[1,0.5,0.25],"brightness":1}]"#),
             ("scene.globeLight.strength", curve),
             ("scene.globeLight.terminatorSoftness", curve),
             ("scene.globeLight.nightColor", rgb),
@@ -1544,6 +1548,9 @@ mod tests {
         assert_eq!(settings.scene.starfield.star_count, 500);
         assert_eq!(settings.scene.light.direction, [0.3, 0.4, 0.8]);
         assert_eq!(settings.label_base.fade_in_seconds, 0.3);
+        let lighting = &settings.scene.model_lighting;
+        assert_eq!(lighting.darkness, 0.4);
+        assert_eq!(lighting.lights, [ModelLight { on: 0.25, off: Some(0.75), color: None, brightness: 0.5 }, ModelLight { on: 0.5, off: None, color: Some([1.0, 0.5, 0.25]), brightness: 1.0 }]);
         assert!(settings.scene.ground_fog.heights_from_sea_level);
         assert_eq!(settings.camera_motion.globe_upright_pull, Some(GlobeUprightPullSettings { zoom_range: (2.0, 5.0), half_life: 0.3 }));
         assert_eq!((settings.camera_motion.pitch_follow, settings.camera_motion.maximum_absolute_bearing), (None, Some(1.5)));

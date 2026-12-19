@@ -61,12 +61,13 @@ use crate::labels::atlases::{LabelAtlases, LabelImages};
 use crate::labels::system_glyphs::{GlyphChoice, SystemFonts, SystemGlyphAtlas};
 use crate::labels::screen::{ScreenLabelSubsystem, SharedLabelSources};
 use crate::labels::surface::SurfaceLabelSubsystem;
-use crate::scene::{SceneSettings, frame_clear_color};
+use crate::scene::{ModelLightingSettings, SceneSettings, frame_clear_color};
 use crate::shadow_pass::{GroundShadowMaskSubsystem, ShadowTargets};
 use crate::shadows::{ShadowInput, ShadowWindows};
 use crate::settings::{CameraPadding, AttributionSettings, GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings, TileDepth};
 use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
+use crate::model_tiles::lighting::ModelTileLightingUniform;
 use crate::model_tiles::{ModelTileStats, ModelTilesSubsystem};
 use crate::scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit, SceneModelsSubsystem};
 use crate::screen::{ProjectionBasis, ScreenProjection};
@@ -407,6 +408,8 @@ pub struct MapEngine {
     starfield: StarfieldSubsystem,
     horizon: HorizonSubsystem,
     scene: SceneSettings,
+    /// The darkness the app set over the style's, `None` while the style's holds (`set_darkness`).
+    app_darkness: Option<f64>,
     /// The style's base colours, `base_colors(style)`, read at each frame's zoom.
     base_colors: BaseColors,
     /// The frames' clock: since the engine was made, or the time a host fixed.
@@ -692,6 +695,7 @@ impl MapEngine {
             starfield,
             horizon,
             scene,
+            app_darkness: None,
             base_colors: base_colors(&settings.style),
             started: std::time::Instant::now(),
             fixed_time: None,
@@ -787,6 +791,31 @@ impl MapEngine {
             self.flat_tiles.set_trees(scene.trees);
         }
         self.scene = scene;
+    }
+
+    /// How dark it is for the models of the model archive, 0 for the day
+    /// and 1 for the night, over the style's
+    /// (`ModelLightingSettings::darkness`) and through a change of the
+    /// style, until `None` gives it back to the style. A value outside the
+    /// range is held to it, and one that is not a finite number is refused.
+    /// It is a uniform of the next frame: nothing is loaded or prepared
+    /// again, so it can be set before every frame.
+    pub fn set_darkness(&mut self, darkness: Option<f64>) {
+        match darkness.map(ModelLightingSettings::clamped_darkness) {
+            Some(None) => {}
+            Some(held) => self.app_darkness = held,
+            None => self.app_darkness = None,
+        }
+    }
+
+    /// The darkness the frames draw by: the app's, or the style's while the app has set none.
+    pub fn darkness(&self) -> f64 {
+        self.app_darkness.unwrap_or(self.style_darkness())
+    }
+
+    /// The darkness the style file states, whatever the app has set over it.
+    pub fn style_darkness(&self) -> f64 {
+        self.scene.model_lighting.darkness
     }
 
     /// Fixes the frames' clock at `seconds`, or lets it run again with
@@ -1997,6 +2026,7 @@ impl MapEngine {
         // An archive tells its depth once a worker has read its header.
         self.settings.maximum_zoom_level = self.tile_depth.resolve(self.flat_tiles.source_max_zoom());
         let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
+        let model_lighting = ModelTileLightingUniform::new(&self.scene.model_lighting, self.darkness(), self.camera.planning_zoom());
         // The relief's frame starts before the coverage, which reaches the tiles it lifts into view.
         let relief_heights = self.start_relief_frame(time_seconds);
         let input = ViewInput { camera_state: self.camera.camera_state(), planning_zoom: self.camera.planning_zoom(), draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights, center_offset_ndc: self.center_offset_ndc() };
@@ -2066,7 +2096,7 @@ impl MapEngine {
             self.shadow_targets.prepare(shadows.map_resolution, (self.width, self.height))?;
         }
         let (shadow_map, shadow_mask) = (self.shadow_targets.map().clone(), self.shadow_targets.mask().clone());
-        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), animated_zoom, view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask, ground: ground.as_ref() };
+        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), animated_zoom, view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, model_lighting, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask, ground: ground.as_ref() };
         let clear_color = frame_clear_color(globe_handover, &self.scene.space, self.camera.planning_zoom(), self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))).map(|value| value as f32);
         let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield];
         // Before the tiles, which read what of the models casts into the light's windows.

@@ -25,8 +25,11 @@
 //! never rises out of the middle of one (`tiles::buildings::SharedStanding`).
 //!
 //! The shader is the core's `model-tile.wgsl`. A tile's textures are ASTC
-//! where the GPU samples it, and decoded as the tile loads elsewhere.
+//! where the GPU samples it, and decoded as the tile loads elsewhere. The
+//! evening and the night are a uniform of the frame (`lighting`): a change
+//! of the darkness loads nothing.
 
+pub mod lighting;
 pub mod planner;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -41,6 +44,7 @@ use map_frame::planner::Slot;
 use map_geo::matrix::{self, Mat4};
 use model_tile::ModelTileContents;
 
+use lighting::LIGHTING_BYTES;
 use planner::{Tile, TileState};
 
 use crate::frame::{FrameContext, RenderSubsystem};
@@ -218,7 +222,7 @@ struct Pipelines {
 }
 
 impl Pipelines {
-    fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, standing_frame: &GroupLayout, draws: &GroupLayout, material: &GroupLayout) -> Result<Pipelines, VulkanError> {
+    fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, standing_frame: &GroupLayout, draws: &GroupLayout, material: &GroupLayout, lighting: &GroupLayout) -> Result<Pipelines, VulkanError> {
         let shader = Shader::new("model tiles", &globe_shader(SHADER, device.capabilities.clip_distances))?;
         let nothing = GroupLayout::new(device, "nothing", &[])?;
         let stride = ModelTileContents::VERTEX_STRIDE as u32;
@@ -237,7 +241,7 @@ impl Pipelines {
             constants: &[],
             vertex: "modelTileVertex",
             fragment: "modelTileFragment",
-            groups: &[standing_frame, draws, material],
+            groups: &[standing_frame, draws, material, lighting],
             buffers: &[whole],
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             // The models are wound counter-clockwise seen from outside.
@@ -334,6 +338,9 @@ pub struct ModelTilesSubsystem {
     draws_layout: GroupLayout,
     draws: Buffer,
     draws_group: Group,
+    /// The frame's darkness and lights (`ModelTileLightingUniform`).
+    lighting: Buffer,
+    lighting_group: Group,
     written: [u64; FRAMES],
     standing: SharedGroup,
     casters: SharedCasters,
@@ -379,7 +386,10 @@ impl ModelTilesSubsystem {
     pub fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, standing: (GroupLayout, SharedGroup), casters: SharedCasters, drawn_models: SharedDrawnModels, standing_buildings: SharedStanding, settings: &ModelArchiveSettings, rise_seconds: f64, cache_dir: Option<PathBuf>, clears_disk: bool) -> Result<ModelTilesSubsystem, VulkanError> {
         let draws_layout = GroupLayout::new(device, "model tile draws", &[Binding::Storage])?;
         let material_layout = GroupLayout::new(device, "model tile textures", &[Binding::Image, Binding::Sampler])?;
-        let pipelines = Pipelines::new(device, pass, caster_pass, &standing.0, &draws_layout, &material_layout)?;
+        let lighting_layout = GroupLayout::new(device, "model tile lighting", &[Binding::Uniform])?;
+        let pipelines = Pipelines::new(device, pass, caster_pass, &standing.0, &draws_layout, &material_layout, &lighting_layout)?;
+        let lighting = Buffer::per_frame(device, "model tile lighting", vk::BufferUsageFlags::UNIFORM_BUFFER, LIGHTING_BYTES as u64)?;
+        let lighting_group = Group::new(&lighting_layout, "model tile lighting", &[Resource::Buffer(&lighting)])?;
         let (draws, draws_group) = draws_of(device, &draws_layout, 32)?;
         let mut subsystem = ModelTilesSubsystem {
             device: device.clone(),
@@ -390,6 +400,8 @@ impl ModelTilesSubsystem {
             draws_layout,
             draws,
             draws_group,
+            lighting,
+            lighting_group,
             written: [0; FRAMES],
             standing: standing.1,
             casters,
@@ -667,6 +679,7 @@ impl ModelTilesSubsystem {
             pass.set_pipeline(pipeline);
             pass.set_group(0, &standing);
             pass.set_group(1, &self.draws_group);
+            pass.set_group(3, &self.lighting_group);
             pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
             for item in self.items.iter().filter(|item| item.is_rising == rising) {
                 pass.set_group(2, &item.mesh.material);
@@ -718,6 +731,7 @@ impl RenderSubsystem for ModelTilesSubsystem {
             self.written[frame.slot()] = contents;
             frame.write(&self.draws, 0, &self.records);
         }
+        frame.write(&self.lighting, 0, &context.model_lighting.bytes());
         Ok(())
     }
 

@@ -67,6 +67,8 @@ pub struct FrameContext<'a> {
     pub ground_fog: crate::ground_fog::GroundFogUniform,
     /// The fog the buildings draw with: the ground's, or none where it does not veil them (`GroundFogSettings::veils_buildings`).
     pub building_fog: crate::ground_fog::GroundFogUniform,
+    /// What the models of the model tiles are lit by at the frame's darkness (`MapEngine::darkness`).
+    pub model_lighting: crate::model_tiles::lighting::ModelTileLightingUniform,
     /// The world's depth, which the overlay may read at its own pixels.
     pub scene_depth: &'a Image,
     /// Whether the road names hide behind what the world drew nearer.

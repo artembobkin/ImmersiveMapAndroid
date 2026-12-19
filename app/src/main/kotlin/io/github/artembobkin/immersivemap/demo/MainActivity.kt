@@ -98,6 +98,7 @@ import io.github.artembobkin.immersivemap.ImmersiveMapStillCaptureException
 import io.github.artembobkin.immersivemap.ImmersiveMapStillConfiguration
 import io.github.artembobkin.immersivemap.ImmersiveMapStillRecorder
 import io.github.artembobkin.immersivemap.ImmersiveMapStyleFile
+import io.github.artembobkin.immersivemap.ImmersiveMapDarknessController
 import io.github.artembobkin.immersivemap.ImmersiveMapCameraTourController
 import io.github.artembobkin.immersivemap.ImmersiveMapCameraTourShot
 import io.github.artembobkin.immersivemap.ImmersiveMapTourVideoRecorder
@@ -113,7 +114,7 @@ import android.graphics.Color as AndroidColor
 
 /**
  * The app the work in progress is run in: the map full screen, with the
- * frame's tile count, the tilt, New York, the globe, a flight to Paris, night or day, the
+ * frame's tile count, the tilt, New York, the globe, a flight to Paris, night or day, the darkness of the 3D models, the
  * labels on or off, the edges smooth or not, pins or none, a grid of tiles to pick or none, layers of the app's own data or none, 3D models or none, the space round the
  * globe painted or not, and the open source notices over it.
  */
@@ -173,6 +174,9 @@ class MainActivity : ComponentActivity() {
             // Two towers of the app's assets near the Kremlin, shown while the button has them on.
             val models = remember { ImmersiveMapSceneModelsController() }
             var modelled by remember { mutableStateOf(false) }
+            // How dark it is for the archive's models: the style file's, or a step of the button's.
+            val darkness = remember { ImmersiveMapDarknessController() }
+            var darknessStep by remember { mutableStateOf<Double?>(null) }
             // The grid of tiles a tap picks, shown while the button has it on, and how many are picked.
             val grid = remember { ImmersiveMapTileGridController() }
             var gridded by remember { mutableStateOf(false) }
@@ -277,7 +281,7 @@ class MainActivity : ComponentActivity() {
                     .onGloballyPositioned { it.boundsInWindow().run { mapBounds = "${left.roundToInt()} ${top.roundToInt()} ${width.roundToInt()} ${height.roundToInt()}" } }
                 // The map's density, its badge's included, is the one the intent asked for.
                 if (mounted) CompositionLocalProvider(LocalContext provides (mapContext ?: context), LocalDensity provides (mapContext?.let(::Density) ?: LocalDensity.current)) {
-                    ImmersiveMap(settings, mapModifier, map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations.takeUnless { clean }, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, layers = layers, onLayerTap = { tappedShape = it.shapeId }, sceneModels = models, onSceneModelTap = { tap -> models.setOrientation(tap.model.id, headingDegrees = tap.model.headingDegrees + 90.0) }, onTerrainSurroundingsChange = { surroundings = it }, onFrameRendered = {
+                    ImmersiveMap(settings, mapModifier, map, pins, camera = camera, selection = selection, cameraControls = controls, annotations = annotations.takeUnless { clean }, tourVideoRecorder = video, tileGrid = grid.takeIf { gridded }, layers = layers, onLayerTap = { tappedShape = it.shapeId }, sceneModels = models, darkness = darkness, onSceneModelTap = { tap -> models.setOrientation(tap.model.id, headingDegrees = tap.model.headingDegrees + 90.0) }, onTerrainSurroundingsChange = { surroundings = it }, onFrameRendered = {
                         tiles = it.visibleTileCount
                         pending = it.pendingTileCount
                         val now = SystemClock.uptimeMillis()
@@ -375,6 +379,10 @@ class MainActivity : ComponentActivity() {
                         }
                     }) { Text(videoState) }
                     FilledTonalButton(onClick = { night = !night }) { Text(if (night) "Day" else "Night") }
+                    FilledTonalButton(onClick = {
+                        darknessStep = DARKNESS_STEPS[(DARKNESS_STEPS.indexOf(darknessStep) + 1) % DARKNESS_STEPS.size]
+                        darknessStep?.let(darkness::setDarkness) ?: darkness.useStyleDarkness()
+                    }) { Text("Darkness ${darknessStep ?: "style"}") }
                     FilledTonalButton(onClick = { smooth = !smooth }) { Text(if (smooth) "Sharp" else "Smooth") }
                     FilledTonalButton(onClick = {
                         labels = !labels
@@ -430,6 +438,9 @@ class MainActivity : ComponentActivity() {
 
 /** The hosted archive of building models, which the README's frames of the Swift engine read. */
 private const val HOSTED_MODEL_ARCHIVE = "https://tiles.immersivemap.dev/models.pmtiles"
+
+/** What the button of the darkness goes through: the style file's, then from the evening to the night and back to the day. */
+private val DARKNESS_STEPS = listOf(null, 0.2, 0.4, 0.7, 1.0, 0.0)
 
 /**
  * Data of the app's own to try the layers with: a zone over the middle of

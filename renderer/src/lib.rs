@@ -52,4 +52,4 @@ pub use labels::prepare::LabelBaseSettings;
 pub use settings::{AttributionPosition, AttributionSettings, AttributionSize, BuildingTilesSettings, GestureSettings, LabelGlyphs, MapSettings, ModelArchiveSettings, RenderLoopSettings, SettingsError, TileDepth, TileLoadingSettings};
 pub use scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit};
 pub use model_tiles::ModelTileStats;
-pub use scene::{AtmosphereSettings, ExtrusionSettings, FogSettings, GroundFogSettings, SceneLightSettings, SceneSettings, SpaceSettings, StarfieldSettings, TreeSettings};
+pub use scene::{AtmosphereSettings, ExtrusionSettings, FogSettings, GroundFogSettings, ModelLight, ModelLightingSettings, SceneLightSettings, SceneSettings, SpaceSettings, StarfieldSettings, TreeSettings};

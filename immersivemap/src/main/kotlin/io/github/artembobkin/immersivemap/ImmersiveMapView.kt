@@ -246,6 +246,23 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             requestFrame()
         }
 
+    /**
+     * How dark it is for the models of the model archive, the style file's
+     * with null: the app sets it through the controller. Main thread.
+     */
+    var darkness: ImmersiveMapDarknessController? = null
+        set(value) {
+            if (field === value) return
+            field?.detach(darknessListener)
+            field = value
+            value?.attach(darknessListener)
+            render.post {
+                shownDarkness = value
+                giveDarkness()
+            }
+            requestFrame()
+        }
+
     /** What moves the camera from the app's code, and hears where it stands. Main thread. */
     var cameraController: ImmersiveMapCameraController? = null
         set(value) {
@@ -906,6 +923,31 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
     }
 
+    /** The controller whose darkness the engine draws by. Render thread only. */
+    private var shownDarkness: ImmersiveMapDarknessController? = null
+
+    /** Whether the darkness changed since the engine took it: many changes in a row are taken once. */
+    private val darknessAwaited = AtomicBoolean(false)
+
+    /** The controller's darkness changed, on any thread. */
+    private val darknessListener = ImmersiveMapDarknessController.Listener {
+        if (darknessAwaited.compareAndSet(false, true)) {
+            render.post {
+                darknessAwaited.set(false)
+                giveDarkness()
+            }
+            requestFrame()
+        }
+    }
+
+    /** Gives the engine the app's darkness as it is now, and the controller the style's. Render thread. */
+    private fun giveDarkness() {
+        val engine = engine ?: return
+        val controller = shownDarkness
+        engine.setDarkness(controller?.appDarkness)
+        controller?.setStyleDarkness(engine.styleDarkness(), darknessListener)
+    }
+
     /** The gesture the grid picks its tiles by now, as the engine numbers them, null while it takes none. */
     private fun gridGesture(): Int? = if (tileGrid == null) null else gridRules?.takeIf { it.isTapSelectionEnabled }?.gesture?.toInt()
 
@@ -1122,6 +1164,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val hidden = gestures.areControlsHidden
         main.post { onControlsHidden?.invoke(hidden) }
         gridRules = engine.tileGridSelection()
+        // The new style may state another darkness, and a new engine has none of the app's.
+        giveDarkness()
         val panel = engine.debugPanel()
         // Hidden controls hide the panel with them, and a hidden panel costs a frame nothing.
         reportsDebug = panel.isEnabled && !hidden
@@ -1257,6 +1301,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             models.attach(modelsChanged)
             // What changed while the view was out of a window.
             modelsChanged()
+        }
+        darkness?.let { controller ->
+            controller.attach(darknessListener)
+            darknessListener.darknessChanged()
         }
     }
 
@@ -1411,6 +1459,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         context.unregisterComponentCallbacks(memoryCallbacks)
         sceneModels?.detach(modelsChanged)
         tileGrid?.detach(gridListener)
+        darkness?.detach(darknessListener)
         unregisterTrim()
         inWindow = false
         // An engine kept for a window to come keeps the thread until its time is up.

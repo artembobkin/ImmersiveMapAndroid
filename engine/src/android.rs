@@ -1244,6 +1244,19 @@ impl ImmersiveMapEngine {
         self.engine().label_settings().language.code().to_owned()
     }
 
+    /// How dark it is for the models of the model archive, 0 for the day
+    /// and 1 for the night, over the style file's and through a change of
+    /// it, until none gives it back to the file. A uniform of the next
+    /// frame: nothing is loaded again (`MapEngine::set_darkness`).
+    pub fn set_darkness(&self, darkness: Option<f64>) {
+        self.engine().set_darkness(darkness);
+    }
+
+    /// The darkness the style file states (`scene.modelLighting.darkness`).
+    pub fn style_darkness(&self) -> f64 {
+        self.engine().style_darkness()
+    }
+
     /// What draws the pictures of the app's pins: set before the pins are.
     pub fn set_pin_images(&self, images: Arc<dyn EnginePinImages>) {
         self.engine().set_pin_images(Arc::new(PinPictures(images)));

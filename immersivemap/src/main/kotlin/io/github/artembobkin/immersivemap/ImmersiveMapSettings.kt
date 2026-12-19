@@ -40,6 +40,29 @@ data class ImmersiveMapCameraBounds(
     }
 }
 
+/**
+ * A light of the windows or the signs of a model archive's models
+ * ([ImmersiveMapSettings.modelLighting]). It burns at its full brightness
+ * from [on] to [off], with no fade at either end, and neither a shadow nor
+ * the night's tint darkens it. The ground fog veils it.
+ */
+data class ImmersiveMapModelLight(
+    /** The darkness the light switches on at, itself included. */
+    val on: Double,
+    /** The darkness the light switches off at, itself included. Null for a light that burns to the end of the night. */
+    val off: Double?,
+    /** The light's colour. Null for the texture's own colour, as a sign has. */
+    val color: ImmersiveMapRGB?,
+    /** What the light's colour is multiplied by. */
+    val brightness: Double,
+) {
+    internal fun json(): JSONObject = JSONObject()
+        .put("on", on)
+        .put("off", off ?: JSONObject.NULL)
+        .put("color", color?.let { JSONArray(listOf(it.red, it.green, it.blue)) } ?: JSONObject.NULL)
+        .put("brightness", brightness)
+}
+
 /** The side of a pin's picture as the map keeps it, pixels ([ImmersiveMapSettings.pinSettings]). */
 enum class ImmersiveMapPinSize(internal val pixels: Int) {
     PX64(64),
@@ -1043,6 +1066,26 @@ class ImmersiveMapSettings private constructor(
         "scene.trees.fullDensityZoom" to fullDensityZoom?.json(),
         "scene.trees.nearDetailZoom" to nearDetailZoom?.json(),
         "scene.trees.maximumPerTile" to maximumPerTile?.coerceAtLeast(0)?.json(),
+    )
+
+    /**
+     * The evening and the night of the models of the model archive
+     * ([modelArchive]): their walls darken evenly with [darkness], and the
+     * lights in their windows and signs switch on and off at thresholds of
+     * it. The extruded buildings, the ground, the roads and the app's own
+     * 3D models take the colours of the style and do not follow it.
+     * [darkness] is 0 for the day and 1 for the night, the evening about
+     * 0.4: a value outside the range is held to it, and one that is not a
+     * finite number is refused. To change it while the map runs, use an
+     * [ImmersiveMapDarknessController], whose value holds over this one.
+     * [nightTint] is what a model's colour is multiplied by at darkness 1,
+     * and a lit window does not take it. [lights] are the lights the
+     * models' textures name by their place in the list, 24 at most.
+     */
+    fun modelLighting(darkness: Double? = null, nightTint: ImmersiveMapRGBCurve? = null, lights: List<ImmersiveMapModelLight>? = null) = changed(
+        "scene.modelLighting.darkness" to darkness?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)?.json(),
+        "scene.modelLighting.nightTint" to nightTint?.json,
+        "scene.modelLighting.lights" to lights?.let { rows -> JSONArray(rows.map { it.json() }).toString() },
     )
 
     // The pins.

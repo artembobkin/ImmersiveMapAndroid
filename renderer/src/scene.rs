@@ -136,6 +136,60 @@ pub struct TreeSettings {
     pub maximum_per_tile: i32,
 }
 
+/// The evening and the night of the models of a model archive (the Swift
+/// `ModelLightingSettings`): their walls darken evenly with `darkness`, and
+/// the lights in their windows and signs switch on and off at thresholds of
+/// it. Only those models: the extruded buildings, the ground, the roads and
+/// the app's own scene models take the colours of the style and do not
+/// follow it. Read by the frame, with nothing loaded or prepared again.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelLightingSettings {
+    /// How dark it is, 0 for the day and 1 for the night, the evening about
+    /// 0.4. The app's own value holds over this one (`MapEngine::set_darkness`).
+    pub darkness: f64,
+    /// What a model's colour is multiplied by at `darkness` 1. At 0 the
+    /// colour is the texture's own, and between the two the factor runs
+    /// evenly. A window that is lit does not take it.
+    pub night_tint: RgbCurve,
+    /// The lights the models' textures name by their place here, the first
+    /// for the code 0 (`model_tile::contents`). A code with no row never lights.
+    pub lights: Vec<ModelLight>,
+}
+
+impl ModelLightingSettings {
+    /// The codes a model's texture can name, and so the most lights that are read.
+    pub const MAXIMUM_LIGHT_COUNT: usize = 24;
+
+    /// A darkness held to 0...1, `None` for one that is not a finite number.
+    pub fn clamped_darkness(darkness: f64) -> Option<f64> {
+        darkness.is_finite().then(|| darkness.clamp(0.0, 1.0))
+    }
+}
+
+/// A light of the models' windows or signs. It burns at its full brightness
+/// from `on` to `off`, with no fade at either end, and neither a shadow nor
+/// the night's tint darkens it. The ground fog veils it.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct ModelLight {
+    /// The darkness the light switches on at, itself included.
+    pub on: f64,
+    /// The darkness the light switches off at, itself included. `None` for
+    /// a light that burns to the end of the night.
+    pub off: Option<f64>,
+    /// The light's colour. `None` for the texture's own, as a sign has.
+    pub color: Option<[f32; 3]>,
+    /// What the light's colour is multiplied by.
+    pub brightness: f32,
+}
+
+impl ModelLight {
+    /// Whether the light burns at a darkness.
+    pub fn is_lit(&self, darkness: f64) -> bool {
+        darkness >= self.on && self.off.is_none_or(|off| darkness < off)
+    }
+}
+
 /// The static sun of the flat map (the web's `SceneLightSettings`): the
 /// direction toward the light, +x east, +y north, +z up. The trees are lit by it.
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -161,6 +215,8 @@ pub struct SceneSettings {
     pub mountain_ground_fog: Option<GroundFogSettings>,
     pub extrusion: ExtrusionSettings,
     pub trees: TreeSettings,
+    /// How the models of a model archive look in the evening and at night.
+    pub model_lighting: ModelLightingSettings,
     pub light: SceneLightSettings,
     /// The shadows the light casts on the flat map.
     pub shadows: crate::shadows::ShadowSettings,

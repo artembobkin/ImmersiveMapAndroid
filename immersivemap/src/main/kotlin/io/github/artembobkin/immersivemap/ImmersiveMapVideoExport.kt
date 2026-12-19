@@ -218,7 +218,8 @@ class ImmersiveMapTourVideoRecorder {
             val scene = withContext(Dispatchers.Main.immediate) {
                 val settings = view.settings ?: throw ImmersiveMapVideoExportException.ResourcesUnavailable("the map has no settings")
                 Scene(
-                    settings,
+                    // The app's darkness over the style's, as the screen has it.
+                    settings.modelLighting(darkness = view.darkness?.appDarkness),
                     establish ?: view.currentCameraPosition(),
                     if (configuration.includesPins) view.pins?.shownPins().orEmpty() else emptyList(),
                     view.sceneModels?.models().orEmpty(),
