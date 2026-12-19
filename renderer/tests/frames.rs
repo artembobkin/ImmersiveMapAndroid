@@ -39,8 +39,8 @@ fn settings_of(file: fn(&str) -> MapSettings) -> MapSettings {
     // With SMOOTH set every test draws its world in samples.
     let multisample_count = if std::env::var_os("SMOOTH").is_some() { 4 } else { 1 };
     let mut settings = MapSettings { tile_source: TileArchiveLocation::File(archive.into()), multisample_count, ..file("en") };
-    // The shipped files name the hosted models and the hosted buildings: the tests draw without the network.
-    settings.model_archive.source = None;
+    // The shipped files name the hosted archive of models and the hosted buildings: the tests draw without the network.
+    settings.model_archive.archive_url = None;
     settings.building_tiles.source = fixture_archive().map(building_archive);
     settings
 }
@@ -57,7 +57,7 @@ fn building_archive(path: PathBuf) -> Location {
 /// The day's file as it ships, but for the hosted models and buildings: the tests draw without the network.
 fn shipped_day() -> MapSettings {
     let mut settings = MapSettings::day("en");
-    settings.model_archive.source = None;
+    settings.model_archive.archive_url = None;
     settings.building_tiles.source = None;
     settings
 }
@@ -3004,10 +3004,10 @@ fn lit_model_archive(name: &str, zooms: &[u32], alphas: [u8; 3]) -> PathBuf {
 fn the_model_archives_tiles_draw_their_models_over_the_map() {
     let archive = model_archive("levels", &[14, 15]);
     let mut settings = day();
-    settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
+    settings.model_archive.archive_url = Some(archive.to_string_lossy().into_owned());
     settings.scene.extrusion.rise_seconds = 0.0;
     let mut without = settings.clone();
-    without.model_archive.source = None;
+    without.model_archive.archive_url = None;
     let Some(mut engine) = engine_drawing(&tile_settings(), &without) else { return };
     starless(&mut engine);
     engine.set_frame_time(Some(10.0));
@@ -3124,7 +3124,7 @@ fn the_models_follow_the_darkness() {
         let mut settings = base;
         settings.tile_source = TileArchiveLocation::File(ground.clone().into());
         settings.building_tiles.source = None;
-        settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
+        settings.model_archive.archive_url = Some(archive.to_string_lossy().into_owned());
         settings.scene.extrusion.rise_seconds = 0.0;
         settings.scene.ground_fog.is_enabled = false;
         settings.scene.mountain_ground_fog = None;
@@ -3231,7 +3231,7 @@ fn a_drawn_model_hides_the_buildings_that_name_it_at_every_zoom() {
     without.building_tiles.source = Some(building_archive(buildings.clone()));
     without.scene.extrusion.rise_seconds = 0.0;
     let mut with = without.clone();
-    with.model_archive.source = Some(Location::Archive(models.to_string_lossy().into_owned()));
+    with.model_archive.archive_url = Some(models.to_string_lossy().into_owned());
     let Some(mut engine) = engine_drawing(&tile_settings(), &without) else { return };
     for zoom in [13.2, 14.2, 15.2, 16.5] {
         engine.set_camera_position(55.7539, 37.6208, zoom, 0.0, 0.0).expect("Moscow");
@@ -3256,7 +3256,7 @@ fn a_drawn_model_hides_the_buildings_that_name_it_at_every_zoom() {
 #[test]
 fn an_archive_that_is_not_there_leaves_the_map_drawing_and_is_asked_again() {
     let mut settings = day();
-    settings.model_archive.source = Some(Location::Archive("/nonexistent/models.pmtiles".to_owned()));
+    settings.model_archive.archive_url = Some("/nonexistent/models.pmtiles".to_owned());
     let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
     engine.set_camera_position(55.7539, 37.6208, 15.0, 0.0, 0.0).expect("Moscow");
     let stats = frame_with_models(&mut engine);
@@ -3284,7 +3284,7 @@ fn the_fixture_models_of_moscow_stand_among_its_buildings() {
         return;
     };
     let mut settings = day();
-    settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
+    settings.model_archive.archive_url = Some(archive.to_string_lossy().into_owned());
     let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
     starless(&mut engine);
     // The largest model of the fixture's tile 14/9904/5120, tilted.
