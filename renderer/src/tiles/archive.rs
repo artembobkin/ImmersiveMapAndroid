@@ -90,8 +90,11 @@ pub trait ByteRanges: Send + Sync {
 
 /// The HTTP client the tiles are fetched with, a connection kept for each of the loader's threads.
 pub(crate) fn http_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(30))).max_idle_connections_per_host(4).user_agent("ImmersiveMap-Android").build();
-    config.into()
+    let config = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(30))).max_idle_connections_per_host(4).user_agent("ImmersiveMap-Android");
+    // A test's host is on this machine, where a proxy named in the environment does not reach.
+    #[cfg(test)]
+    let config = config.proxy(None);
+    config.build().into()
 }
 
 /// An archive over HTTP range requests.
