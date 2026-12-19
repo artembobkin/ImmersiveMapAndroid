@@ -6,6 +6,10 @@ package io.github.artembobkin.immersivemap
 import android.graphics.PointF
 import android.os.Handler
 import android.os.Looper
+import io.github.artembobkin.immersivemap.engine.FlightAltitudeStyle
+import io.github.artembobkin.immersivemap.engine.FlightRouteStyle
+import io.github.artembobkin.immersivemap.engine.FlightWaypoint
+import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.cameraFittingRegion
 import io.github.artembobkin.immersivemap.engine.groundMetersPerPoint
 import io.github.artembobkin.immersivemap.engine.groundZoom
@@ -14,6 +18,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.time.Duration
+import kotlin.time.DurationUnit
 import kotlin.time.Duration.Companion.seconds
 
 /** Where the camera stands: the place it looks at in degrees, its zoom, and its bearing and pitch in radians. */
@@ -246,12 +251,38 @@ enum class ImmersiveMapCameraFlightAltitudeStyle {
     OVERVIEW_FIRST,
 }
 
-/** How the camera flies ([ImmersiveMapCameraController.fly]). */
+/**
+ * A single flight, also usable as a tour shot. With [passingThrough] the
+ * camera follows a smooth Mercator curve through the timed positions.
+ * These positions specify the zoom and angles too, overriding the two
+ * route styles. Separate shots still land at rest.
+ *
+ *     camera.fly(end, options = ImmersiveMapCameraFlightOptions(
+ *         duration = 6.seconds,
+ *         passingThrough = listOf(ImmersiveMapCameraFlightOptions.Waypoint(2.seconds, first))
+ *     ))
+ */
 data class ImmersiveMapCameraFlightOptions(
     val duration: Duration = 1.35.seconds,
     val routeStyle: ImmersiveMapCameraFlightRouteStyle = ImmersiveMapCameraFlightRouteStyle.AUTOMATIC,
     val altitudeStyle: ImmersiveMapCameraFlightAltitudeStyle = ImmersiveMapCameraFlightAltitudeStyle.DIRECT,
+    val passingThrough: List<Waypoint> = emptyList(),
 ) {
+    /** A camera position at elapsed time [at] from the start of this flight. */
+    data class Waypoint(val at: Duration, val position: ImmersiveMapCameraPosition)
+
+    internal fun seconds(): Double = if (duration.isFinite()) duration.toDouble(DurationUnit.SECONDS).coerceAtLeast(0.0) else 1.35
+
+    /** Ordered, finite intermediate positions strictly inside the flight. */
+    val waypoints: List<Waypoint> = buildList {
+        for (point in passingThrough) {
+            if (point.at <= (lastOrNull()?.at ?: Duration.ZERO) || point.at.toDouble(DurationUnit.SECONDS) >= seconds()) continue
+            val p = point.position
+            if (p.latitudeDegrees.isFinite() && p.longitudeDegrees.isFinite() && p.zoom.isFinite() &&
+                p.bearing.isFinite() && p.pitch.isFinite()) add(point)
+        }
+    }
+
     companion object {
         val default = ImmersiveMapCameraFlightOptions()
     }
@@ -418,4 +449,31 @@ class ImmersiveMapCameraController {
         onCameraSnapshotChanged?.invoke(snapshot)
         controlsListener?.invoke(snapshot)
     }
+}
+
+/** The live camera and video export send the same times and positions to the renderer. */
+internal fun ImmersiveMapEngine.flyCamera(
+    position: ImmersiveMapCameraPosition,
+    options: ImmersiveMapCameraFlightOptions,
+    duration: Double,
+    now: Double,
+): Boolean {
+    return flyTo(
+        position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble(), duration,
+        when (options.routeStyle) {
+            ImmersiveMapCameraFlightRouteStyle.AUTOMATIC -> FlightRouteStyle.AUTOMATIC
+            ImmersiveMapCameraFlightRouteStyle.MERCATOR_SHORTEST_PATH -> FlightRouteStyle.MERCATOR_SHORTEST_PATH
+            ImmersiveMapCameraFlightRouteStyle.GREAT_CIRCLE -> FlightRouteStyle.GREAT_CIRCLE
+        },
+        when (options.altitudeStyle) {
+            ImmersiveMapCameraFlightAltitudeStyle.DIRECT -> FlightAltitudeStyle.DIRECT
+            ImmersiveMapCameraFlightAltitudeStyle.OVERVIEW_FIRST -> FlightAltitudeStyle.OVERVIEW_FIRST
+        },
+        options.waypoints.map { point ->
+            val p = point.position
+            FlightWaypoint(point.at.toDouble(DurationUnit.SECONDS), p.latitudeDegrees, p.longitudeDegrees,
+                p.zoom, p.bearing.toDouble(), p.pitch.toDouble())
+        },
+        now,
+    )
 }

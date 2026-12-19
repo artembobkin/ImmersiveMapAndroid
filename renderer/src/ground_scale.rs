@@ -6,7 +6,7 @@
 //! `CameraGroundScale` and `ImmersiveMapCameraPosition+Fitting`.
 //!
 //! The model is the renderer's own: a perspective camera with the render
-//! camera's field of view, `1 - frac(zoom) / 2` times the globe's
+//! camera's field of view, `2^-frac(zoom)` times the globe's
 //! proximity away from a world of `2π · globeRadiusScale · 2^floor(zoom)`.
 //! The scale is the one across the view through its centre, which a
 //! bearing and a pitch do not change, and it goes by the view's height
@@ -19,7 +19,7 @@ use map_geo::projection::{EARTH_CIRCUMFERENCE_METERS, latitude_from_normalized_w
 /// Normalized world units a point of the view spans at its centre.
 /// `transition` is the globe's unroll, 1 the plane.
 pub fn normalized_world_units_per_point(zoom: f64, transition: f64, latitude: f64, view_height: f64, globe_radius_scale: f64) -> f64 {
-    let camera_distance = 1.0 - 0.5 * (zoom % 1.0);
+    let camera_distance = map_camera::surface_scale::eye_distance_in_render_units(zoom);
     let proximity = proximity_distance_factor(latitude, transition, zoom);
     let render_map_size = std::f64::consts::TAU * globe_radius_scale * zoom.floor().exp2();
     let half_fov_tangent = (RenderCamera::VERTICAL_FOV_RADIANS * 0.5).tan();
@@ -43,27 +43,16 @@ pub fn metres_per_point(zoom: f64, latitude: f64, view_height: f64, globe_radius
 }
 
 /// The zoom at which a point of the view spans `metres_per_point` of
-/// ground on the plane, exact: the eye's distance falls with the zoom in
-/// straight pieces, one a whole zoom. None for a scale or a view that is
-/// not positive.
+/// ground on the plane. Every level halves the span of the view.
 pub fn zoom_for(metres: f64, latitude: f64, view_height: f64, globe_radius_scale: f64) -> Option<f64> {
     if !(metres > 0.0 && view_height > 0.0 && globe_radius_scale > 0.0) {
         return None;
     }
-    // The scale at a zoom is the scale at zoom 0 times `(1 - fraction / 2) / 2^floor(zoom)`.
     let relative = metres / metres_per_point(0.0, latitude, view_height, globe_radius_scale, 1.0);
     if !(relative.is_finite() && relative > 0.0) {
         return None;
     }
-    let fraction_at = |whole: f64| 2.0 * (1.0 - relative * whole.exp2());
-    let mut whole = (-relative.log2()).floor();
-    // The float may leave the fraction a hair outside its zoom.
-    if fraction_at(whole) < 0.0 {
-        whole -= 1.0;
-    } else if fraction_at(whole) >= 1.0 {
-        whole += 1.0;
-    }
-    Some(whole + fraction_at(whole).clamp(0.0, 1.0))
+    Some(-relative.log2())
 }
 
 /// The zoom that fits a circle of `radius_metres` round a latitude,

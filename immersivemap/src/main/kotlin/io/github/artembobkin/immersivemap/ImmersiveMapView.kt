@@ -31,8 +31,6 @@ import android.view.VelocityTracker
 import android.widget.FrameLayout
 import io.github.artembobkin.immersivemap.engine.DebugPanel
 import io.github.artembobkin.immersivemap.engine.AttributionBadge
-import io.github.artembobkin.immersivemap.engine.FlightAltitudeStyle
-import io.github.artembobkin.immersivemap.engine.FlightRouteStyle
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.CameraSnapshot
 import io.github.artembobkin.immersivemap.engine.MapEngineException
@@ -549,11 +547,15 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** What the flight, or the travel along a path, the app asked for is to tell when it ends, null with neither. Render thread only. */
     private var flightCompletion: ((Boolean) -> Unit)? = null
 
+    /** A timed route needs a surface before its clock can start. Render thread only. */
+    private var pendingFlight: ((ImmersiveMapEngine) -> Unit)? = null
+
     /** The camera as the controller last heard it. Render thread only. */
     private var reportedCamera: CameraSnapshot? = null
 
     /** Ends the app's flight as landed or not, and tells it. Render thread. */
     private fun endFlight(landed: Boolean) {
+        pendingFlight = null
         val completion = flightCompletion ?: return
         flightCompletion = null
         main.post { completion(landed) }
@@ -620,36 +622,34 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         setCameraPosition(position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble())
     }
 
-    /** Flies the camera to a position, and its padding to another with it. With no engine yet the map starts there. */
+    /** A direct flight before setup establishes the initial position. A timed
+     * route instead waits for the map so its intermediate positions are drawn. */
     internal fun fly(position: ImmersiveMapCameraPosition, padding: ImmersiveMapCameraPadding?, options: ImmersiveMapCameraFlightOptions, completion: ((Boolean) -> Unit)?) {
-        val now = System.nanoTime() / NANOS_PER_SECOND
         render.post {
             endFlight(landed = false)
+            // Keep the flight cancellable even without a completion callback.
+            flightCompletion = completion ?: {}
             val engine = engine
-            val seconds = options.duration.inWholeMilliseconds / 1000.0
-            val flies = engine?.flyTo(
-                position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble(),
-                options.duration.inWholeMilliseconds / 1000.0,
-                when (options.routeStyle) {
-                    ImmersiveMapCameraFlightRouteStyle.AUTOMATIC -> FlightRouteStyle.AUTOMATIC
-                    ImmersiveMapCameraFlightRouteStyle.MERCATOR_SHORTEST_PATH -> FlightRouteStyle.MERCATOR_SHORTEST_PATH
-                    ImmersiveMapCameraFlightRouteStyle.GREAT_CIRCLE -> FlightRouteStyle.GREAT_CIRCLE
-                },
-                when (options.altitudeStyle) {
-                    ImmersiveMapCameraFlightAltitudeStyle.DIRECT -> FlightAltitudeStyle.DIRECT
-                    ImmersiveMapCameraFlightAltitudeStyle.OVERVIEW_FIRST -> FlightAltitudeStyle.OVERVIEW_FIRST
-                },
-                now,
-            )
-            // After the flight, which stops what flew before it. A flight to where the camera is, with another padding, moves the picture alone.
-            val pads = padding != null && engine?.flyCameraPadding(padding.top, padding.left, padding.bottom, padding.right, seconds, now) == true
-            if (engine == null && padding != null) pendingPadding = padding
-            flightCompletion = completion
-            if (engine == null) pendingCamera = doubleArrayOf(position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble())
-            // The camera is there already, or will start there.
-            if (flies != true && !pads) endFlight(landed = true)
+            if ((engine == null || parked) && options.waypoints.isNotEmpty()) {
+                pendingFlight = { startFlight(it, position, padding, options) }
+            } else if (engine == null) {
+                pendingCamera = doubleArrayOf(position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble())
+                if (padding != null) pendingPadding = padding
+                endFlight(landed = true)
+            } else {
+                startFlight(engine, position, padding, options)
+            }
         }
         requestFrame()
+    }
+
+    private fun startFlight(engine: ImmersiveMapEngine, position: ImmersiveMapCameraPosition, padding: ImmersiveMapCameraPadding?, options: ImmersiveMapCameraFlightOptions) {
+        val now = System.nanoTime() / NANOS_PER_SECOND
+        val seconds = options.seconds()
+        val flies = engine.flyCamera(position, options, seconds, now)
+        // Start the padding after the flight, which stops what flew before it.
+        val pads = padding != null && engine.flyCameraPadding(padding.top, padding.left, padding.bottom, padding.right, seconds, now)
+        if (!flies && !pads) endFlight(landed = true)
     }
 
     /** Travels the camera along a path. With no map on screen yet there is no camera to travel, and the travel ends at once, not run. */
@@ -1244,6 +1244,9 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             engine.setCameraPadding(padding.top, padding.left, padding.bottom, padding.right)
             pendingPadding = null
         }
+        val flight = pendingFlight
+        pendingFlight = null
+        flight?.invoke(engine)
     }
 
     /**

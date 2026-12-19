@@ -1113,12 +1113,15 @@ fn the_globe_draws_its_tiles_round_and_lit() {
     starless(&mut engine);
     airless(&mut engine);
     // The whole planet over Moscow, the fixtures' tiles of zooms 0 to 2.
-    engine.set_camera_position(55.75, 37.62, 0.5, 0.0, 0.0).expect("the globe");
+    // Sample the same two limbs after switching to exponential zoom.
+    // The lighting windows below were recorded at an eye distance of 0.75.
+    let zoom = -0.75_f64.log2();
+    engine.set_camera_position(55.75, 37.62, zoom, 0.0, 0.0).expect("the globe");
     let stats = frame_with_tiles(&mut engine);
-    assert!(stats.spherical, "zoom 0.5 is the globe: {stats:?}");
+    assert!(stats.spherical, "zoom {zoom} is the globe: {stats:?}");
     assert!(stats.tile_stats.placements > 0 && stats.tile_stats.draws > stats.tile_stats.placements, "the marks and the ground: {stats:?}");
     let pixels = engine.read_pixels().expect("an offscreen frame");
-    keep_frame(&pixels, 1080, 1920, "globe-z0.5");
+    keep_frame(&pixels, 1080, 1920, "globe-far");
     // Round: space in the corners, the planet in the middle.
     assert!(background_share(&pixels, (0, 0, 120, 120)) > 0.99, "a corner is off the planet");
     assert!(background_share(&pixels, (440, 860, 640, 1060)) < 0.01, "the middle is the planet");
@@ -3299,4 +3302,27 @@ fn the_fixture_models_of_moscow_stand_among_its_buildings() {
     keep_frame(&engine.read_pixels().expect("offscreen"), 1080, 1920, "model-tiles-fixture");
     eprintln!("the fixture's model tiles: {:?}", stats.model_tiles);
     assert!(stats.model_tiles.drawn > 0, "the fixture's models stand: {stats:?}");
+}
+
+#[test]
+fn a_camera_flight_through_an_intermediate_position_can_return_to_its_start() {
+    use map_renderer::engine::FlightPosition;
+    let Some(mut engine) = engine() else { return };
+    let home = FlightPosition { latitude: 37.3348455, longitude: -122.0090164, zoom: 14.42, bearing: 0.8, pitch: 0.75 };
+    let middle = FlightPosition { latitude: 37.776487, longitude: -122.43281, zoom: 13.5, bearing: -0.3, pitch: 0.5 };
+    engine.set_camera_position(home.latitude, home.longitude, home.zoom, home.bearing, home.pitch).unwrap();
+    let start = engine.camera_state();
+    assert!(engine.fly_through(home, 4.0, &[(1.5, middle)], 7.0).unwrap());
+    assert_eq!(engine.camera_state(), start);
+    assert!(engine.advance_animations(8.5));
+    let at_key = engine.camera_state();
+    assert!((at_key.latitude().to_degrees() - middle.latitude).abs() < 1e-9);
+    assert!((at_key.longitude().to_degrees() - middle.longitude).abs() < 1e-9);
+    assert_eq!(at_key.zoom, middle.zoom);
+    validated_frame(&mut engine);
+    assert!(!engine.advance_animations(11.0));
+    assert_eq!(engine.camera_state(), start);
+    assert!(engine.fly_through(home, 4.0, &[(1.5, middle)], 12.0).unwrap());
+    engine.cancel_animations();
+    assert!(!engine.is_flying());
 }

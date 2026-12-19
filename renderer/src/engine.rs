@@ -1607,6 +1607,29 @@ impl MapEngine {
         self.flight.start(start, target, DOUBLE_TAP_FLIGHT_DURATION, FlightRoute::MercatorShortestPath, FlightAltitude::Direct, now)
     }
 
+    /// A single Mercator flight through timed camera positions, with the
+    /// same bounds and pitch limits as an ordinary flight.
+    pub fn fly_through(&mut self, target: FlightPosition, duration: f64, waypoints: &[(f64, FlightPosition)], now: f64) -> Result<bool, EngineError> {
+        self.cancel_animations();
+        let start = self.camera.camera_state();
+        let mut resolve = |p: FlightPosition| {
+            let limit = map_geo::projection::max_mercator_latitude().to_degrees();
+            self.camera.set_camera_position(p.latitude.clamp(-limit, limit), p.longitude, p.zoom, p.bearing, p.pitch).map_err(EngineError::Camera)?;
+            self.constrain();
+            Ok::<_, EngineError>(self.camera.camera_state())
+        };
+        let points: Vec<_> = waypoints.iter().filter_map(|&(time, p)| {
+            if !p.latitude.is_finite() { return None; }
+            resolve(p).ok().map(|state| (time, state))
+        }).collect();
+        let target = resolve(target);
+        self.camera.set_camera_state(start);
+        let target = target?;
+        let flies = self.flight.start_passing_through(start, target, duration, &points, now);
+        self.flight_landing = flies.then_some(target);
+        Ok(flies)
+    }
+
     /// A flight of the camera to a latitude and longitude in degrees, the
     /// bearing and the pitch in radians, over `duration` seconds from
     /// `now`, in seconds on the clock `advance_animations` is given. With
@@ -2192,4 +2215,15 @@ impl MapEngine {
     pub fn device(&self) -> &Arc<Device> {
         &self.device
     }
+}
+
+
+/// A point of a camera flight in degrees, zoom levels and radians.
+#[derive(Clone, Copy, Debug)]
+pub struct FlightPosition {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub zoom: f64,
+    pub bearing: f64,
+    pub pitch: f64,
 }

@@ -265,6 +265,17 @@ pub fn scene_model_path_end(path: Vec<f64>, base_altitude_meters: f64, peak_alti
     map_renderer::PathAnimation::end(path.as_chunks::<2>().0, base_altitude_meters, peak_altitude_meters).map(Vec::from)
 }
 
+/// An intermediate camera position at elapsed seconds from takeoff.
+#[derive(uniffi::Record)]
+pub struct FlightWaypoint {
+    pub time: f64,
+    pub latitude: f64,
+    pub longitude: f64,
+    pub zoom: f64,
+    pub bearing: f64,
+    pub pitch: f64,
+}
+
 /// The line a flight of the camera takes over the Earth.
 #[derive(uniffi::Enum)]
 pub enum FlightRouteStyle {
@@ -1109,7 +1120,18 @@ impl ImmersiveMapEngine {
     /// camera flies: false when it is there already, and for a position
     /// it cannot take.
     #[allow(clippy::too_many_arguments)]
-    pub fn fly_to(&self, latitude: f64, longitude: f64, zoom: f64, bearing: f64, pitch: f64, duration: f64, route: FlightRouteStyle, altitude: FlightAltitudeStyle, now: f64) -> bool {
+    pub fn fly_to(&self, latitude: f64, longitude: f64, zoom: f64, bearing: f64, pitch: f64, duration: f64, route: FlightRouteStyle, altitude: FlightAltitudeStyle, waypoints: Vec<FlightWaypoint>, now: f64) -> bool {
+        if !waypoints.is_empty() {
+            use map_renderer::engine::FlightPosition;
+            let target = FlightPosition { latitude, longitude, zoom, bearing, pitch };
+            let points: Vec<_> = waypoints.into_iter().map(|p| (p.time, FlightPosition {
+                latitude: p.latitude, longitude: p.longitude, zoom: p.zoom, bearing: p.bearing, pitch: p.pitch,
+            })).collect();
+            return self.engine().fly_through(target, duration, &points, now).unwrap_or_else(|why| {
+                log::warn!("the camera did not fly: {why}");
+                false
+            });
+        }
         let route = match route {
             FlightRouteStyle::Automatic => None,
             FlightRouteStyle::MercatorShortestPath => Some(FlightRoute::MercatorShortestPath),

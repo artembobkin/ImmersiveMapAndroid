@@ -545,8 +545,12 @@ mod tests {
         assert!(wait_for_relief(&mut ground, &[TILE, below], below));
         let south = middle_of(TILE, 0.5, 0.8);
         let mut controller = map_camera::controller::CameraStateController::new(camera);
-        controller.set_camera_state(map_camera::CameraState::new(south, 16.5, 0.0, 1.1));
-        let terrain = ground.camera_terrain(16.5);
+        // Preserve the original 179 m starting height and ground travel.
+        // At the old zoom 16.5 the eye was 3/4 of its distance at level 16.
+        let start_zoom = 16.0 - 0.75_f64.log2();
+        let drag = 4.0 * (start_zoom - 16.5).exp2();
+        controller.set_camera_state(map_camera::CameraState::new(south, start_zoom, 0.0, 1.1));
+        let terrain = ground.camera_terrain(start_zoom);
         let follow = terrain.follow(globe_radius_scale);
         let latitude = |state: &map_camera::CameraState| map_geo::projection::latitude_from_normalized_world_y(state.center_world_mercator[1]);
         let altitude = |controller: &map_camera::controller::CameraStateController| {
@@ -559,10 +563,11 @@ mod tests {
         };
         let tiles_count = 32768.0;
         let altitude_before = altitude(&controller);
+        close(Some(altitude_before), 179.3, 1.0, "the initial altitude");
         let mut steps = Vec::new();
         for _ in 0..40 {
             let before = eye_ground(&controller);
-            controller.pan(0.0, 4.0, 1.0, Some(&follow));
+            controller.pan(0.0, drag, 1.0, Some(&follow));
             steps.push((before[1] - eye_ground(&controller)[1]) * tiles_count);
             assert!(follow.terrain_metres(controller.camera_state().center_world_mercator).is_some(), "on the terrain");
         }
@@ -570,7 +575,7 @@ mod tests {
         assert!(state.center_world_mercator[1] < south[1] - 0.2 / tiles_count, "the drag went north, uphill");
         let first = steps[0];
         close(steps.last().copied(), first, first * 0.02, &format!("the eye takes the same step over the map up the slope as at its foot: {steps:?}"));
-        assert!(state.zoom > 16.5, "uphill the zoom deepens");
+        assert!(state.zoom > start_zoom, "uphill the zoom deepens");
         close(Some(altitude(&controller)), altitude_before, 1.0, "the eye keeps its altitude");
     }
 

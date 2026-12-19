@@ -11,8 +11,6 @@ import android.media.MediaMuxer
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import io.github.artembobkin.immersivemap.engine.FlightAltitudeStyle
-import io.github.artembobkin.immersivemap.engine.FlightRouteStyle
 import io.github.artembobkin.immersivemap.engine.FramePicture
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
@@ -487,25 +485,8 @@ private fun ImmersiveMapEngine.place(position: ImmersiveMapCameraPosition) {
     setCameraPosition(position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble())
 }
 
-/** A flight's duration in seconds, none for one that is not a time. */
-private fun ImmersiveMapCameraFlightOptions.seconds() = if (duration.isFinite() && duration.isPositive()) duration.inWholeMilliseconds / 1000.0 else 0.0
-
-private fun ImmersiveMapEngine.fly(shot: ImmersiveMapCameraTourShot, duration: Double, now: Double): Boolean {
-    val position = shot.position
-    return flyTo(
-        position.latitudeDegrees, position.longitudeDegrees, position.zoom, position.bearing.toDouble(), position.pitch.toDouble(), duration,
-        when (shot.options.routeStyle) {
-            ImmersiveMapCameraFlightRouteStyle.AUTOMATIC -> FlightRouteStyle.AUTOMATIC
-            ImmersiveMapCameraFlightRouteStyle.MERCATOR_SHORTEST_PATH -> FlightRouteStyle.MERCATOR_SHORTEST_PATH
-            ImmersiveMapCameraFlightRouteStyle.GREAT_CIRCLE -> FlightRouteStyle.GREAT_CIRCLE
-        },
-        when (shot.options.altitudeStyle) {
-            ImmersiveMapCameraFlightAltitudeStyle.DIRECT -> FlightAltitudeStyle.DIRECT
-            ImmersiveMapCameraFlightAltitudeStyle.OVERVIEW_FIRST -> FlightAltitudeStyle.OVERVIEW_FIRST
-        },
-        now,
-    )
-}
+private fun ImmersiveMapEngine.fly(shot: ImmersiveMapCameraTourShot, duration: Double, now: Double): Boolean =
+    flyCamera(shot.position, shot.options, duration, now)
 
 /**
  * The device's encoder and the MP4 it fills. A frame is handed over as
