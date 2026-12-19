@@ -50,6 +50,59 @@ pub const QUARTER_COUNT: usize = 4;
 /// Every quarter: the mask a whole tile draws with.
 pub const QUARTERS_ALL: u8 = 0b1111;
 
+/// The steps of a tile's rise the light's windows follow (the web's
+/// `riseShadowSteps`): a rising tile's buildings cast into a window drawn
+/// again at each step, not at every frame of the rise, the last step being
+/// the full height.
+pub const RISE_SHADOW_STEPS: f64 = 6.0;
+
+/// The step of the rise a tile's buildings cast at, from its height scale:
+/// 0 near the ground, [`RISE_SHADOW_STEPS`] at the full height.
+pub fn rise_shadow_step(height_scale: f64) -> u8 {
+    (height_scale.clamp(0.0, 1.0) * RISE_SHADOW_STEPS).floor() as u8
+}
+
+/// The light's windows taking turns when only what casts into them has
+/// changed, as on the web (`mayDeferCasterChange`): while the buildings
+/// rise, a frame draws one window's map, not two. One window a frame may
+/// wait, the near and the far by turns, and never twice running, so a
+/// window's map is at most a frame behind its casters.
+#[derive(Debug, Default)]
+pub struct CasterTurns {
+    /// Whose turn it is to wait this frame: the far window's when set.
+    far_waits: bool,
+    /// The windows whose change waited in the last frame.
+    waited: [bool; 2],
+}
+
+impl CasterTurns {
+    /// Starts a frame: the turn passes to the other window.
+    pub fn next_frame(&mut self) {
+        self.far_waits = !self.far_waits;
+    }
+
+    /// Whether `window` (0 the near, 1 the far) draws its map this frame.
+    /// `changed`: what the map would hold differs from what it holds.
+    /// `casters_alone`: under the same fit, the change is what casts, and
+    /// nothing moving casts into the window (a model on its path draws at once).
+    /// `both`: the frame has both windows, so one may wait for the other.
+    pub fn draws(&mut self, window: usize, changed: bool, casters_alone: bool, both: bool) -> bool {
+        let waits = changed && casters_alone && both && window == usize::from(self.far_waits) && !self.waited[window];
+        self.waited[window] = waits;
+        changed && !waits
+    }
+
+    /// Whether a window's change waited this frame: the next frame draws it, so frames keep coming.
+    pub fn is_waiting(&self) -> bool {
+        self.waited.contains(&true)
+    }
+
+    /// Forgets the waits, as when the maps are made again.
+    pub fn clear(&mut self) {
+        *self = CasterTurns::default();
+    }
+}
+
 /// The runs of `starts` (five quarter starts, the last the count) that
 /// `mask` draws, consecutive quarters joined. Empty `starts` is a tile kept
 /// whole, `whole` its range.
@@ -342,6 +395,52 @@ mod tests {
     use map_frame::planner::T;
 
     use super::*;
+
+    #[test]
+    fn a_rising_tile_casts_by_six_steps_the_last_at_its_full_height() {
+        assert_eq!(rise_shadow_step(0.0), 0);
+        assert_eq!(rise_shadow_step(0.16), 0);
+        assert_eq!(rise_shadow_step(0.17), 1);
+        assert_eq!(rise_shadow_step(0.999), 5);
+        assert_eq!(rise_shadow_step(1.0), 6);
+        // Over a whole rise, eased as `ExtrusionRise::height_scale`, the step changes six times.
+        let steps: Vec<u8> = (0..=120).map(|frame| rise_shadow_step(1.0 - (1.0 - f64::from(frame) / 120.0).powi(3))).collect();
+        assert_eq!(steps.windows(2).filter(|pair| pair[0] != pair[1]).count(), 6);
+    }
+
+    #[test]
+    fn the_windows_take_turns_while_only_their_casters_change() {
+        let mut turns = CasterTurns::default();
+        let mut owed = [false; 2];
+        let mut drawn = [0; 2];
+        for _ in 0..40 {
+            turns.next_frame();
+            let draws = [0, 1].map(|window| turns.draws(window, true, true, true));
+            // One window a frame, and a window that waited draws in the next.
+            assert!(!(draws[0] && draws[1]), "both windows drawn in one frame");
+            for window in 0..2 {
+                assert!(draws[window] || !owed[window], "window {window} waited twice running");
+                owed[window] = !draws[window];
+                drawn[window] += usize::from(draws[window]);
+            }
+            assert!(turns.is_waiting());
+        }
+        assert_eq!(drawn, [20, 20]);
+
+        // A new fit, moving casters, or a frame with the near window alone draws at once.
+        for (casters_alone, both) in [(false, true), (true, false)] {
+            let mut turns = CasterTurns::default();
+            for _ in 0..4 {
+                turns.next_frame();
+                assert!(turns.draws(0, true, casters_alone, both) && turns.draws(1, true, casters_alone, both));
+                assert!(!turns.is_waiting());
+            }
+        }
+        // Nothing changed, nothing drawn, nothing owed.
+        let mut turns = CasterTurns::default();
+        turns.next_frame();
+        assert!(!turns.draws(0, false, true, true) && !turns.draws(1, false, true, true) && !turns.is_waiting());
+    }
 
     fn square(z: i32, x: i32, y: i32) -> Slot {
         Slot { tile: T { z, x, y }, wrap: 0 }

@@ -1759,6 +1759,67 @@ fn the_buildings_cast_shadows_on_the_ground_from_their_zoom() {
 }
 
 #[test]
+fn the_shadow_maps_follow_a_rise_by_its_steps_one_window_a_frame() {
+    if fixture_archive().is_none() {
+        eprintln!("no fixtures, the shadows' rise test is skipped");
+        return;
+    }
+    let Some(mut rising) = engine() else { return };
+    starless(&mut rising);
+    // The day's buildings stand at once: here they rise.
+    let rise = 0.6;
+    let mut scene = rising.scene_settings();
+    scene.extrusion.rise_seconds = rise;
+    rising.set_scene_settings(scene);
+    // The clock stands at 0 while the tiles land: their buildings wait at the start of their rise.
+    rising.set_frame_time(Some(0.0));
+    rising.set_camera_position(55.7539, 37.6208, 15.6, 0.5, 0.9).expect("Moscow");
+    // The tiles land; the rise waits for the clock (`frame_with_tiles` would wait for it too).
+    let (started, mut quiet) = (Instant::now(), 0);
+    while quiet < 10 {
+        let stats = validated_frame(&mut rising);
+        quiet = if stats.tile_stats.loading || stats.tile_stats.landed > 0 { 0 } else { quiet + 1 };
+        assert!(started.elapsed() < Duration::from_secs(60), "the tiles did not land in a minute");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Then the rise at 120 frames a second, and a second more at rest.
+    let frames = ((rise + 1.0) * 120.0) as usize;
+    let mut drawn = [0; 2];
+    let mut last_drawn = 0;
+    for frame in 1..=frames {
+        rising.set_frame_time(Some(frame as f64 / 120.0));
+        let maps = validated_frame(&mut rising).tile_stats.shadow_maps_drawn;
+        // Both maps are drawn when the buildings first cast; after that, one a frame.
+        assert!(!(maps[0] && maps[1]) || drawn == [0, 0], "frame {frame} draws both windows' maps");
+        for window in 0..2 {
+            drawn[window] += usize::from(maps[window]);
+        }
+        if maps.contains(&true) {
+            last_drawn = frame;
+        }
+    }
+    eprintln!("over {frames} frames the near map was drawn {} times, the far one {}, the last at frame {last_drawn}", drawn[0], drawn[1]);
+    // The first cast and six steps a window, each drawn once, where every frame of the rise drew both before.
+    assert!(drawn[0] >= 2 && drawn[0] <= 7 && drawn[1] <= 7, "{drawn:?}");
+    // The last step is drawn a frame after the rise ends at the latest, and nothing after.
+    assert!(last_drawn <= (rise * 120.0).ceil() as usize + 1, "a map drawn at frame {last_drawn}, after the rise");
+    assert!(!rising.is_fading(), "nothing left to draw");
+    let risen = rising.read_pixels().expect("offscreen");
+
+    // The maps hold the buildings at their full height: the same frame as of an engine with no rise.
+    let Some(mut standing) = engine() else { return };
+    starless(&mut standing);
+    let mut scene = standing.scene_settings();
+    scene.extrusion.rise_seconds = 0.0;
+    standing.set_scene_settings(scene);
+    standing.set_frame_time(Some(0.0));
+    standing.set_camera_position(55.7539, 37.6208, 15.6, 0.5, 0.9).expect("Moscow");
+    frame_with_tiles(&mut standing);
+    validated_frame(&mut standing);
+    assert!(risen == standing.read_pixels().expect("offscreen"), "the risen buildings cast as standing ones");
+}
+
+#[test]
 fn the_far_rings_ground_is_drawn_from_pictures_kept_between_frames() {
     if fixture_archive().is_none() {
         eprintln!("no fixtures, the raster ground's test is skipped");

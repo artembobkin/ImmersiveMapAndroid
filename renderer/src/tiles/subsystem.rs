@@ -356,6 +356,9 @@ struct CasterSource {
     /// The tile's origin and side, in render world units.
     square: [f64; 3],
     z_scale: f64,
+    /// The step of its rise it casts at (`buildings::rise_shadow_step`): its
+    /// windows are drawn again when it rises a step, not at every frame.
+    rise_step: u8,
     quarters: u8,
     /// Its buildings' lifts on the relief, `None` on the plane.
     lifts: Option<LiftKey>,
@@ -467,6 +470,8 @@ pub struct TileStats {
     /// The far tiles drawn from pictures in the frame, and the pictures it drew.
     pub raster_tiles: usize,
     pub raster_bakes: usize,
+    /// The light's windows, near and far, whose maps the frame draws again.
+    pub shadow_maps_drawn: [bool; 2],
 }
 
 pub struct FlatTilesSubsystem {
@@ -557,6 +562,11 @@ pub struct FlatTilesSubsystem {
     caster_passes: [Option<CasterMapContents>; 2],
     /// What each window's map holds, written where its pass is recorded.
     caster_maps: [Mutex<Option<CasterMapContents>>; 2],
+    /// The windows taking turns while only their casters change.
+    caster_turns: buildings::CasterTurns,
+    /// What else cast into each window in the last frame (`OtherCasters::contents`):
+    /// a window whose other casters move draws at once.
+    other_casters_were: [u64; 2],
     /// The frame group as the names painted on the map read it too.
     shared_frame_group: SharedGroup,
     /// The standing frame, as the models are drawn by it too.
@@ -954,6 +964,8 @@ impl FlatTilesSubsystem {
             caster_pass: shadows.caster_pass().clone(),
             caster_passes: [None; 2],
             caster_maps: [Mutex::new(None), Mutex::new(None)],
+            caster_turns: buildings::CasterTurns::default(),
+            other_casters_were: [0; 2],
             shared_frame_group: Arc::new(Mutex::new(nothing.clone())),
             shared_standing_group: Arc::new(Mutex::new(nothing)),
             other_casters: Vec::new(),
@@ -1066,9 +1078,10 @@ impl FlatTilesSubsystem {
     }
 
     /// Whether buildings or trees are rising out of the ground, or the
-    /// relief rises or collapses: an animation, frames keep coming until it ends.
+    /// relief rises or collapses, or a window's map waited its turn this
+    /// frame: an animation, frames keep coming until it ends.
     pub fn is_rising(&self) -> bool {
-        self.rise.is_animating() || self.tree_rise.is_animating() || self.relief.as_ref().is_some_and(TileRelief::is_transitioning)
+        self.rise.is_animating() || self.tree_rise.is_animating() || self.relief.as_ref().is_some_and(TileRelief::is_transitioning) || self.caster_turns.is_waiting()
     }
 
     /// The relief's start of a frame, before its coverage
@@ -1726,8 +1739,8 @@ impl FlatTilesSubsystem {
             let place = self.drawn_buildings.len();
             self.drawn_buildings.push(DrawnBuildings { tile: tile.clone(), indices });
             // Out of view it may still cast into it.
-            if rise.is_some() {
-                self.caster_sources.push(CasterSource { buildings: place, wrap: slot.wrap, square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, quarters: placement.quarters, lifts, heights });
+            if let Some(rise) = rise {
+                self.caster_sources.push(CasterSource { buildings: place, wrap: slot.wrap, square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, rise_step: buildings::rise_shadow_step(rise), quarters: placement.quarters, lifts, heights });
             }
             if quarters == 0 {
                 continue;
@@ -1892,11 +1905,18 @@ impl FlatTilesSubsystem {
         self.caster_draws.iter_mut().for_each(Vec::clear);
         self.relief_caster_draws.iter_mut().for_each(Vec::clear);
         self.caster_passes = [None; 2];
-        let Some(shadows) = context.shadows else { return };
+        self.stats.shadow_maps_drawn = [false; 2];
+        let Some(shadows) = context.shadows else {
+            self.caster_turns.clear();
+            return;
+        };
+        self.caster_turns.next_frame();
         let flat = &context.view.presentation.flat;
         // What the terrain casts from, and what the buildings' lifts stand them at.
         let on_terrain = self.relief.as_ref().filter(|tiles| tiles.is_active());
         let relief_signature = on_terrain.map(|tiles| (tiles.shadow_signature(), tiles.lift_signature()));
+        // Each window's change: whether its map would change, whether by its casters alone, and what it would hold.
+        let mut changes: [Option<(bool, bool, CasterMapContents)>; 2] = [None; 2];
         for (slot, (window, draws)) in [Some(&shadows.near), shadows.far.as_ref()].into_iter().zip(&mut self.caster_draws).enumerate() {
             let Some(window) = window else { continue };
             let mut contents = std::collections::hash_map::DefaultHasher::new();
@@ -1918,7 +1938,8 @@ impl FlatTilesSubsystem {
                     self.records.extend_from_slice(&(value as f32).to_le_bytes());
                 }
                 draws.push((source.buildings, quarters, instance, source.lifts));
-                (buildings.tile.id, source.wrap, quarters, source.z_scale.to_bits(), source.lifts.is_some()).hash(&mut contents);
+                // Its height by its step of the rise: the map is drawn again at a step, not at every frame of it.
+                (buildings.tile.id, source.wrap, quarters, size.to_bits(), source.rise_step, source.lifts.is_some()).hash(&mut contents);
                 // A building a model stands in for casts no more.
                 buildings.indices.name().hash(&mut contents);
             }
@@ -1935,16 +1956,33 @@ impl FlatTilesSubsystem {
                 self.relief_caster_draws[slot].push((instance, caster.cells, caster.relief));
                 (caster.square.z, caster.square.x, caster.square.y, caster.wrap, caster.cells).hash(&mut contents);
             }
+            let mut others = std::collections::hash_map::DefaultHasher::new();
             for other in &self.other_casters {
                 let other = other.lock().expect("the other casters");
                 if other.casts[slot] {
-                    other.contents[slot].hash(&mut contents);
+                    other.contents[slot].hash(&mut others);
                 }
             }
+            let others = others.finish();
+            others.hash(&mut contents);
             let contents = (shadows.fits[slot], contents.finish());
             let held = *self.caster_maps[slot].lock().expect("the window's map");
-            self.caster_passes[slot] = (held != Some(contents)).then_some(contents);
+            // A change under the same fit, with nothing else casting differently from the last frame, may wait a frame.
+            let casters_alone = held.is_some_and(|(fit, _)| fit == contents.0) && others == self.other_casters_were[slot];
+            self.other_casters_were[slot] = others;
+            changes[slot] = Some((held != Some(contents), casters_alone, contents));
         }
+        // A frame that casts nothing draws no window, and none waits for its turn.
+        let casts = self.casts_shadows();
+        if !casts {
+            self.caster_turns.clear();
+        }
+        for (slot, change) in changes.into_iter().enumerate() {
+            let Some((changed, casters_alone, contents)) = change else { continue };
+            let draws = if casts { self.caster_turns.draws(slot, changed, casters_alone, shadows.far.is_some()) } else { changed };
+            self.caster_passes[slot] = draws.then_some(contents);
+        }
+        self.stats.shadow_maps_drawn = if casts { self.caster_passes.map(|pass| pass.is_some()) } else { [false; 2] };
     }
 
     /// Whether the frame has shadows: the light has its windows and something casts.
