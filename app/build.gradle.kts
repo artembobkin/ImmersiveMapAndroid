@@ -16,7 +16,7 @@ android {
         minSdk = 29
         targetSdk = 37
         versionCode = 1
-        versionName = "0.16.0"
+        versionName = "0.16.1"
         // The engine is built for these ABIs alone (`immersivemap/build.gradle.kts`).
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
