@@ -15,10 +15,24 @@ pub struct Answer {
     pub status: u16,
     /// The answer's `Retry-After`, in seconds: how long a 429 asks to be left alone.
     pub retry_after: Option<f64>,
+    /// The answer's `ETag`.
+    pub etag: Option<String>,
     pub body: Vec<u8>,
 }
 
-type Fetch = Box<dyn Fn(&str) -> Result<Answer, ArchiveError> + Send + Sync>;
+/// What a request that names the copy the caller holds is answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Conditional {
+    /// The tile's bytes, inflated, and the ETag the host gave them.
+    Tile(Vec<u8>, Option<String>),
+    /// HTTP 304: the copy the caller holds is the host's.
+    NotModified,
+    /// The host has no such tile: HTTP 204, 404 or 410.
+    Missing,
+}
+
+/// Fetches a URL, with an `If-None-Match` of the ETag given.
+type Fetch = Box<dyn Fn(&str, Option<&str>) -> Result<Answer, ArchiveError> + Send + Sync>;
 
 /// Tiles by address: a URL with `{z}`, `{x}` and `{y}` in it. The data
 /// behind a template never changes: new data is a new template.
@@ -32,20 +46,24 @@ impl TileAddresses {
     /// The tiles at `template` over HTTP, down to `max_zoom`, every request carrying `headers`.
     pub fn new(template: impl Into<String>, max_zoom: u8, headers: Vec<(String, String)>) -> TileAddresses {
         let agent = http_agent();
-        TileAddresses::with_fetch(template, max_zoom, move |url| {
+        TileAddresses::with_fetch(template, max_zoom, move |url, if_none_match| {
             let unreachable = |error: String| ArchiveError::Unreachable(error);
-            let request = headers.iter().fold(agent.get(url), |request, (name, value)| request.header(name, value));
+            let mut request = headers.iter().fold(agent.get(url), |request, (name, value)| request.header(name, value));
+            if let Some(etag) = if_none_match {
+                request = request.header("If-None-Match", etag);
+            }
             let mut response = request.config().http_status_as_error(false).build().call().map_err(|error| unreachable(error.to_string()))?;
             let status = response.status().as_u16();
             let retry_after = retry_after(response.headers());
+            let etag = response.headers().get("ETag").and_then(|value| value.to_str().ok()).map(str::to_owned);
             let mut body = Vec::new();
             response.body_mut().as_reader().read_to_end(&mut body).map_err(|error| unreachable(error.to_string()))?;
-            Ok(Answer { status, retry_after, body })
+            Ok(Answer { status, retry_after, etag, body })
         })
     }
 
     /// The same with the answers from `fetch`, which a test gives.
-    pub fn with_fetch(template: impl Into<String>, max_zoom: u8, fetch: impl Fn(&str) -> Result<Answer, ArchiveError> + Send + Sync + 'static) -> TileAddresses {
+    pub fn with_fetch(template: impl Into<String>, max_zoom: u8, fetch: impl Fn(&str, Option<&str>) -> Result<Answer, ArchiveError> + Send + Sync + 'static) -> TileAddresses {
         TileAddresses { template: template.into(), max_zoom, fetch: Box::new(fetch) }
     }
 
@@ -59,11 +77,24 @@ impl TileAddresses {
         if z > self.max_zoom {
             return Ok(None);
         }
+        match self.conditional_tile(z, x, y, None)? {
+            Conditional::Tile(bytes, _) => Ok(Some(bytes)),
+            Conditional::Missing => Ok(None),
+            // Not asked for: a host that answers so has no tile to give.
+            Conditional::NotModified => Err(ArchiveError::Refused { status: 304, retry_after: None, what: format!("{} answered 304", self.url(z, x, y)) }),
+        }
+    }
+
+    /// A tile's bytes, inflated, with the ETag the host gave them, or word
+    /// that the copy of ETag `etag` the caller holds is still the host's
+    /// (`If-None-Match`, HTTP 304). The zoom is not checked.
+    pub fn conditional_tile(&self, z: u8, x: u32, y: u32, etag: Option<&str>) -> Result<Conditional, ArchiveError> {
         let url = self.url(z, x, y);
-        let answer = (self.fetch)(&url)?;
+        let answer = (self.fetch)(&url, etag)?;
         match answer.status {
-            200 => inflate(answer.body).map(Some),
-            204 | 404 | 410 => Ok(None),
+            200 => inflate(answer.body).map(|bytes| Conditional::Tile(bytes, answer.etag)),
+            304 if etag.is_some() => Ok(Conditional::NotModified),
+            204 | 404 | 410 => Ok(Conditional::Missing),
             status => Err(ArchiveError::Refused { status, retry_after: answer.retry_after, what: format!("{url} answered {status}") }),
         }
     }
@@ -121,16 +152,16 @@ mod tests {
 
     fn answering(status: u16, body: &[u8]) -> TileAddresses {
         let body = body.to_vec();
-        TileAddresses::with_fetch(TEMPLATE, 15, move |_| Ok(Answer { status, retry_after: None, body: body.clone() }))
+        TileAddresses::with_fetch(TEMPLATE, 15, move |_, _| Ok(Answer { status, retry_after: None, etag: None, body: body.clone() }))
     }
 
     #[test]
     fn a_tile_is_one_request_at_its_address() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let log = asked.clone();
-        let addresses = TileAddresses::with_fetch(TEMPLATE, 15, move |url| {
+        let addresses = TileAddresses::with_fetch(TEMPLATE, 15, move |url, _| {
             log.lock().expect("not poisoned").push(url.to_owned());
-            Ok(Answer { status: 200, retry_after: None, body: vec![1, 2, 3] })
+            Ok(Answer { status: 200, retry_after: None, etag: None, body: vec![1, 2, 3] })
         });
         assert_eq!(addresses.tile(14, 9904, 5121), Ok(Some(vec![1, 2, 3])));
         assert_eq!(addresses.tile(16, 0, 0), Ok(None), "deeper than there are tiles: not asked for");
@@ -156,8 +187,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tile_comes_with_its_etag_and_a_copy_asked_with_one_is_answered_304() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let addresses = TileAddresses::with_fetch(TEMPLATE, 15, move |_, etag| {
+            log.lock().expect("not poisoned").push(etag.map(str::to_owned));
+            Ok(match etag {
+                Some("\"t1\"") => Answer { status: 304, retry_after: None, etag: Some("\"t1\"".to_owned()), body: Vec::new() },
+                _ => Answer { status: 200, retry_after: None, etag: Some("\"t1\"".to_owned()), body: vec![1] },
+            })
+        });
+        assert_eq!(addresses.conditional_tile(14, 1, 2, None), Ok(Conditional::Tile(vec![1], Some("\"t1\"".to_owned()))));
+        assert_eq!(addresses.conditional_tile(14, 1, 2, Some("\"t1\"")), Ok(Conditional::NotModified));
+        assert_eq!(*asked.lock().expect("not poisoned"), [None, Some("\"t1\"".to_owned())]);
+    }
+
+    #[test]
     fn the_source_knows_its_depth_before_any_request() {
-        let source = TileSource::Addresses(TileAddresses::with_fetch(TEMPLATE, 15, |_| panic!("nothing to ask for")));
+        let source = TileSource::Addresses(TileAddresses::with_fetch(TEMPLATE, 15, |_, _| panic!("nothing to ask for")));
         assert_eq!(source.max_zoom(), Some(15));
         assert_eq!(source.identity(), TEMPLATE);
         assert_eq!(source.version(), "");

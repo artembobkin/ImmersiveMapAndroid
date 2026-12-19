@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use map_renderer::layers::{GeoJsonError, Layer, LayerSourceData, LayerSourceError, LayerStyles, NO_STYLE, PointStyle, PolygonStyle, PolylineStyle, ShapesBuilder, SourceShapes};
+use map_renderer::tiles::trees::{TreeAssets, TreeKind};
+use map_renderer::versioned_tiles::source::Location;
 use map_renderer::vulkan::Turn;
 use map_renderer::{EngineError, MapEngine, MapSettings, SceneSettings, StarfieldSettings, TileArchiveLocation, TileSettings};
 
@@ -37,15 +39,26 @@ fn settings_of(file: fn(&str) -> MapSettings) -> MapSettings {
     // With SMOOTH set every test draws its world in samples.
     let multisample_count = if std::env::var_os("SMOOTH").is_some() { 4 } else { 1 };
     let mut settings = MapSettings { tile_source: TileArchiveLocation::File(archive.into()), multisample_count, ..file("en") };
-    // The shipped files name the hosted archive of models: the tests draw without the network.
+    // The shipped files name the hosted archive of models and the hosted buildings: the tests draw without the network.
     settings.model_archive.archive_url = None;
+    settings.building_tiles.source = fixture_archive().map(building_archive);
     settings
 }
 
-/// The day's file as it ships, but for the hosted archive of models: the tests draw without the network.
+/// An archive to read the buildings from. The fixtures' map tiles are
+/// building tiles too: their layer of buildings has the name, the tags and
+/// the ids of the building tiles', and the other layers are passed over.
+/// They end at zoom 15, and a camera from zoom 16 on wants the buildings of
+/// 16: a test that looks at buildings keeps its camera under that.
+fn building_archive(path: PathBuf) -> Location {
+    Location::Archive(path.to_string_lossy().into_owned())
+}
+
+/// The day's file as it ships, but for the hosted models and buildings: the tests draw without the network.
 fn shipped_day() -> MapSettings {
     let mut settings = MapSettings::day("en");
     settings.model_archive.archive_url = None;
+    settings.building_tiles.source = None;
     settings
 }
 
@@ -194,7 +207,11 @@ fn settled(engine: &mut MapEngine, mut now: f64) -> f64 {
 
 #[test]
 fn a_zoomed_out_globe_is_pulled_upright() {
-    let Some(mut engine) = engine() else { return };
+    // The day's file has no pull: the test sets one over zooms 3 to 6.
+    let pull = [("camera.globeUprightPull".to_owned(), r#"{"zoomRange":{"lowerBound":3,"upperBound":6},"halfLife":0.2}"#.to_owned())];
+    let file = map_renderer::settings::style_file_with(map_renderer::settings::DAY_FILE, &pull).expect("a file");
+    let pulled = MapSettings::from_style_file(&file, "en").expect("settings");
+    let Some(mut engine) = engine_drawing(&tile_settings(), &MapSettings { tile_source: day().tile_source, multisample_count: day().multisample_count, ..pulled }) else { return };
     // Above the pull's zooms the camera rests as it was put.
     engine.set_camera_position(40.0, 10.0, 7.0, 1.0, 0.8).expect("a position");
     assert!(!engine.advance_animations(0.0));
@@ -591,7 +608,7 @@ fn the_buildings_stand_on_the_hills_of_the_relief() {
     }
     let terrain = rolling_terrain_under_manhattan("buildings");
     let mut settings = relief_settings(&terrain, "png");
-    // The buildings stand from zoom 14, past the day's collapse of the relief.
+    // The buildings are looked at past the day's collapse of the relief.
     settings.ground_relief.collapse_zoom = 18.0;
     settings.ground_relief.collapses_where_terrain_is_missing = false;
     settings.scene.extrusion.rise_seconds = 0.0;
@@ -1678,9 +1695,10 @@ fn the_buildings_stand_on_the_plane_from_their_zoom() {
     eprintln!("pixels the buildings change: {differing}");
     assert!(differing > 50_000, "the buildings stand: {differing}");
 
-    // On again, they rise over the rise's time and stand as before.
+    // On again with a rise, they come up over its time and stand as before.
     let mut scene = engine.scene_settings();
     scene.extrusion = day().scene.extrusion;
+    scene.extrusion.rise_seconds = 0.6;
     engine.set_scene_settings(scene);
     validated_frame(&mut engine);
     assert!(engine.is_fading(), "rising");
@@ -1689,10 +1707,10 @@ fn the_buildings_stand_on_the_plane_from_their_zoom() {
     let again_differing = standing_pixels.chunks(4).zip(again.chunks(4)).filter(|(a, b)| a != b).count();
     assert!(again_differing * 50 < differing, "they stand as before: {again_differing}");
 
-    // Below their zoom, none.
-    engine.set_camera_position(55.7539, 37.6208, 13.5, 0.5, 0.9).expect("farther");
+    // Below the zoom of their tiles, none.
+    engine.set_camera_position(55.7539, 37.6208, 12.9, 0.5, 0.9).expect("farther");
     let far = frame_with_tiles(&mut engine);
-    assert_eq!(far.tile_stats.buildings, 0, "{far:?}");
+    assert_eq!((far.tile_stats.buildings, far.tile_stats.building_tiles), (0, 0), "{far:?}");
 }
 
 #[test]
@@ -1727,17 +1745,17 @@ fn the_buildings_cast_shadows_on_the_ground_from_their_zoom() {
     let middle = |pixels: &[u8]| pixel_at(pixels, 420, 760);
     assert_eq!(middle(&shaded), middle(&lit));
 
-    // Below the shadows' zoom the buildings stand without them.
+    // Below the shadows' zoom there are none.
     let mut scene = engine.scene_settings();
     scene.shadows.is_enabled = true;
     engine.set_scene_settings(scene.clone());
-    engine.set_camera_position(55.7539, 37.6208, 14.0, 0.5, 0.9).expect("farther");
+    engine.set_camera_position(55.7539, 37.6208, 12.5, 0.5, 0.9).expect("farther");
     frame_with_tiles(&mut engine);
     let far = engine.read_pixels().expect("offscreen");
     scene.shadows.is_enabled = false;
     engine.set_scene_settings(scene);
     validated_frame(&mut engine);
-    assert!(far == engine.read_pixels().expect("offscreen"), "no shadows at zoom 14");
+    assert!(far == engine.read_pixels().expect("offscreen"), "no shadows at zoom 12.5");
 }
 
 #[test]
@@ -1748,6 +1766,11 @@ fn the_shadow_maps_follow_a_rise_by_its_steps_one_window_a_frame() {
     }
     let Some(mut rising) = engine() else { return };
     starless(&mut rising);
+    // The day's buildings stand at once: here they rise.
+    let rise = 0.6;
+    let mut scene = rising.scene_settings();
+    scene.extrusion.rise_seconds = rise;
+    rising.set_scene_settings(scene);
     // The clock stands at 0 while the tiles land: their buildings wait at the start of their rise.
     rising.set_frame_time(Some(0.0));
     rising.set_camera_position(55.7539, 37.6208, 15.6, 0.5, 0.9).expect("Moscow");
@@ -1759,8 +1782,6 @@ fn the_shadow_maps_follow_a_rise_by_its_steps_one_window_a_frame() {
         assert!(started.elapsed() < Duration::from_secs(60), "the tiles did not land in a minute");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let rise = rising.scene_settings().extrusion.rise_seconds;
-    assert!(rise > 0.0, "the day's buildings rise");
     // Then the rise at 120 frames a second, and a second more at rest.
     let frames = ((rise + 1.0) * 120.0) as usize;
     let mut drawn = [0; 2];
@@ -1868,13 +1889,19 @@ fn a_globe_that_unrolls_late_draws_its_far_rings_from_pictures_too() {
     assert!(different < 1080 * 1920 / 50, "{different}");
 }
 
+/// Every kind's model and the table of where each grows, as a host ships them.
+fn tree_assets() -> TreeAssets {
+    let models = [(TreeKind::Broadleaf, map_assets::TREE_MODEL), (TreeKind::Palm, map_assets::PALM_TREE_MODEL), (TreeKind::Conifer, map_assets::CONIFER_TREE_MODEL), (TreeKind::UmbrellaPine, map_assets::UMBRELLA_PINE_TREE_MODEL), (TreeKind::Acacia, map_assets::ACACIA_TREE_MODEL)];
+    TreeAssets::new(models.map(|(kind, model)| (kind, Arc::from(model.bytes))), Some(Arc::from(map_assets::TREE_ZONES.bytes)))
+}
+
 #[test]
 fn the_trees_stand_in_the_parks_from_their_zoom() {
     if fixture_archive().is_none() {
         eprintln!("no fixtures, the tree test is skipped");
         return;
     }
-    let tiles = tile_settings().with_tree_model(std::sync::Arc::from(map_assets::TREE_MODEL.bytes));
+    let tiles = tile_settings().with_trees(tree_assets());
     let Some(mut engine) = engine_with(&tiles) else { return };
     starless(&mut engine);
     // The Alexander Garden under the Kremlin wall and Zaryadye park, tilted.
@@ -1896,7 +1923,7 @@ fn the_trees_stand_in_the_parks_from_their_zoom() {
     eprintln!("{} trees, pixels they change: {differing}", standing.tile_stats.trees);
     assert!(differing > 20_000, "the trees stand: {differing}");
 
-    // On again, they rise and stand as before.
+    // On again, they stand as before.
     let mut scene = engine.scene_settings();
     scene.trees = day().scene.trees;
     engine.set_scene_settings(scene);
@@ -1932,8 +1959,10 @@ fn the_buildings_paint_over_the_road_names_behind_them_from_the_files_zoom() {
         eprintln!("no fixtures, the road names' depth test is skipped");
         return;
     }
-    let hiding = day();
+    let mut hiding = day();
     assert_eq!(hiding.label_base.road_names_hide_behind_buildings_from_zoom, Some(16.0), "the day's file hides them from 16");
+    // The fixtures have no buildings of zoom 16: the names hide from a little under it here.
+    hiding.label_base.road_names_hide_behind_buildings_from_zoom = Some(15.7);
     let mut never = day();
     never.label_base.road_names_hide_behind_buildings_from_zoom = None;
     let tiles = tile_settings().with_labels(label_images());
@@ -1945,8 +1974,8 @@ fn the_buildings_paint_over_the_road_names_behind_them_from_the_files_zoom() {
         let stats = frame_with_tiles(engine);
         (stats, engine.read_pixels().expect("offscreen"))
     };
-    let (hidden_stats, hidden) = frame(&mut hides, 16.5);
-    let (shown_stats, shown) = frame(&mut shows, 16.5);
+    let (hidden_stats, hidden) = frame(&mut hides, 15.9);
+    let (shown_stats, shown) = frame(&mut shows, 15.9);
     keep_frame(&hidden, 1080, 1920, "road-names-hidden");
     keep_frame(&shown, 1080, 1920, "road-names-shown");
     let cut = differing_pixels(&hidden, &shown);
@@ -1956,14 +1985,14 @@ fn the_buildings_paint_over_the_road_names_behind_them_from_the_files_zoom() {
     assert_eq!(hidden_stats.road_names_shown, shown_stats.road_names_shown);
     assert!(cut > 100 && cut < 1080 * 1920 / 50, "{cut}");
 
-    // Below the file's zoom, and with no buildings, nothing cuts them: the ground never does.
+    // Below that zoom, and with no buildings, nothing cuts them: the ground never does.
     let (_, hidden) = frame(&mut hides, 15.5);
     let (_, shown) = frame(&mut shows, 15.5);
-    assert_eq!(differing_pixels(&hidden, &shown), 0, "below 16 the frames keep no depth");
+    assert_eq!(differing_pixels(&hidden, &shown), 0, "below it the frames keep no depth");
     without_buildings(&mut hides);
     without_buildings(&mut shows);
-    let (_, hidden) = frame(&mut hides, 16.5);
-    let (_, shown) = frame(&mut shows, 16.5);
+    let (_, hidden) = frame(&mut hides, 15.9);
+    let (_, shown) = frame(&mut shows, 15.9);
     assert_eq!(differing_pixels(&hidden, &shown), 0, "the ground hides no road name");
 }
 
@@ -1976,7 +2005,7 @@ fn the_names_of_buildings_stand_on_their_roofs() {
     let Some(mut engine) = engine_with(&tile_settings().with_labels(label_images())) else { return };
     starless(&mut engine);
     // Red Square tilted: GUM, the cathedral and the Kremlin's towers name their buildings.
-    engine.set_camera_position(55.7539, 37.6208, 16.0, 0.5, 0.9).expect("Moscow");
+    engine.set_camera_position(55.7539, 37.6208, 15.9, 0.5, 0.9).expect("Moscow");
     let standing = frame_with_tiles(&mut engine);
     let standing_pixels = engine.read_pixels().expect("offscreen");
     keep_frame(&standing_pixels, 1080, 1920, "labels-on-roofs");
@@ -2115,7 +2144,7 @@ fn a_globe_in_a_transparent_space_is_opaque_itself() {
 #[test]
 fn a_frame_is_smoothed_after_it_is_drawn() {
     // Tilted over the city, where the buildings' edges are.
-    let position = |engine: &mut MapEngine| engine.set_camera_position(55.752, 37.618, 16.0, 0.4, 1.0).expect("the city");
+    let position = |engine: &mut MapEngine| engine.set_camera_position(55.752, 37.618, 15.9, 0.4, 1.0).expect("the city");
     let Some(mut plain) = engine() else { return };
     position(&mut plain);
     frame_with_tiles(&mut plain);
@@ -2916,9 +2945,9 @@ fn model_archive(name: &str, zooms: &[u32]) -> PathBuf {
         // Where the square lies in its tile, in the tile's units: x east and y north from its south west corner.
         let east = (((longitude + 180.0) / 360.0 * side).fract() * 4096.0) as f32;
         let north = ((1.0 - ((1.0 - latitude.to_radians().tan().asinh() / std::f64::consts::PI) * 0.5 * side).fract()) * 4096.0) as f32;
-        // A unit of a finer tile is half the ground, and a finer level has more boxes, to tell the levels apart in a picture.
-        let unit = 90.0 * (1u32 << (zoom - 14)) as f32;
-        let count = 3 + (zoom - 14) as usize * 3;
+        // A unit of a finer tile is half the ground, and a finer zoom has more boxes, to tell the zooms apart in a picture.
+        let unit = 90.0 * (zoom as f32 - 14.0).exp2();
+        let count = 3 + zoom.saturating_sub(14) as usize * 3;
         let boxes: Vec<([f32; 4], f32, [u8; 3])> = (0..count)
             .map(|at| {
                 let (column, row) = ((at % 3) as f32 - 1.0, (at / 3) as f32 - 0.5);
@@ -2946,7 +2975,7 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     let Some(mut engine) = engine_drawing(&tile_settings(), &without) else { return };
     starless(&mut engine);
     engine.set_frame_time(Some(10.0));
-    // Red Square tilted, at the coarsest level's zoom.
+    // Red Square tilted, at the archive's coarser zoom.
     engine.set_camera_position(55.7539, 37.6208, 14.6, 0.4, 0.9).expect("Moscow");
     let stats = frame_with_models(&mut engine);
     assert_eq!(stats.model_tiles.wanted, 0, "no archive, no tiles: {stats:?}");
@@ -2985,7 +3014,7 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     scene.shadows.is_enabled = true;
     engine.set_scene_settings(scene);
     let stats = frame_with_models(&mut engine);
-    // Closer, the finer level's tile draws in the coarser one's place.
+    // Closer, the finer zoom's tile draws in the coarser one's place.
     assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (1, 0), "{stats:?}");
     let fine = engine.read_pixels().expect("offscreen");
     keep_frame(&fine, 1080, 1920, "model-tiles-medium");
@@ -2994,14 +3023,16 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     eprintln!("pixels in the model tile's shadow: {darker}");
     assert!(darker > 5_000, "the shadows lie: {darker}");
 
-    // The finest level was not baked: the archive's finest stands in for it.
+    // The archive has no tiles of zoom 16 and none of 13: no other zoom's stand in for them.
     engine.set_camera_position(55.7539, 37.6208, 16.4, 0.4, 0.9).expect("closer still");
     let stats = frame_with_models(&mut engine);
-    assert_eq!(stats.model_tiles.drawn, 1, "{stats:?}");
-    keep_frame(&engine.read_pixels().expect("offscreen"), 1080, 1920, "model-tiles-high-missing");
+    assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (0, 0), "{stats:?}");
+    engine.set_camera_position(55.7539, 37.6208, 13.2, 0.4, 0.9).expect("farther");
+    let stats = frame_with_models(&mut engine);
+    assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (0, 0), "{stats:?}");
 
     // Below their zoom and on the globe they draw nothing, and ask for nothing.
-    engine.set_camera_position(55.7539, 37.6208, 13.5, 0.4, 0.9).expect("farther");
+    engine.set_camera_position(55.7539, 37.6208, 12.9, 0.4, 0.9).expect("farther still");
     let stats = frame_with_models(&mut engine);
     assert_eq!((stats.model_tiles.drawn, stats.model_tiles.wanted), (0, 0), "{stats:?}");
 
@@ -3038,6 +3069,85 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     assert_eq!(stats.model_tiles.drawn, 0);
     assert!(bare == engine.read_pixels().expect("offscreen"), "the models are gone, their shadows with them");
     let _ = std::fs::remove_file(archive);
+}
+
+fn varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// A protobuf field of bytes.
+fn field(out: &mut Vec<u8>, number: u64, bytes: &[u8]) {
+    varint(out, number << 3 | 2);
+    varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// A building tile of two blocks of `height` metres, the first one a building of the model "box 0".
+fn building_tile_of(height: u64) -> Vec<u8> {
+    let zigzag = |value: i32| ((value << 1) ^ (value >> 31)) as u32 as u64;
+    let packed = |values: &[u64]| values.iter().fold(Vec::new(), |mut out, value| { varint(&mut out, *value); out });
+    let mut layer = Vec::new();
+    field(&mut layer, 1, b"buildings");
+    for (id, corner, tags) in [(1, 500, &[0, 0, 1, 1, 2, 2][..]), (2, 2500, &[0, 0, 1, 1][..])] {
+        let mut feature = vec![1 << 3, id];
+        field(&mut feature, 2, &packed(tags));
+        feature.extend([3 << 3, 3]);
+        // A square of 800 units: the move, three lines, the close.
+        field(&mut feature, 4, &packed(&[9, zigzag(corner), zigzag(corner), 3 << 3 | 2, zigzag(800), 0, 0, zigzag(800), zigzag(-800), 0, 15]));
+        field(&mut layer, 2, &feature);
+    }
+    for key in ["kind", "height", "model"] {
+        field(&mut layer, 3, key.as_bytes());
+    }
+    let text = |value: &str| { let mut out = Vec::new(); field(&mut out, 1, value.as_bytes()); out };
+    let mut number = vec![5 << 3];
+    varint(&mut number, height);
+    for value in [text("building"), number, text("box 0")] {
+        field(&mut layer, 4, &value);
+    }
+    layer.extend([5 << 3, 0x80, 0x20, 15 << 3, 2]);
+    let mut tile = Vec::new();
+    field(&mut tile, 3, &layer);
+    tile
+}
+
+/// A building names the model that stands in for it, and while that model is
+/// drawn the building is not, whichever zoom its tile is of. Then back.
+#[test]
+fn a_drawn_model_hides_the_buildings_that_name_it_at_every_zoom() {
+    let models = model_archive("hiding", &[13, 14, 15, 16]);
+    let at = |zoom: u32| tile_at(zoom, 55.7539, 37.6208);
+    let tiles = (13..=16).map(|zoom| pmtiles::WriterTile { z: zoom as u8, x: at(zoom).0, y: at(zoom).1, data: building_tile_of(40) }).collect();
+    let buildings = models.with_file_name("buildings.pmtiles");
+    std::fs::write(&buildings, pmtiles::write_archive(tiles, pmtiles::Compression::None, pmtiles::TileType::Mvt).expect("an archive")).expect("the archive written");
+    let mut without = day();
+    without.building_tiles.source = Some(building_archive(buildings.clone()));
+    without.scene.extrusion.rise_seconds = 0.0;
+    let mut with = without.clone();
+    with.model_archive.archive_url = Some(models.to_string_lossy().into_owned());
+    let Some(mut engine) = engine_drawing(&tile_settings(), &without) else { return };
+    for zoom in [13.2, 14.2, 15.2, 16.5] {
+        engine.set_camera_position(55.7539, 37.6208, zoom, 0.0, 0.0).expect("Moscow");
+        for (settings, hidden) in [(&without, 0), (&with, 1), (&without, 0)] {
+            engine.set_settings(settings);
+            let stats = frame_with_models(&mut engine);
+            let tiles = stats.tile_stats;
+            assert_eq!((stats.model_tiles.drawn, tiles.hidden_building_tiles), (hidden, hidden), "camera {zoom}: {stats:?}");
+            assert_eq!((tiles.building_tiles, tiles.buildings), (1, 1), "camera {zoom}: {stats:?}");
+        }
+    }
+    // With no source there are no buildings: the map's own are not drawn in their place.
+    let mut none = without.clone();
+    none.building_tiles.source = None;
+    engine.set_settings(&none);
+    let tiles = frame_with_models(&mut engine).tile_stats;
+    assert_eq!((tiles.building_tiles, tiles.buildings, tiles.pending_building_tiles), (0, 0, 0));
+    let _ = std::fs::remove_file(buildings);
+    let _ = std::fs::remove_file(models);
 }
 
 #[test]
@@ -3085,7 +3195,8 @@ fn the_fixture_models_of_moscow_stand_among_its_buildings() {
     let middle = |axis: usize| f64::from(model.bounds_minimum[axis] + model.bounds_maximum[axis]) * 0.5 / 4096.0;
     let longitude = (9904.0 + middle(0)) / side * 360.0 - 180.0;
     let latitude = (std::f64::consts::PI * (1.0 - 2.0 * (5121.0 - middle(1)) / side)).sinh().atan().to_degrees();
-    engine.set_camera_position(latitude, longitude, 16.2, 0.4, 0.9).expect("the fixture's model");
+    // The fixture has models of zoom 14 alone, which a camera at 14 shows.
+    engine.set_camera_position(latitude, longitude, 14.6, 0.4, 0.9).expect("the fixture's model");
     let started = Instant::now();
     let stats = loop {
         let stats = frame_with_tiles(&mut engine);

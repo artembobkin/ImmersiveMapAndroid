@@ -78,7 +78,7 @@ fn the_terrain_of_zermatt_loads_on_the_workers_and_welds() {
     let Some(terrain) = fixture_terrain() else { return };
     let day = MapSettings::day("en");
     // The workers' map tiles come from nowhere: this loader runs the terrain's jobs alone.
-    let nowhere = TileSource::Addresses(TileAddresses::with_fetch("", 0, |_| Err::<Answer, _>(ArchiveError::Unreachable("no map tiles here".to_owned()))));
+    let nowhere = TileSource::Addresses(TileAddresses::with_fetch("", 0, |_, _| Err::<Answer, _>(ArchiveError::Unreachable("no map tiles here".to_owned()))));
     let parse = ParseSettings { style: day.style.clone(), labels: day.labels.clone(), trees_maximum_per_tile: 0, ground_flattening: day.ground_flattening.clone(), ground_relief_tile_zoom: None };
     let loader = TileLoader::without_gpu(nowhere, None, 3, parse);
     let source = ImmersiveMapTerrainSource { tile_url_template: format!("{}/{{z}}-{{x}}-{{y}}.webp", terrain.display()), encoding: GroundReliefEncoding::Terrarium, credit: None };

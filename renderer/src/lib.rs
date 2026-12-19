@@ -36,6 +36,7 @@ pub mod starfield;
 mod coverage_grid;
 pub mod tile_grid;
 pub mod tiles;
+pub mod versioned_tiles;
 pub mod vulkan;
 pub mod yuv;
 
@@ -48,7 +49,7 @@ pub use relief::settings::{GroundReliefEncoding, GroundReliefSettings, Immersive
 pub use relief::lifts::{TerrainSurroundings, TerrainSurroundingsKind};
 pub use map_camera::flight::{FlightAltitude, FlightRoute};
 pub use labels::prepare::LabelBaseSettings;
-pub use settings::{AttributionPosition, AttributionSettings, AttributionSize, GestureSettings, LabelGlyphs, MapSettings, ModelArchiveSettings, RenderLoopSettings, SettingsError, TileLoadingSettings};
+pub use settings::{AttributionPosition, AttributionSettings, AttributionSize, BuildingTilesSettings, GestureSettings, LabelGlyphs, MapSettings, ModelArchiveSettings, RenderLoopSettings, SettingsError, TileLoadingSettings};
 pub use scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit};
 pub use model_tiles::ModelTileStats;
 pub use scene::{AtmosphereSettings, ExtrusionSettings, FogSettings, GroundFogSettings, SceneLightSettings, SceneSettings, SpaceSettings, StarfieldSettings, TreeSettings};

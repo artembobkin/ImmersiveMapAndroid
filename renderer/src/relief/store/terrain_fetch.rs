@@ -67,8 +67,8 @@ impl TerrainFetch {
             return TerrainFetch::with_fetch(template, encoding, false, |path| {
                 let path = path.strip_prefix("file://").unwrap_or(path);
                 match std::fs::read(path) {
-                    Ok(body) => Ok(Answer { status: 200, retry_after: None, body }),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Answer { status: 404, retry_after: None, body: Vec::new() }),
+                    Ok(body) => Ok(Answer { status: 200, retry_after: None, etag: None, body }),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Answer { status: 404, retry_after: None, etag: None, body: Vec::new() }),
                     Err(error) => Err(ArchiveError::Unreachable(format!("{path}: {error}"))),
                 }
             });
@@ -82,7 +82,7 @@ impl TerrainFetch {
             if (200..300).contains(&status) {
                 response.body_mut().as_reader().read_to_end(&mut body).map_err(|error| unreachable(error.to_string()))?;
             }
-            Ok(Answer { status, retry_after: None, body })
+            Ok(Answer { status, retry_after: None, etag: None, body })
         })
     }
 
@@ -162,7 +162,7 @@ mod tests {
     const NONE: GroundReliefOcclusionKey = GroundReliefOcclusionKey { radius_metres: 0.0, directions: 8, resolution: 0 };
 
     fn answering(status: u16, body: Vec<u8>) -> impl Fn(&str) -> Result<Answer, ArchiveError> + Send + Sync + 'static {
-        move |_| Ok(Answer { status, retry_after: None, body: body.clone() })
+        move |_| Ok(Answer { status, retry_after: None, etag: None, body: body.clone() })
     }
 
     #[test]
@@ -178,7 +178,7 @@ mod tests {
         let png = terrarium_png(4, 1000);
         let fetch = TerrainFetch::with_fetch("https://t.example/{z}/{x}/{y}.png", GroundReliefEncoding::Terrarium, false, move |url| {
             log.lock().expect("not poisoned").push(url.to_owned());
-            Ok(Answer { status: 200, retry_after: None, body: png.clone() })
+            Ok(Answer { status: 200, retry_after: None, etag: None, body: png.clone() })
         });
         let key = GroundReliefOcclusionKey::new(3000.0, 8, 16);
         let Ok(GroundReliefTerrainResponse::Heights(heights)) = fetch.heights(TILE, key, None) else { panic!("heights") };
@@ -236,7 +236,7 @@ mod tests {
         let png = terrarium_png(2, 700);
         let fetch = TerrainFetch::with_fetch("https://t.example/{z}/{x}/{y}.png", GroundReliefEncoding::Terrarium, true, move |_| {
             *count.lock().expect("not poisoned") += 1;
-            Ok(Answer { status: 200, retry_after: None, body: png.clone() })
+            Ok(Answer { status: 200, retry_after: None, etag: None, body: png.clone() })
         });
         for _ in 0..2 {
             assert!(matches!(fetch.heights(TILE, NONE, Some(&cache)), Ok(GroundReliefTerrainResponse::Heights(heights)) if heights.max_metres == 700.0));
