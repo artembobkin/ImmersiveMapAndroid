@@ -110,14 +110,14 @@ fun rememberImmersiveMapState(): ImmersiveMapState = remember { ImmersiveMapStat
  * all, so the ground is empty where terrain waits.
  * [pendingSceneModelMeshCount] is the scene models whose mesh has not
  * finished loading: the models the app placed itself
- * ([ImmersiveMapSceneModelsController]). The tiles of a model archive are
- * counted apart: [modelTileCount] is the archive's tiles the frame wants,
- * those under the map tiles in view, each of its ground's zoom, and the
- * ones next to them (zero on a map without an archive, on the globe and
- * below the zoom the models appear at), and [pendingModelTileCount] those of them
+ * ([ImmersiveMapSceneModelsController]). The model tiles are counted
+ * apart: [modelTileCount] is the model tiles the frame wants, those under
+ * the map tiles in view, each of its ground's zoom, and the ones next to
+ * them (zero on a map without a source of models, on the globe and below
+ * the zoom the models appear at), and [pendingModelTileCount] those of them
  * not loaded yet. The buildings their models stand in for are drawn until
  * they are, so the frame has no hole there, but the city is not yet the
- * one the archive holds. [pendingLayerMeshCount] is the app's layers
+ * one the tiles hold. [pendingLayerMeshCount] is the app's layers
  * whose mesh is not built yet.
  */
 data class ImmersiveMapRenderedFrame(

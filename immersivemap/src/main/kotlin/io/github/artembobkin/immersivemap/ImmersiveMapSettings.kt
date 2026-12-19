@@ -1069,10 +1069,10 @@ class ImmersiveMapSettings private constructor(
     )
 
     /**
-     * The evening and the night of the models of the model archive
-     * ([modelArchive]): their walls darken evenly with [darkness], and the
-     * lights in their windows and signs switch on and off at thresholds of
-     * it. The extruded buildings, the ground, the roads and the app's own
+     * The evening and the night of the models of the map's buildings
+     * ([modelTileURLTemplate], [modelArchive]): their walls darken evenly
+     * with [darkness], and the lights in their windows and signs switch on
+     * and off at thresholds of it. The extruded buildings, the ground, the roads and the app's own
      * 3D models take the colours of the style and do not follow it.
      * [darkness] is 0 for the day and 1 for the night, the evening about
      * 0.4: a value outside the range is held to it, and one that is not a
@@ -1217,13 +1217,13 @@ class ImmersiveMapSettings private constructor(
 
     /**
      * Loads the 3D models of the map's buildings from an archive of model
-     * tiles. A map shows the models of the hosted archive in the engine's
-     * style files, and this points it at another one:
+     * tiles, in place of the tiles by address the engine's style files name:
      *
      *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
      *         .modelArchive("https://tiles.example.com/models.pmtiles")
      *
-     * `modelArchive(null)` turns the models off.
+     * `modelArchive(null)` turns the models off, wherever they came from.
+     * Models by address are [modelTileURLTemplate].
      *
      * The archive is one PMTiles v3 file whose tiles hold models ready for
      * the GPU, in the tiles of zooms 13 to 16, lighter in the coarser
@@ -1237,9 +1237,9 @@ class ImmersiveMapSettings private constructor(
      *
      * The models show on the flat map and follow the map's rings, as the
      * buildings do: ground the map shows in tiles of a zoom shows the
-     * models of the archive's tiles of that zoom, so they get lighter
+     * models of the model tiles of that zoom, so they get lighter
      * toward the horizon. A camera closer than zoom 16 sees the zoom 16
-     * tiles. No zoom shows another's tiles: an archive without a zoom has
+     * tiles. No zoom shows another's tiles: a source without a zoom has
      * no models there. While a tile is on its way, the models that stood
      * on its ground stay. While a model is drawn, the building of the
      * building tiles that names it is not ([buildingTiles]).
@@ -1249,6 +1249,7 @@ class ImmersiveMapSettings private constructor(
      */
     fun modelArchive(archiveUrl: String?, headers: Map<String, String> = emptyMap()) = changed(
         MODEL_ARCHIVE_URL to (archiveUrl?.json() ?: NULL),
+        "modelArchive.tileURLTemplate" to NULL,
         "modelArchive.requestHeaders" to JSONObject(headers).toString(),
     )
 
@@ -1260,17 +1261,36 @@ class ImmersiveMapSettings private constructor(
     fun modelArchive(archive: ImmersiveMapTileArchive, headers: Map<String, String> = emptyMap()) = modelArchive(archive.location, headers)
 
     /**
-     * How the models of the model archive load and draw. A null is left
-     * as it is, and the values hold whichever archive [modelArchive]
-     * names, before or after it:
+     * Loads the 3D models of the map's buildings from model tiles by
+     * address, in place of the ones the style file names:
+     *
+     *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
+     *         .modelTileURLTemplate("https://tiles.example.com/models/{z}/{x}/{y}.tile")
+     *
+     * The tiles are asked for at zooms 13 to 16, and HTTP 204 is a tile
+     * with no models. Each is kept on disk with its ETag, and a session
+     * asks the host once whether it has changed. The query string is sent
+     * as written, and [headers] are added to every request. The tiles hold
+     * and show what those of an archive do ([modelArchive]).
+     */
+    fun modelTileURLTemplate(template: String, headers: Map<String, String> = emptyMap()) = changed(
+        MODEL_ARCHIVE_URL to NULL,
+        "modelArchive.tileURLTemplate" to template.json(),
+        "modelArchive.requestHeaders" to JSONObject(headers).toString(),
+    )
+
+    /**
+     * How the models load and draw, wherever they come from. A null is
+     * left as it is, and the values hold whichever source [modelArchive]
+     * or [modelTileURLTemplate] names, before or after it:
      *
      *     settings.modelArchiveSettings(minimumZoom = 14.0)
      *
      * [memoryBudgetInBytes] is the GPU memory the loaded model tiles may
      * hold and [diskCacheSizeInBytes] the quota of those kept on disk.
      * [depthBias] draws the models nearer in depth than they stand, by a
-     * share of their distance from the camera, by the camera zoom, for an
-     * archive whose models stand over buildings that do not name them. It
+     * share of their distance from the camera, by the camera zoom, for
+     * tiles whose models stand over buildings that do not name them. It
      * is 0 in the engine's style files.
      *
      * [minimumZoom] is the camera zoom the models draw from, 13 in the
@@ -1304,9 +1324,9 @@ class ImmersiveMapSettings private constructor(
      * its ETag, and a session asks the host once whether it has changed.
      * [headers] are added to every request.
      *
-     * A building may name the model of the model archive that stands in for
-     * it ([modelArchive]): the building is drawn until the model is, and not
-     * drawn while the model is.
+     * A building may name the model that stands in for it
+     * ([modelTileURLTemplate], [modelArchive]): the building is drawn until
+     * the model is, and not drawn while the model is.
      */
     fun buildingTiles(tileUrlTemplate: String?, headers: Map<String, String> = emptyMap()) = changed(
         BUILDING_ARCHIVE_URL to NULL,

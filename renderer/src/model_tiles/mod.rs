@@ -1,19 +1,20 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
-//! The models of the model archive (`modelArchive` of the style file),
-//! drawn (the Swift engine's `ModelTileRenderSubsystem`): each frame names
+//! The models of the map's buildings (`modelArchive` of the style file),
+//! read by address or from an archive and drawn (the Swift engine's
+//! `ModelTileRenderSubsystem`): each frame names
 //! the model tiles in and round the view, takes the ones the store has on
 //! the GPU, and draws each in the scene models' layer and into the light's
 //! windows. A tile's models are one mesh in the tile's space with one
 //! array of textures, so a tile is one draw under the matrix the map's own
 //! buildings of that tile take, and the models lie on the flat map as the
 //! buildings do. Like the buildings, they draw on the flat map only, from
-//! the archive's zoom on, each tile coming up out of the ground.
+//! the settings' zoom on, each tile coming up out of the ground.
 //!
 //! Which tiles those are is the map's own answer: the rings the map draws
 //! its ground by give each piece of ground its zoom, and the models there
-//! come from the archive's tile of that zoom (`planner::wanted_tiles`), as
+//! come from the model tile of that zoom (`planner::wanted_tiles`), as
 //! the buildings do. So the models far from the camera are the light ones of
 //! the coarse tiles. Which tiles draw while some are on their way is
 //! `planner::plan`'s answer.
@@ -55,7 +56,7 @@ use crate::tiles::archive::Archive;
 use crate::tiles::buildings::{ExtrusionRise, STANDING_DEPTH, STANDING_STENCIL, SharedStanding};
 use crate::tiles::pipelines::{globe_shader, stencil};
 use crate::tiles::subsystem::{SharedCasters, SharedGroup};
-use crate::versioned_tiles::source::{TileBytes, VersionedTileSource};
+use crate::versioned_tiles::source::{Location, TileBytes, VersionedTileSource};
 use crate::versioned_tiles::store::{Fetched, Loaded, VersionedTileStore};
 use crate::versioned_tiles::{Kind, share_ground};
 use crate::vulkan::image::LevelTexels;
@@ -65,16 +66,11 @@ use crate::vulkan::ring::FRAMES;
 use crate::vulkan::shader::Shader;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pass, Pipeline, PipelineDescription, Resource, Sampler, VulkanError};
 
-/// The archive of models the engine's style files name.
-pub const HOSTED_ARCHIVE_URL: &str = "https://tiles.immersivemap.dev/models.pmtiles";
-/// The hosted archive's tiles by address, at zooms 13 to 16, each with an ETag of its own.
-pub const HOSTED_TILE_URL_TEMPLATE: &str = "https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile";
-
 /// The model tiles as they are loaded, at the zooms of the pyramid (`planner::ZOOMS`).
 pub const KIND: Kind = Kind { name: "model tiles", folder: "immersivemap-model-tiles", layout: "v1", extension: "immt", zooms: &[13, 14, 15, 16], archive: Archive::of_model_tiles, loads: 4 };
 
-/// What to check when the archive does not answer.
-const SOURCE_HINT: &str = "Check that modelArchive names a PMTiles archive of model tiles.";
+/// What to check when the source does not answer.
+const SOURCE_HINT: &str = "Check that modelArchive names the addresses or a PMTiles archive of model tiles.";
 
 /// The ids of the models drawn this frame, by which the map's buildings
 /// they stand in for are hidden: written by the model tiles, which update
@@ -201,9 +197,9 @@ impl Maker {
         match self.mesh(tile, data) {
             Ok((mesh, cost)) => Loaded::Mesh { mesh, cost },
             Err(MakeError::Unreadable(why)) => {
-                // The bytes may be a kept file cut short: without it the archive is read again.
+                // The bytes may be a kept file cut short: without it the source is read again.
                 bytes.discard(tile);
-                log::warn!("model tile {}/{}/{} cannot be read ({why}). Its models are not drawn. Check that the model archive was baked for this version of the engine.", tile.z, tile.x, tile.y);
+                log::warn!("model tile {}/{}/{} cannot be read ({why}). Its models are not drawn. Check that the model tiles were baked for this version of the engine.", tile.z, tile.x, tile.y);
                 Loaded::Empty
             }
             Err(MakeError::Gpu(error)) => {
@@ -283,12 +279,20 @@ pub struct ModelTileStats {
     pub resident_bytes: u64,
 }
 
-/// The archive a store reads, and what it was made with: another of these is another store.
+/// The source a store reads, and what it was made with: another of these is another store.
 #[derive(Debug, Clone, PartialEq)]
 struct StoreKey {
-    url: String,
+    location: Location,
     headers: Vec<(String, String)>,
     disk_bytes: u64,
+}
+
+impl StoreKey {
+    /// What the settings ask for, `None` where they name no source.
+    fn of(settings: &ModelArchiveSettings) -> Option<StoreKey> {
+        let location = settings.source.clone()?;
+        Some(StoreKey { location, headers: settings.request_headers.clone(), disk_bytes: settings.disk_cache_size_in_bytes })
+    }
 }
 
 fn draws_of(device: &Arc<Device>, layout: &GroupLayout, records: usize) -> Result<(Buffer, Group), VulkanError> {
@@ -329,7 +333,7 @@ struct WantedOf {
     reach: Option<i32>,
 }
 
-/// The archive's models, drawn.
+/// The models of the model tiles, drawn.
 pub struct ModelTilesSubsystem {
     device: Arc<Device>,
     pipelines: Pipelines,
@@ -353,7 +357,7 @@ pub struct ModelTilesSubsystem {
     cache_dir: Option<PathBuf>,
     clears_disk: bool,
     decodes_textures: bool,
-    /// The archive's store, `None` for a map without a model archive.
+    /// The tiles' store, `None` for a map whose settings name no source of models.
     store: Option<(StoreKey, VersionedTileStore<ModelTileMesh>)>,
     rise: ExtrusionRise<Slot>,
     /// The tiles the last frame drew, which stay on screen while the tiles in their place load.
@@ -433,7 +437,7 @@ impl ModelTilesSubsystem {
         Ok(subsystem)
     }
 
-    /// Takes new settings. Another archive, other headers or another disk
+    /// Takes new settings. Another source, other headers or another disk
     /// quota is another store, and the tiles load again. The rest applies
     /// to the open map.
     pub fn set_settings(&mut self, settings: &ModelArchiveSettings, rise_seconds: f64) {
@@ -456,13 +460,10 @@ impl ModelTilesSubsystem {
     }
 
     fn remake_store(&mut self) {
-        let key = self.settings.archive_url.as_ref().map(|url| StoreKey { url: url.clone(), headers: self.settings.request_headers.clone(), disk_bytes: self.settings.disk_cache_size_in_bytes });
-        match (key, &mut self.store) {
+        match (StoreKey::of(&self.settings), &mut self.store) {
             (Some(key), Some((held, store))) if *held == key => store.set_cost_limit(self.settings.memory_budget_in_bytes),
             (Some(key), _) => {
-                // The hosted archive's tiles are read at their addresses.
-                let template = (key.url == HOSTED_ARCHIVE_URL).then_some(HOSTED_TILE_URL_TEMPLATE);
-                let source = VersionedTileSource::of_archive(KIND, &key.url, template, &key.headers, self.cache_dir.as_deref(), key.disk_bytes, self.clears_disk);
+                let source = VersionedTileSource::new(KIND, &key.location, &key.headers, self.cache_dir.as_deref(), key.disk_bytes, self.clears_disk);
                 self.set_bytes(key, Arc::new(source));
             }
             (None, _) => self.store = None,
@@ -756,6 +757,28 @@ mod tests {
     #[test]
     fn the_tiles_are_asked_for_at_the_zooms_of_the_pyramid() {
         assert_eq!(KIND.zooms, planner::ZOOMS.collect::<Vec<_>>());
+    }
+
+    /// Another template, archive, set of headers or disk quota is another store, and how the models are drawn is not.
+    #[test]
+    fn the_store_is_another_with_another_source() {
+        let settings = crate::settings::MapSettings::day("en").model_archive;
+        let key = |change: &dyn Fn(&mut ModelArchiveSettings)| {
+            let mut changed = settings.clone();
+            change(&mut changed);
+            StoreKey::of(&changed)
+        };
+        let held = StoreKey::of(&settings);
+        assert!(held.is_some());
+        let template = "https://example.org/own/{z}/{x}/{y}.tile";
+        let addressed = key(&|settings| settings.source = Some(Location::Addresses(template.to_owned())));
+        assert_eq!(addressed.as_ref().map(|key| &key.location), Some(&Location::Addresses(template.to_owned())));
+        assert_ne!(addressed, held);
+        assert_ne!(key(&|settings| settings.source = Some(Location::Archive(template.to_owned()))), addressed);
+        assert_ne!(key(&|settings| settings.request_headers = vec![("X-Key".to_owned(), "a".to_owned())]), held);
+        assert_ne!(key(&|settings| settings.disk_cache_size_in_bytes = 0), held);
+        assert_eq!(key(&|settings| (settings.memory_budget_in_bytes, settings.minimum_zoom) = (0, 15.0)), held);
+        assert_eq!(key(&|settings| settings.source = None), None);
     }
 
     #[test]

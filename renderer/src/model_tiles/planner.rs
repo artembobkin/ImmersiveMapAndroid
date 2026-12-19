@@ -9,7 +9,7 @@
 //! Until it is, the ground keeps the models it had: a loaded coarser tile
 //! stands in for the tiles in it, or the loaded finer ones for the tile they
 //! lie in, and the swap is one frame. Nothing is loaded for a stand-in, and
-//! none stands in for a tile the archive does not have: ground with no tile
+//! none stands in for a tile the source does not have: ground with no tile
 //! of its own zoom has no models.
 //!
 //! No ground is drawn twice because the tiles are a pyramid: a tile holds
@@ -27,7 +27,7 @@ use map_visibility::rules::FlatRingBand;
 pub use crate::versioned_tiles::Tile;
 use crate::versioned_tiles::{children, tile_over};
 
-/// The zooms an archive holds model tiles of. A closer camera sees the
+/// The zooms there are model tiles of. A closer camera sees the
 /// deepest zoom's tiles.
 pub const ZOOMS: RangeInclusive<i32> = 13..=16;
 
@@ -58,7 +58,7 @@ pub enum TileState {
     Ready,
     /// On its way.
     Pending,
-    /// Not in the archive, or not to be had for now.
+    /// Not in the source, or not to be had for now.
     Absent,
 }
 
@@ -165,7 +165,7 @@ mod tests {
     }
 
     /// The draws over `wanted` with some of it ready, some on its way and the
-    /// rest not in the archive, `loaded` on the GPU beside them and `shown`
+    /// rest not in the source, `loaded` on the GPU beside them and `shown`
     /// drawn by the last frame.
     fn drawn(wanted: &[Tile], ready: &[Tile], pending: &[Tile], loaded: &[Tile], shown: &[Tile]) -> Vec<Slot> {
         let state = |tile: Tile| if ready.contains(&tile) { TileState::Ready } else if pending.contains(&tile) { TileState::Pending } else { TileState::Absent };
@@ -250,7 +250,7 @@ mod tests {
 
     /// Ground whose own tile has no models shows no other zoom's.
     #[test]
-    fn nothing_stands_in_for_a_tile_the_archive_does_not_have() {
+    fn nothing_stands_in_for_a_tile_the_source_does_not_have() {
         assert!(drawn(&middle()[..1], &[], &[], &[COARSE, fine()[0]], &[]).is_empty());
     }
 }

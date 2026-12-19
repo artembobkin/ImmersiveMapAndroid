@@ -1384,7 +1384,7 @@ impl ImmersiveMapEngine {
 
     /// The model archive's tiles the last frame wanted: those under the
     /// map tiles in view, each of its ground's zoom, and the ones next to
-    /// them. Zero without an archive, on the globe and below the zoom the models appear at.
+    /// them. Zero without a source of models, on the globe and below the zoom the models appear at.
     pub fn model_tile_count(&self) -> u32 {
         self.engine().wanted_model_tiles() as u32
     }

@@ -259,9 +259,9 @@ class MainActivity : ComponentActivity() {
                         .groundRelief(isEnabled = relief)
                         // The grid, when it is on, is the tiles of one zoom.
                         .tileGridSettings(zoomRange = 14..14)
-                        // The Swift engine's README frames: the buildings raised, the names in English, the hosted model archive.
+                        // The Swift engine's README frames: the buildings raised, the names in English. The hosted models are the style file's.
                         .let { settings -> archive?.let { settings.tileArchive(if (it.startsWith("asset:")) ImmersiveMapTileArchive.asset(it.removePrefix("asset:")) else ImmersiveMapTileArchive.file(File(it))) } ?: settings }
-                        .let { if (clean) it.mapTheme { flag("features.buildingExtrusion", true) }.labelSettings(language = "en").modelArchive(HOSTED_MODEL_ARCHIVE) else it }
+                        .let { if (clean) it.mapTheme { flag("features.buildingExtrusion", true) }.labelSettings(language = "en") else it }
                 }
                 // Composables of the app's own over places of the map: each counts its taps.
                 val annotations = remember {
@@ -435,9 +435,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
-
-/** The hosted archive of building models, which the README's frames of the Swift engine read. */
-private const val HOSTED_MODEL_ARCHIVE = "https://tiles.immersivemap.dev/models.pmtiles"
 
 /** What the button of the darkness goes through: the style file's, then from the evening to the night and back to the day. */
 private val DARKNESS_STEPS = listOf(null, 0.2, 0.4, 0.7, 1.0, 0.0)

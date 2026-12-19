@@ -211,16 +211,17 @@ pub struct TileLoadingSettings {
     pub disk_bytes: u64,
 }
 
-/// The archive of 3D models drawn over the map in place of some of its
-/// buildings, and how they are loaded and drawn: the style file's
-/// `modelArchive`. The models are streamed as tiles of the zooms 13
-/// to 16, lighter in the coarser ones (`model_tiles`).
+/// The 3D models drawn over the map in place of some of its buildings,
+/// and how they are loaded and drawn: the style file's `modelArchive`.
+/// The models are streamed as tiles of the zooms 13 to 16, lighter in the
+/// coarser ones (`model_tiles`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelArchiveSettings {
-    /// The PMTiles archive of model tiles (`archiveURL`): an address, or
-    /// the path of a file. `None` is a map without models.
-    pub archive_url: Option<String>,
-    /// What every request for the archive carries (`requestHeaders`).
+    /// Where the tiles are: a PMTiles archive (`archiveURL`), or a tile by
+    /// its address (`tileURLTemplate`) where no archive is named. `None` is
+    /// a map without models.
+    pub source: Option<Location>,
+    /// What every request carries, for a tile by address or for the archive (`requestHeaders`).
     pub request_headers: Vec<(String, String)>,
     /// The GPU memory the loaded tiles may hold (`memoryBudgetInBytes`).
     /// The tiles in view stay whatever they cost, and the ones left behind
@@ -251,6 +252,8 @@ impl ModelArchiveSettings {
 
 #[derive(Deserialize)]
 struct ModelArchiveRepr {
+    #[serde(rename = "tileURLTemplate")]
+    tile_url_template: Option<String>,
     #[serde(rename = "archiveURL")]
     archive_url: Option<String>,
     #[serde(rename = "requestHeaders")]
@@ -268,7 +271,7 @@ struct ModelArchiveRepr {
 impl From<ModelArchiveRepr> for ModelArchiveSettings {
     fn from(repr: ModelArchiveRepr) -> ModelArchiveSettings {
         ModelArchiveSettings {
-            archive_url: repr.archive_url.filter(|url| !url.is_empty()),
+            source: Location::named(repr.archive_url, repr.tile_url_template),
             request_headers: repr.request_headers.into_iter().collect(),
             memory_budget_in_bytes: repr.memory_budget_in_bytes.max(0.0) as u64,
             disk_cache_size_in_bytes: repr.disk_cache_size_in_bytes.max(0.0) as u64,
@@ -311,9 +314,8 @@ struct BuildingTilesRepr {
 
 impl From<BuildingTilesRepr> for BuildingTilesSettings {
     fn from(repr: BuildingTilesRepr) -> BuildingTilesSettings {
-        let named = |url: Option<String>| url.filter(|url| !url.is_empty());
         BuildingTilesSettings {
-            source: named(repr.archive_url).map(Location::Archive).or_else(|| named(repr.tile_url_template).map(Location::Addresses)),
+            source: Location::named(repr.archive_url, repr.tile_url_template),
             request_headers: repr.request_headers.into_iter().collect(),
             memory_budget_in_bytes: repr.memory_budget_in_bytes.max(0.0) as u64,
             disk_cache_size_in_bytes: repr.disk_cache_size_in_bytes.max(0.0) as u64,
@@ -409,7 +411,7 @@ pub struct MapSettings {
     pub pins: PinSettings,
     /// The grid of tiles an app's user picks tiles on (`tileGrid`), drawn when the app attaches one.
     pub tile_grid: TileGridSettings,
-    /// The archive of 3D models and how they are drawn (`modelArchive`).
+    /// The 3D models of the map's buildings and how they are drawn (`modelArchive`).
     pub model_archive: ModelArchiveSettings,
     /// The map's buildings from zoom 13 on (`buildingTiles`).
     pub building_tiles: BuildingTilesSettings,
@@ -1432,6 +1434,8 @@ mod tests {
             ("camera.bearingFollowEnabled", "false"),
             ("camera.bearingFollowHalfLife", "0.1"),
             ("tiles.network.tileRequestHeaders", r#"{"Authorization":"Bearer of-a-test"}"#),
+            ("modelArchive.tileURLTemplate", r#""https://example.org/models/{z}/{x}/{y}.tile""#),
+            ("modelArchive.tileURLTemplate", "null"),
             ("modelArchive.archiveURL", r#""https://example.org/models.pmtiles""#),
             ("modelArchive.archiveURL", "null"),
             ("modelArchive.requestHeaders", r#"{"Authorization":"Bearer of-a-test"}"#),
@@ -1564,7 +1568,7 @@ mod tests {
         assert_eq!((badge.text_color, badge.shows_engine_credit, badge.scroll_speed), (Some([0.1, 0.2, 0.3, 0.5]), false, 45.0));
         assert_eq!(badge.attribution_override, Some(Attribution::new(vec![AttributionCredit::in_zooms("© A survey", 2.0..9.0)], None)));
         let models = &settings.model_archive;
-        assert_eq!((models.archive_url.as_deref(), models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (None, 1_048_576, 0));
+        assert_eq!((&models.source, models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (&None, 1_048_576, 0));
         assert_eq!(models.request_headers, [("Authorization".to_owned(), "Bearer of-a-test".to_owned())]);
         assert_eq!(models.minimum_zoom, 13.0);
         // The curve of the test runs to one, and a model is drawn nearer by a quarter of its distance at most.
@@ -1631,15 +1635,37 @@ mod tests {
         assert_eq!(example.tile_source, TileArchiveLocation::Url("https://example.com/planet.pmtiles".to_owned()));
     }
 
-    /// The shipped files name the hosted archive of models, drawn from camera zoom 13 and no nearer than they stand.
+    /// The shipped files name the hosted models by address, drawn from camera zoom 13 and no nearer than they stand.
     #[test]
     fn the_shipped_files_draw_the_hosted_models() {
         let models = MapSettings::day("en").model_archive;
-        assert_eq!(models.archive_url.as_deref(), Some(crate::model_tiles::HOSTED_ARCHIVE_URL));
+        assert_eq!(models.source, Some(Location::Addresses("https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile".to_owned())));
+        assert!(models.request_headers.is_empty());
         assert_eq!((models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (134_217_728, 536_870_912));
         assert_eq!(models.minimum_zoom, 13.0);
         assert_eq!([13.0, 14.0, 17.0].map(|zoom| models.depth_bias_at(zoom)), [0.0; 3]);
         assert_eq!(MapSettings::night("en").model_archive, models);
+    }
+
+    /// The models' source is the file's word for word: an archive goes before an address, whatever address is named is the one read, and neither is no source.
+    #[test]
+    fn the_models_source_is_an_archive_or_addresses_or_none() {
+        let day = map_style_file::presets::DAY_FILE;
+        let source = |changes: &[(&str, &str)]| {
+            let changes: Vec<_> = changes.iter().map(|(name, value)| change(&format!("modelArchive.{name}"), value)).collect();
+            MapSettings::from_style_file(&style_file_with(day, &changes).unwrap(), "en").unwrap().model_archive.source
+        };
+        let (archive, template) = (r#""/data/models.pmtiles""#, r#""https://example.org/own/{z}/{x}/{y}.tile?key=a""#);
+        let archived = Some(Location::Archive("/data/models.pmtiles".to_owned()));
+        let addressed = Some(Location::Addresses("https://example.org/own/{z}/{x}/{y}.tile?key=a".to_owned()));
+        assert_eq!(source(&[("archiveURL", archive), ("tileURLTemplate", template)]), archived);
+        // An archive named over the shipped file goes before the address the file has.
+        assert_eq!(source(&[("archiveURL", archive)]), archived);
+        assert_eq!(source(&[("tileURLTemplate", template)]), addressed);
+        // What the library's `modelArchive(null)` sets: neither.
+        assert_eq!(source(&[("archiveURL", "null"), ("tileURLTemplate", "null")]), None);
+        // An archive on the hosted tiles' host is an archive as any other.
+        assert_eq!(source(&[("archiveURL", r#""https://tiles.immersivemap.dev/models.pmtiles""#)]), Some(Location::Archive("https://tiles.immersivemap.dev/models.pmtiles".to_owned())));
     }
 
     /// The shipped files stand the hosted buildings from zoom 13 on.

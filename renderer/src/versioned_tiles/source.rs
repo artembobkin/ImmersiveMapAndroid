@@ -55,6 +55,15 @@ pub enum Location {
     Addresses(String),
 }
 
+impl Location {
+    /// The source a style file's two settings name: the archive where there
+    /// is one, else the tiles by address, else none. An empty text names nothing.
+    pub fn named(archive_url: Option<String>, tile_url_template: Option<String>) -> Option<Location> {
+        let named = |url: Option<String>| url.filter(|url| !url.is_empty());
+        named(archive_url).map(Location::Archive).or_else(|| named(tile_url_template).map(Location::Addresses))
+    }
+}
+
 /// What the source says of a tile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -103,17 +112,13 @@ fn version_name(etag: &str) -> String {
 
 impl VersionedTileSource {
     /// The source of the tiles at `location`, every request carrying
-    /// `headers`, keeping up to `quota` bytes of them under `cache_dir`.
+    /// `headers`, keeping up to `quota` bytes of them under `cache_dir`, in
+    /// a folder of the archive's URL or the addresses' template.
     pub fn new(kind: Kind, location: &Location, headers: &[(String, String)], cache_dir: Option<&Path>, quota: u64, clears: bool) -> VersionedTileSource {
-        match location {
-            Location::Archive(url) => VersionedTileSource::of_archive(kind, url, None, headers, cache_dir, quota, clears),
-            Location::Addresses(template) => VersionedTileSource::of_archive(kind, template, Some(template), headers, cache_dir, quota, clears),
-        }
-    }
-
-    /// The source of the archive at `url`, its tiles read at their own
-    /// addresses where a `template` names them. The cache is the archive's either way.
-    pub fn of_archive(kind: Kind, url: &str, template: Option<&str>, headers: &[(String, String)], cache_dir: Option<&Path>, quota: u64, clears: bool) -> VersionedTileSource {
+        let (url, addressed) = match location {
+            Location::Archive(url) => (url, None),
+            Location::Addresses(template) => (template, Some(TileAddresses::new(template, u8::MAX, headers.to_vec()))),
+        };
         let (location, headers_of) = (url.to_owned(), headers.to_vec());
         let file = ArchiveFile::of_location(url);
         let opens = move || {
@@ -123,7 +128,6 @@ impl VersionedTileSource {
             };
             (kind.archive)(ranges)
         };
-        let addressed = template.map(|template| TileAddresses::new(template, u8::MAX, headers.to_vec()));
         VersionedTileSource::with(kind, Box::new(opens), url, addressed, cache_dir, quota, clears)
     }
 
@@ -142,12 +146,7 @@ impl VersionedTileSource {
         identity.hash(&mut hasher);
         let folder = root.filter(|_| quota > 0).map(|root| root.join(kind.layout).join(format!("{:016x}", hasher.finish())));
         let version = if addressed.is_some() {
-            // Each tile has its own ETag, so one folder: the uploads' folders of the archive read before are left behind.
-            for entry in folder.iter().flat_map(std::fs::read_dir).flatten().flatten() {
-                if entry.file_name() != ADDRESSED {
-                    let _ = std::fs::remove_dir_all(entry.path()).or_else(|_| std::fs::remove_file(entry.path()));
-                }
-            }
+            // Each tile has its own ETag, so one folder.
             ADDRESSED.to_owned()
         } else {
             let remembered = folder.as_ref().and_then(|folder| std::fs::read_to_string(folder.join(CURRENT_FILE)).ok()).filter(|name| !name.is_empty());
@@ -530,14 +529,55 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&cache);
     }
 
+    /// A host on this machine that answers one request with `answer`, and what it was asked.
+    fn served_once(answer: &'static [u8]) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+        let host = format!("http://{}", listener.local_addr().expect("its address"));
+        let asked = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("a request");
+            let (mut request, mut part) = (Vec::new(), [0; 1024]);
+            while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                let read = stream.read(&mut part).expect("the request");
+                assert!(read > 0, "the request ended before its headers did");
+                request.extend_from_slice(&part[..read]);
+            }
+            stream.write_all(answer).expect("the answer sent");
+            String::from_utf8(request).expect("a request's text")
+        });
+        (host, asked)
+    }
+
+    /// The template named is the one read, whatever it is, with its query string and the headers.
     #[test]
-    fn the_uploads_of_the_archive_read_before_are_removed() {
-        let cache = cache_folder("uploads");
-        let host = Host::default();
-        let old = host.source(&cache).file(HELD).expect("a file").parent().expect("the folder").with_file_name("0123456789abcdef");
-        std::fs::create_dir_all(&old).expect("a folder");
-        let _ = host.source(&cache);
-        assert!(!old.exists());
+    fn the_tiles_are_asked_for_at_the_template_named_with_the_headers() {
+        let cache = cache_folder("template");
+        let headers = [("X-Key".to_owned(), "of-a-test".to_owned())];
+        let read = |answer| {
+            let (host, asked) = served_once(answer);
+            let source = VersionedTileSource::new(KIND, &Location::Addresses(format!("{host}/own/{{z}}-{{x}}-{{y}}.bin?key=a")), &headers, Some(&cache), 1 << 20, false);
+            let outcome = source.tile(HELD).ok();
+            let request = asked.join().expect("the host");
+            assert!(request.starts_with("GET /own/14-9904-5120.bin?key=a HTTP/1.1\r\n"), "{request}");
+            assert!(request.to_ascii_lowercase().contains("x-key: of-a-test\r\n"), "{request}");
+            outcome
+        };
+        assert_eq!(read(b"HTTP/1.1 200 OK\r\nETag: \"t1\"\r\nContent-Length: 6\r\nConnection: close\r\n\r\nmodels"), Some(Outcome::Tile(b"models".to_vec())));
+        assert_eq!(read(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"), Some(Outcome::Missing));
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    /// Two sources never read one another's kept tiles, and the same source finds its own.
+    #[test]
+    fn the_disk_keeps_the_tiles_of_each_source_apart() {
+        let cache = cache_folder("sources");
+        let file = |location: Location| VersionedTileSource::new(KIND, &location, &[], Some(&cache), 1 << 20, false).file(HELD).expect("a file");
+        let addresses = |host: &str| Location::Addresses(format!("https://{host}/models/{{z}}/{{x}}/{{y}}.tile"));
+        let archive = || Location::Archive("https://a.example.com/models.pmtiles".to_owned());
+        assert_eq!(file(addresses("a.example.com")), file(addresses("a.example.com")));
+        assert_ne!(file(addresses("a.example.com")), file(addresses("b.example.com")));
+        assert_ne!(file(addresses("a.example.com")), file(archive()));
+        assert_eq!(file(archive()), file(archive()));
         let _ = std::fs::remove_dir_all(&cache);
     }
 }

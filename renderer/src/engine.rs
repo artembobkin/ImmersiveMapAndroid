@@ -397,8 +397,8 @@ pub struct MapEngine {
     /// The app's 3D models, made when the map first has one, and what reads their files.
     scene_models: Option<SceneModelsSubsystem>,
     model_files: Arc<dyn ModelFiles>,
-    /// The model archive's tiles, made by the first frame that draws from
-    /// the archive's zoom, the settings they are drawn by, and where they
+    /// The model tiles, made by the first frame that draws from
+    /// the models' zoom, the settings they are drawn by, and where they
     /// are kept on disk and whether that is emptied first.
     model_tiles: Option<ModelTilesSubsystem>,
     model_archive: crate::settings::ModelArchiveSettings,
@@ -1211,9 +1211,9 @@ impl MapEngine {
         self.model_tiles.as_mut()
     }
 
-    /// Makes what draws the model archive's tiles, for a map that has an archive.
+    /// Makes what draws the model tiles, for a map whose settings name a source of them.
     fn ensure_model_tiles(&mut self) {
-        if self.model_tiles.is_some() || self.model_archive.archive_url.is_none() {
+        if self.model_tiles.is_some() || self.model_archive.source.is_none() {
             return;
         }
         let casters = self.flat_tiles.share_casters();
@@ -1221,9 +1221,9 @@ impl MapEngine {
         match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.standing_bindings(), casters, self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
             Ok(made) => self.model_tiles = Some(made),
             Err(error) => {
-                log::error!("the model archive's tiles were not made: {error}");
+                log::error!("the model tiles were not made: {error}");
                 // Not tried again with every frame.
-                self.model_archive.archive_url = None;
+                self.model_archive.source = None;
             }
         }
     }
@@ -2042,8 +2042,8 @@ impl MapEngine {
 
     /// Draws a frame, and says whether the window took it.
     fn draw_frame(&mut self) -> Result<(FrameStats, bool), EngineError> {
-        // The model archive's tiles are made by the first frame that draws from their zoom.
-        if self.model_tiles.is_none() && self.model_archive.archive_url.is_some() && self.camera.planning_zoom() >= self.model_archive.minimum_zoom && !self.is_spherical() {
+        // The model tiles are made by the first frame that draws from their zoom.
+        if self.model_tiles.is_none() && self.model_archive.source.is_some() && self.camera.planning_zoom() >= self.model_archive.minimum_zoom && !self.is_spherical() {
             self.ensure_model_tiles();
         }
         // An archive tells its depth once a worker has read its header.

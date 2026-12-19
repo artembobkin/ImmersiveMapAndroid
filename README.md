@@ -18,7 +18,7 @@ ImmersiveMap Android is a **Vulkan map** rendering engine for **Android apps**, 
 </p>
 <p align="center">
   <img src="Assets/readme-moscow-city.avif" width="49%" alt="The towers of Moscow City over the Third Ring Road">
-  <img src="Assets/readme-kremlin.avif" width="49%" alt="The Kremlin wall and the Saviour Tower from the model archive">
+  <img src="Assets/readme-kremlin.avif" width="49%" alt="The Kremlin wall and the Saviour Tower from the model tiles">
 </p>
 <p align="center">
   <img src="Assets/readme-bolshoi.avif" width="49%" alt="The Bolshoi Theatre at street level, a 3D model standing in for the building">
@@ -39,7 +39,7 @@ ImmersiveMap Android is a **Vulkan map** rendering engine for **Android apps**, 
 
 ## Features
 
-Built-in Protomaps vector tiles, your own tiles by address or from a PMTiles archive, a globe that unrolls into a flat map, terrain relief, map styling and colors, your own data as layers (GeoJSON zones, lines and points), Compose annotations, pins that make room for each other, a tile grid your users pick XYZ tiles on, 3D scene models (glTF, GLB and OBJ), 3D building models from a PMTiles model archive, tour video export, the whole look and every setting of the map in one style file.
+Built-in Protomaps vector tiles, your own tiles by address or from a PMTiles archive, a globe that unrolls into a flat map, terrain relief, map styling and colors, your own data as layers (GeoJSON zones, lines and points), Compose annotations, pins that make room for each other, a tile grid your users pick XYZ tiles on, 3D scene models (glTF, GLB and OBJ), 3D building models by address or from a PMTiles archive, tour video export, the whole look and every setting of the map in one style file.
 
 ## Documentation
 
@@ -47,7 +47,7 @@ The guides are on the website: **[immersivemap.dev/documentation](https://immers
 
 ## Map Data
 
-The map draws OpenStreetMap data. Out of the box it works online: the map loads the tiles in view from a hosted copy of the whole planet, each tile at an address of its own that Cloudflare's cache keeps. I host it as a public source for this library, so that you can see the map right away. You are free to host the tiles yourself, wherever you like: by address, or as a single [PMTiles](https://docs.protomaps.com/pmtiles/) file with no tile server, on any storage that serves HTTP range requests (R2, S3, a CDN, your own server). The 3D building models come from a PMTiles archive of their own, and the globe's biomes ship inside the library.
+The map draws OpenStreetMap data. Out of the box it works online: the map loads the tiles in view from a hosted copy of the whole planet, each tile at an address of its own that Cloudflare's cache keeps. I host it as a public source for this library, so that you can see the map right away. You are free to host the tiles yourself, wherever you like: by address, or as a single [PMTiles](https://docs.protomaps.com/pmtiles/) file with no tile server, on any storage that serves HTTP range requests (R2, S3, a CDN, your own server). The 3D building models come in tiles of their own, hosted the same way and yours to host by address or as a PMTiles archive, and the globe's biomes ship inside the library.
 
 ## Quick Start
 
