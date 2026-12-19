@@ -18,10 +18,10 @@
 //! budget, and then the longest unused go first.
 //!
 //! A tile the source does not have is remembered as empty and never asked
-//! for again. A zoom the source does not have is remembered too: the frame
-//! shows another in its place. A tile that could not be fetched is asked
-//! for again after a pause that grows with each failure, or as long as its
-//! host asks for (HTTP 429), for as long as a frame wants it.
+//! for again, and so is a tile of a zoom the source does not have. A tile
+//! that could not be fetched is asked for again after a pause that grows
+//! with each failure, or as long as its host asks for (HTTP 429), for as
+//! long as a frame wants it.
 //!
 //! A store that follows another (`following`), as one in a new style or
 //! from a new source does, takes over its tiles: each stands in until this
@@ -50,8 +50,6 @@ pub enum Loaded<M> {
     Mesh { mesh: M, cost: u64 },
     /// The source has nothing there, or bytes that are no tile.
     Empty,
-    /// The source has no tiles of the zoom.
-    ZoomMissing,
     /// The source could not answer. Worth asking again, no sooner than the time it named.
     Failed { retry_after: Option<Duration> },
 }
@@ -60,10 +58,8 @@ pub enum Loaded<M> {
 pub enum Fetched {
     /// The tile's bytes.
     Tile(Vec<u8>),
-    /// The source has nothing there.
+    /// The source has nothing there, or no tiles of the zoom at all.
     Empty,
-    /// The source has no tiles of the zoom.
-    ZoomMissing,
     /// The source could not answer. Worth asking again, no sooner than the time it named.
     Failed { retry_after: Option<Duration> },
 }
@@ -74,8 +70,7 @@ impl Fetched {
     pub fn from(bytes: &dyn TileBytes, tile: Tile, kind: Kind, hint: &str) -> Fetched {
         match bytes.tile(tile) {
             Ok(Outcome::Tile(data)) => Fetched::Tile(data),
-            Ok(Outcome::Missing) => Fetched::Empty,
-            Ok(Outcome::ZoomMissing) => Fetched::ZoomMissing,
+            Ok(Outcome::Missing | Outcome::ZoomMissing) => Fetched::Empty,
             Err(error) => {
                 // Every wanted tile carries the same news: said once a while for a layer.
                 static LAST: Mutex<Vec<(&str, Instant)>> = Mutex::new(Vec::new());
@@ -142,7 +137,6 @@ pub struct VersionedTileStore<M: Send + Sync + 'static> {
     cost_limit: u64,
     states: HashMap<Tile, State<M>>,
     empty: HashSet<Tile>,
-    missing_zooms: HashSet<i32>,
     /// The tiles taken over from the store before this one.
     stand_ins: HashMap<Tile, Arc<M>>,
     /// The tiles of the last frame: wanted, or held as stand-ins.
@@ -158,7 +152,7 @@ pub struct VersionedTileStore<M: Send + Sync + 'static> {
 
 impl<M: Send + Sync + 'static> VersionedTileStore<M> {
     pub fn new(kind: Kind, fetcher: Fetcher, maker: Maker<M>, cost_limit: u64) -> VersionedTileStore<M> {
-        VersionedTileStore { kind, fetcher, maker: Arc::new(RwLock::new(Some(maker))), cost_limit, states: HashMap::new(), empty: HashSet::new(), missing_zooms: HashSet::new(), stand_ins: HashMap::new(), wanted: HashSet::new(), workers: None, results: Arc::default(), loading: 0, use_clock: 0, resident_version: 0 }
+        VersionedTileStore { kind, fetcher, maker: Arc::new(RwLock::new(Some(maker))), cost_limit, states: HashMap::new(), empty: HashSet::new(), stand_ins: HashMap::new(), wanted: HashSet::new(), workers: None, results: Arc::default(), loading: 0, use_clock: 0, resident_version: 0 }
     }
 
     /// This store in the place of `previous`, whose tiles stand in for its own until those are in.
@@ -172,11 +166,6 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
     /// The memory the tiles left behind may keep from now on.
     pub fn set_cost_limit(&mut self, cost_limit: u64) {
         self.cost_limit = cost_limit;
-    }
-
-    /// The zooms the archive holds no tiles of, as far as the loads so far have found.
-    pub fn missing_zooms(&self) -> &HashSet<i32> {
-        &self.missing_zooms
     }
 
     /// The tiles on their way.
@@ -230,10 +219,7 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
                     let pause = retry_pause(failures + 1).max(retry_after.unwrap_or_default().min(LONGEST_ASKED_PAUSE));
                     self.states.insert(tile, State::Failed { failures: failures + 1, retry_at: now + pause });
                 }
-                Loaded::Empty | Loaded::ZoomMissing => {
-                    if matches!(loaded, Loaded::ZoomMissing) {
-                        self.missing_zooms.insert(tile.z);
-                    }
+                Loaded::Empty => {
                     if self.empty.len() >= MAXIMUM_REMEMBERED_EMPTY_TILES {
                         self.empty.clear();
                     }
@@ -389,7 +375,6 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
                     let loaded = match fetched {
                         Fetched::Tile(bytes) => make(tile, &bytes),
                         Fetched::Empty => Loaded::Empty,
-                        Fetched::ZoomMissing => Loaded::ZoomMissing,
                         Fetched::Failed { retry_after } => Loaded::Failed { retry_after },
                     };
                     // Named by the thread and its count: an answer is found under the name it lands with.
@@ -580,12 +565,21 @@ mod tests {
         assert_eq!(store.resident_cost(), 10);
     }
 
+    /// A source without a zoom: its tiles are empty ground, asked for once.
     #[test]
-    fn a_zoom_the_archive_lacks_is_remembered() {
-        let mut store = store(1000, |tile| if tile.z == 16 { Loaded::ZoomMissing } else { Loaded::Empty });
-        settle(&mut store, &[Tile { z: 16, x: 0, y: 0 }], Instant::now());
-        assert_eq!(store.missing_zooms().iter().copied().collect::<Vec<_>>(), [16]);
-        settle(&mut store, &[tile(0)], Instant::now());
-        assert_eq!(store.missing_zooms().len(), 1);
+    fn a_tile_of_a_zoom_the_source_lacks_is_not_asked_for_again() {
+        struct Shallow;
+        impl TileBytes for Shallow {
+            fn tile(&self, _: Tile) -> Result<Outcome, ArchiveError> {
+                Ok(Outcome::ZoomMissing)
+            }
+        }
+        let deep = Tile { z: 16, x: 0, y: 0 };
+        let mut store: VersionedTileStore<i32> = VersionedTileStore::new(KIND, Arc::new(|tile| Fetched::from(&Shallow, tile, KIND, "")), Box::new(|_, _| unreachable!("there are no bytes to make it of")), 1000);
+        settle(&mut store, &[deep], Instant::now());
+        assert!(store.is_known_empty(deep));
+        let (mut ready, mut pending) = (HashMap::new(), HashSet::new());
+        store.meshes(&[deep], Instant::now(), &mut ready, &mut pending);
+        assert!(ready.is_empty() && pending.is_empty() && store.loading() == 0);
     }
 }

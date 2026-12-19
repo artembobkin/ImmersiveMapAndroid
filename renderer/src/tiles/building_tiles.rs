@@ -3,17 +3,17 @@
 
 //! The map's buildings from zoom 13 on, which come in tiles of their own
 //! (the Swift `BuildingTile`, `BuildingTileStore` and the planning half of
-//! `BuildingExtrusionRenderSubsystem`): loaded at zooms 13, 14 and 15 from
-//! the source the settings name (`BuildingTilesSettings`), the deepest one
+//! `BuildingExtrusionRenderSubsystem`): loaded at zooms 13 to 16 from the
+//! source the settings name (`BuildingTilesSettings`), the deepest ones
 //! stretched under a closer camera. With no source the map draws no
 //! buildings there: nothing of the map's own tiles takes their place.
 //!
 //! The core reads a tile's bytes into an arena, metadata and roofs
 //! (`tile_parse::buildings::tile_parser`) on the store's threads, and this
-//! uploads them. Each frame it names the tiles under the map's, takes the
-//! ones that are in and what stands in for the rest
-//! (`map_frame::buildings::coverage`), so tiles of two zooms change places
-//! with no frame between them.
+//! uploads them. Each frame it names the tiles the map's rings show
+//! (`map_frame::pyramid`), each of its own ground's zoom, takes the ones that
+//! are in and what stands in for the rest (`map_frame::buildings::coverage`),
+//! so tiles of two zooms change places with no frame between them.
 //!
 //! The disk keeps a tile's bytes as its source sent them
 //! (`versioned_tiles::source`), and a tile is parsed as it loads: another
@@ -28,11 +28,13 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use map_frame::buildings::coverage::{self, BuildingPlacement, TileState};
 use map_frame::planner::Slot;
+use map_frame::pyramid;
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use map_style::style::{AnyMapStyle, MapStyleRuntime, TilePolygonStyle};
 use tile_parse::buildings::packing::ModelRanges;
 use tile_parse::buildings::roofs::BuildingRoofs;
 use tile_parse::buildings::tile_parser::{BuildingTileParser, PreparedBuildingTile};
+use tile_parse::buildings::{COARSEST_ZOOM, DEEPEST_ZOOM};
 
 use super::archive::Archive;
 use super::buildings::{EXTRUDED_VERTEX_STRIDE, QUARTER_COUNT};
@@ -43,7 +45,7 @@ use crate::versioned_tiles::{Kind, Tile};
 use crate::vulkan::{Buffer, Device, Group, GroupLayout, Resource};
 
 /// The building tiles as they are loaded.
-pub const KIND: Kind = Kind { name: "building tiles", folder: "immersivemap-building-tiles", layout: "v1", extension: "mvt", zooms: &[13, 14, 15], archive: Archive::new, loads: 8 };
+pub const KIND: Kind = Kind { name: "building tiles", folder: "immersivemap-building-tiles", layout: "v1", extension: "mvt", zooms: &[13, 14, 15, 16], archive: Archive::new, loads: 8 };
 
 /// What to check when the source does not answer.
 const SOURCE_HINT: &str = "Check that buildingTiles names the addresses or a PMTiles archive of building tiles.";
@@ -222,13 +224,16 @@ impl BuildingTiles {
     }
 
     /// The frame's building tiles over the map's `targets`, nearest first:
-    /// asks for the ones in view and places what is in. None off the flat map.
-    pub fn place(&mut self, targets: &[Slot], on_flat_map: bool) -> Vec<(BuildingPlacement, Arc<BuildingTile>)> {
+    /// asks for the ones in view and places what is in. `base_zoom` is the
+    /// zoom of the frame's finest targets, which the map stretches under a
+    /// closer camera. None off the flat map.
+    pub fn place(&mut self, targets: &[Slot], base_zoom: i32, camera_zoom: f64, on_flat_map: bool) -> Vec<(BuildingPlacement, Arc<BuildingTile>)> {
         self.stats = BuildingTileStats::default();
         let Some(store) = &mut self.store else { return Vec::new() };
         let now = Instant::now();
         store.take_landed(now);
-        let (placed, pending) = place(store, &mut self.shown, &coverage::wanted(targets, on_flat_map), now);
+        let wanted = if on_flat_map { pyramid::squares(targets, base_zoom, camera_zoom, &(COARSEST_ZOOM..=DEEPEST_ZOOM)) } else { Vec::new() };
+        let (placed, pending) = place(store, &mut self.shown, &wanted, now);
         store.evict();
         self.stats = BuildingTileStats { drawn: placed.len(), pending };
         placed
@@ -326,29 +331,42 @@ mod tests {
 
     #[test]
     fn the_layer_is_loaded_at_the_zooms_the_parser_reads() {
-        assert_eq!(KIND.zooms, (tile_parse::buildings::COARSEST_ZOOM..=tile_parse::buildings::DEEPEST_ZOOM).collect::<Vec<_>>());
+        assert_eq!(KIND.zooms, (COARSEST_ZOOM..=DEEPEST_ZOOM).collect::<Vec<_>>());
     }
 
     #[test]
     fn the_buildings_stay_while_the_camera_comes_in_and_pulls_back() {
         let now = Instant::now();
         let (mut store, mut shown) = (store(|_| false, |_| false), HashSet::new());
-        let coarse = coverage::wanted(&[slot(13, 10, 20)], true);
+        let coarse = [slot(13, 10, 20)];
         assert_eq!(drawn(&settle(&mut store, &mut shown, &coarse, now)), [(slot(13, 10, 20), quarters::ALL)]);
-        for (zoom, coarser) in [(14, slot(13, 10, 20)), (15, slot(14, 20, 40))] {
-            let fine = coverage::wanted(&[slot(zoom, coarser.tile.x * 2, coarser.tile.y * 2), slot(zoom, coarser.tile.x * 2 + 1, coarser.tile.y * 2)], true);
+        for (zoom, coarser) in [(14, slot(13, 10, 20)), (15, slot(14, 20, 40)), (16, slot(15, 40, 80))] {
+            let fine = [slot(zoom, coarser.tile.x * 2, coarser.tile.y * 2), slot(zoom, coarser.tile.x * 2 + 1, coarser.tile.y * 2)];
             let (placed, pending) = place(&mut store, &mut shown, &fine, now);
             assert_eq!((drawn(&placed), pending), (vec![(coarser, 0b0011)], 2), "the coarser tile in the quarters on their way");
             let placed = settle(&mut store, &mut shown, &fine, now);
             assert_eq!(drawn(&placed), fine.iter().map(|square| (*square, quarters::ALL)).collect::<Vec<_>>());
         }
-        // Deeper than the tiles go the deepest ones stretch.
-        assert_eq!(coverage::wanted(&[slot(17, 160, 320), slot(17, 161, 320)], true), [slot(15, 40, 80)]);
         // Out to a 14 that is not in: the 15s on screen stay.
         shown = [slot(15, 60, 60)].into();
         settle(&mut store, &mut shown, &[slot(15, 60, 60)], now);
         let (placed, _) = place(&mut store, &mut shown, &[slot(14, 30, 30)], now);
         assert_eq!(drawn(&placed), [(slot(15, 60, 60), quarters::ALL)]);
+    }
+
+    /// Where the rings meet, tiles of two zooms are wanted at once: each
+    /// draws itself, and a coarser one stands in for both.
+    #[test]
+    fn wanted_tiles_of_two_zooms_draw_together() {
+        let now = Instant::now();
+        let (mut store, mut shown) = (store(|_| false, |_| false), HashSet::new());
+        let coarser = slot(14, 20, 40);
+        settle(&mut store, &mut shown, &[coarser], now);
+        let mixed = [slot(16, 80, 160), slot(16, 81, 160), slot(16, 80, 161), slot(16, 81, 161), slot(15, 41, 80), slot(15, 40, 81), slot(15, 41, 81)];
+        let (placed, pending) = place(&mut store, &mut shown, &mixed, now);
+        assert_eq!((drawn(&placed), pending), (vec![(coarser, quarters::ALL)], mixed.len()));
+        let placed = settle(&mut store, &mut shown, &mixed, now);
+        assert_eq!(drawn(&placed), mixed.map(|square| (square, quarters::ALL)));
     }
 
     #[test]

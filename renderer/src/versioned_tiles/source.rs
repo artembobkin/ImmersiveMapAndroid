@@ -462,7 +462,7 @@ pub mod tests {
         assert_eq!(source.tile(HELD).ok(), Some(Outcome::Tile(b"models".to_vec())));
         assert_eq!(*host.asked.lock().expect("the log"), [("https://tiles.example.com/models/14/9904/5120.tile".to_owned(), None)]);
         // Only the zooms the layer has are asked.
-        assert_eq!(source.tile(Tile { z: 13, x: 1, y: 1 }).ok(), Some(Outcome::ZoomMissing));
+        assert_eq!(source.tile(Tile { z: 12, x: 1, y: 1 }).ok(), Some(Outcome::ZoomMissing));
         assert_eq!(source.tile(Tile { z: 17, x: 1, y: 1 }).ok(), Some(Outcome::ZoomMissing));
         assert_eq!(host.asked.lock().expect("the log").len(), 1);
         // 204 is a tile with no models.

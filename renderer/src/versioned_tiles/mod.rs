@@ -40,6 +40,11 @@ pub fn tile_over(tile: Tile, zoom: i32) -> Option<Tile> {
     (0..32).contains(&shift).then(|| Tile { z: zoom, x: tile.x >> shift, y: tile.y >> shift })
 }
 
+/// The four tiles of the next zoom in a tile: north-west, north-east, south-west, south-east.
+pub fn children(tile: Tile) -> [Tile; 4] {
+    [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| Tile { z: tile.z + 1, x: tile.x * 2 + dx, y: tile.y * 2 + dy })
+}
+
 /// Whether one of two tiles holds the other.
 pub fn share_ground(a: Tile, b: Tile) -> bool {
     let (coarse, fine) = if a.z <= b.z { (a, b) } else { (b, a) };

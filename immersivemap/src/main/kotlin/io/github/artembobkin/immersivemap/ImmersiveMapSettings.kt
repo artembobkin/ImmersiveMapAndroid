@@ -1183,23 +1183,26 @@ class ImmersiveMapSettings private constructor(
      * `modelArchive(null)` turns the models off.
      *
      * The archive is one PMTiles v3 file whose tiles hold models ready for
-     * the GPU, at up to three levels of detail: the zoom 14 tiles the
-     * lightest, zoom 15 the middle ones, zoom 16 the models in full. It is
-     * read over HTTP range requests like the map's archive, and apart from
-     * it: the models of the tiles in view are requested as the camera
-     * moves, kept on disk once loaded, and released from memory when the
-     * camera has left them and the budget is passed. [headers] are added
+     * the GPU, in the tiles of zooms 13 to 16, lighter in the coarser
+     * ones. It is read over HTTP range requests like the map's archive,
+     * and apart from it: the models of the tiles in view are requested as
+     * the camera moves, kept on disk once loaded, and released from memory
+     * when the camera has left them and the budget is passed. [headers] are added
      * to every request, and a `file:` URL or a path reads the archive from
      * the device. An archive among the app's assets is
      * [ImmersiveMapTileArchive.asset].
      *
-     * The models show on the flat map, one level of detail at a time by
-     * the camera zoom. While a model is drawn, the building of the
+     * The models show on the flat map and follow the map's rings, as the
+     * buildings do: ground the map shows in tiles of a zoom shows the
+     * models of the archive's tiles of that zoom, so they get lighter
+     * toward the horizon. A camera closer than zoom 16 sees the zoom 16
+     * tiles. No zoom shows another's tiles: an archive without a zoom has
+     * no models there. While a tile is on its way, the models that stood
+     * on its ground stay. While a model is drawn, the building of the
      * building tiles that names it is not ([buildingTiles]).
      *
-     * The source alone: how the models load and draw, the zooms of the
-     * levels among it, is [modelArchiveSettings], whichever order the two
-     * are written in.
+     * The source alone: how the models load and draw is
+     * [modelArchiveSettings], whichever order the two are written in.
      */
     fun modelArchive(archiveUrl: String?, headers: Map<String, String> = emptyMap()) = changed(
         MODEL_ARCHIVE_URL to (archiveUrl?.json() ?: NULL),
@@ -1227,32 +1230,19 @@ class ImmersiveMapSettings private constructor(
      * archive whose models stand over buildings that do not name them. It
      * is 0 in the engine's style files.
      *
-     * The zooms say which level of detail the camera sees. [minimumZoom]
-     * is the camera zoom the models draw from, at the lightest level, 13
-     * in the engine's style files. [mediumDetailZoom] is the zoom the
-     * middle level shows from, 15 in the engine's style files, and
-     * [highDetailZoom] the zoom the models show in full from, 16 there.
-     * [detailSwitchMargin] is how far back under a level's zoom the camera
-     * goes before the level before it returns, 0.15 of a zoom level in the
-     * engine's style files, so a camera resting on a level's zoom does not
-     * swap the two with every small move.
+     * [minimumZoom] is the camera zoom the models draw from, 13 in the
+     * engine's style files. There are no model tiles under zoom 13.
      */
     fun modelArchiveSettings(
         memoryBudgetInBytes: Long? = null,
         diskCacheSizeInBytes: Long? = null,
         depthBias: ImmersiveMapZoomCurve? = null,
         minimumZoom: Double? = null,
-        mediumDetailZoom: Double? = null,
-        highDetailZoom: Double? = null,
-        detailSwitchMargin: Double? = null,
     ) = changed(
         "modelArchive.memoryBudgetInBytes" to memoryBudgetInBytes?.coerceAtLeast(0)?.json(),
         "modelArchive.diskCacheSizeInBytes" to diskCacheSizeInBytes?.coerceAtLeast(0)?.json(),
         "modelArchive.depthBias" to depthBias?.json,
         "modelArchive.minimumZoom" to minimumZoom?.json(),
-        "modelArchive.mediumDetailZoom" to mediumDetailZoom?.json(),
-        "modelArchive.highDetailZoom" to highDetailZoom?.json(),
-        "modelArchive.detailSwitchMargin" to detailSwitchMargin?.json(),
     )
 
     // The buildings.
@@ -1263,7 +1253,8 @@ class ImmersiveMapSettings private constructor(
      *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
      *         .buildingTiles("https://tiles.example.com/buildings/{z}/{x}/{y}.mvt")
      *
-     * The tiles are of zooms 13, 14 and 15. The buildings of the map's own
+     * The tiles are of zooms 13 to 16, and each piece of ground shows the
+     * buildings of its own zoom alone. The buildings of the map's own
      * tiles are never drawn from zoom 13 on, so `buildingTiles(null)` is a
      * map without buildings there. The tiles load apart from the map's and
      * from the models', none waiting for another. Each is kept on disk with

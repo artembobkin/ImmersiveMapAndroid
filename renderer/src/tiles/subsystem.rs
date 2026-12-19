@@ -1682,7 +1682,7 @@ impl FlatTilesSubsystem {
         self.caster_sources.clear();
         self.drawn_buildings.clear();
         self.stats.hidden_building_tiles = 0;
-        let placed = self.building_tiles.place(targets, !self.sphere);
+        let placed = self.building_tiles.place(targets, context.view.target_zoom, context.planning_zoom, !self.sphere);
         // The models updated before the tiles: the buildings they stand in for go from the same frame.
         self.hidden_buildings.update(&self.drawn_models.lock().expect("the drawn models"));
         let camera_raises = context.planning_zoom >= self.extrusion.buildings_minimum_zoom;

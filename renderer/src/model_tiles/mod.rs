@@ -11,10 +11,11 @@
 //! buildings do. Like the buildings, they draw on the flat map only, from
 //! the archive's zoom on, each tile coming up out of the ground.
 //!
-//! What is in view is the map's own answer: a model tile is wanted when a
-//! map tile of the frame's coverage lies in it, so the models follow the
-//! camera as the map does (`planner::wanted_tiles`). Which tiles draw
-//! while the camera crosses from one level of detail to the next is
+//! Which tiles those are is the map's own answer: the rings the map draws
+//! its ground by give each piece of ground its zoom, and the models there
+//! come from the archive's tile of that zoom (`planner::wanted_tiles`), as
+//! the buildings do. So the models far from the camera are the light ones of
+//! the coarse tiles. Which tiles draw while some are on their way is
 //! `planner::plan`'s answer.
 //!
 //! A model hides the map's buildings that name it: the frame's drawn tiles
@@ -36,10 +37,11 @@ use std::time::{Duration, Instant};
 
 use ash::vk;
 use map_camera::SurfaceMode;
+use map_frame::planner::Slot;
 use map_geo::matrix::{self, Mat4};
 use model_tile::ModelTileContents;
 
-use planner::{Detail, DetailZooms, Tile, TileState, VisibleTile, WantedTile};
+use planner::{Tile, TileState};
 
 use crate::frame::{FrameContext, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
@@ -61,11 +63,11 @@ use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, P
 
 /// The archive of models the engine's style files name.
 pub const HOSTED_ARCHIVE_URL: &str = "https://tiles.immersivemap.dev/models.pmtiles";
-/// The hosted archive's tiles by address, at zooms 14, 15 and 16, each with an ETag of its own.
+/// The hosted archive's tiles by address, at zooms 13 to 16, each with an ETag of its own.
 pub const HOSTED_TILE_URL_TEMPLATE: &str = "https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile";
 
-/// The model tiles as they are loaded, at the zooms the levels of detail are baked into (`Detail`).
-pub const KIND: Kind = Kind { name: "model tiles", folder: "immersivemap-model-tiles", layout: "v1", extension: "immt", zooms: &[14, 15, 16], archive: Archive::of_model_tiles, loads: 4 };
+/// The model tiles as they are loaded, at the zooms of the pyramid (`planner::ZOOMS`).
+pub const KIND: Kind = Kind { name: "model tiles", folder: "immersivemap-model-tiles", layout: "v1", extension: "immt", zooms: &[13, 14, 15, 16], archive: Archive::of_model_tiles, loads: 4 };
 
 /// What to check when the archive does not answer.
 const SOURCE_HINT: &str = "Check that modelArchive names a PMTiles archive of model tiles.";
@@ -309,6 +311,20 @@ pub fn placement(flat: &map_geo::FlatRenderState, tile: Tile, wrap: i32) -> (Mat
     ([scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, x, y, 0.0, 1.0], scale)
 }
 
+/// What a frame's wanted tiles are a function of: with the same the last frame's stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct WantedOf {
+    /// Whether the models draw at all: on the flat map, from their zoom on.
+    is_raised: bool,
+    coverage_version: u32,
+    /// The zoom of the frame's finest map tiles, and the camera's whole zoom.
+    base_zoom: i32,
+    camera_zoom: i32,
+    /// The map tile the camera looks at, and how far round it the models stand.
+    center: (i32, i32),
+    reach: Option<i32>,
+}
+
 /// The archive's models, drawn.
 pub struct ModelTilesSubsystem {
     device: Arc<Device>,
@@ -332,17 +348,15 @@ pub struct ModelTilesSubsystem {
     decodes_textures: bool,
     /// The archive's store, `None` for a map without a model archive.
     store: Option<(StoreKey, VersionedTileStore<ModelTileMesh>)>,
-    rise: ExtrusionRise<WantedTile>,
-    /// The level of detail the last frame showed.
-    detail: Option<Detail>,
-    /// The tiles the last frame drew, which stay on screen while the tiles of another level load.
-    shown: HashSet<WantedTile>,
-    /// The tiles the frame wants, and what they were worked out from: the coverage's version, the zoom of the level and the base map's.
-    wanted: Vec<WantedTile>,
+    rise: ExtrusionRise<Slot>,
+    /// The tiles the last frame drew, which stay on screen while the tiles in their place load.
+    shown: HashSet<Slot>,
+    /// The tiles the frame wants, and what they were worked out from.
+    wanted: Vec<Slot>,
     wanted_tiles: Vec<Tile>,
-    wanted_of: Option<(u32, Option<i32>, i32)>,
+    wanted_of: Option<WantedOf>,
     /// The tiles the frame draws, and the name of what they were planned from.
-    drawn: Vec<WantedTile>,
+    drawn: Vec<Slot>,
     planned_of: Option<u64>,
     shown_name: u64,
     states: HashMap<Tile, TileState>,
@@ -388,7 +402,6 @@ impl ModelTilesSubsystem {
             decodes_textures: false,
             store: None,
             rise: ExtrusionRise::new(),
-            detail: None,
             shown: HashSet::new(),
             wanted: Vec::new(),
             wanted_tiles: Vec::new(),
@@ -444,7 +457,6 @@ impl ModelTilesSubsystem {
         }
         if self.store.is_none() {
             self.forget_plan();
-            self.detail = None;
         }
     }
 
@@ -511,23 +523,25 @@ impl ModelTilesSubsystem {
         };
         let view = context.view;
         let settings = &self.settings;
-        let zooms = DetailZooms { minimum_zoom: settings.minimum_zoom, medium_detail_zoom: settings.medium_detail_zoom, high_detail_zoom: settings.high_detail_zoom, detail_switch_margin: settings.detail_switch_margin };
         let is_raised = view.presentation.surface_mode == SurfaceMode::Flat && context.planning_zoom >= settings.minimum_zoom;
-        let detail = planner::detail(context.planning_zoom, self.detail, &zooms);
-        self.detail = Some(detail);
         let now = Instant::now();
         store.take_landed(now);
-        // Below the models' zoom the map's base tiles are coarser than every level and want none: nothing is loaded ahead.
-        let base_map_zoom = if is_raised { view.target_zoom } else { i32::MAX };
-        let zoom = planner::tile_zoom(detail, store.missing_zooms());
-        // The same coverage wants the same tiles.
-        let wanted_of = (view.content.coverage_version, zoom, base_map_zoom);
+        let [center_x, center_y] = view.center_in_tiles.map(|place| place.floor() as i32);
+        let wanted_of = WantedOf {
+            is_raised,
+            coverage_version: view.content.coverage_version,
+            base_zoom: view.target_zoom,
+            camera_zoom: context.planning_zoom.floor() as i32,
+            center: (center_x, center_y),
+            reach: planner::reach(&view.content.bands),
+        };
         if self.wanted_of != Some(wanted_of) {
             self.wanted_of = Some(wanted_of);
             self.wanted.clear();
-            if let Some(zoom) = zoom {
-                let visible = view.content.targets.iter().map(|target| VisibleTile { tile: Tile { z: target.tile.z, x: target.tile.x, y: target.tile.y }, wrap: target.tile.wrap });
-                planner::wanted_tiles(visible, zoom, base_map_zoom, &mut self.wanted);
+            // Below the models' zoom nothing is loaded ahead.
+            if is_raised {
+                let targets: Vec<Slot> = view.content.targets.iter().map(|target| Slot { tile: Tile { z: target.tile.z, x: target.tile.x, y: target.tile.y }, wrap: target.tile.wrap }).collect();
+                self.wanted = planner::wanted_tiles(&targets, wanted_of.base_zoom, context.planning_zoom, wanted_of.center, wanted_of.reach);
             }
             self.wanted_tiles.clear();
             for wanted in &self.wanted {
@@ -542,7 +556,7 @@ impl ModelTilesSubsystem {
         let (ready, pending) = (&mut self.ready, &self.pending);
         // What the plan is a function of: while it stays, the last frame's draws stand.
         let mut planned_of = std::collections::hash_map::DefaultHasher::new();
-        (wanted_of, is_raised, store.resident_version(), self.shown_name).hash(&mut planned_of);
+        (wanted_of, store.resident_version(), self.shown_name).hash(&mut planned_of);
         for tile in &self.wanted_tiles {
             (ready.contains_key(tile), pending.contains(tile)).hash(&mut planned_of);
         }
@@ -550,12 +564,11 @@ impl ModelTilesSubsystem {
         if self.planned_of != Some(planned_of) {
             self.planned_of = Some(planned_of);
             self.drawn.clear();
-            if is_raised && !self.wanted.is_empty() {
+            if !self.wanted.is_empty() {
                 self.states.clear();
                 self.states.extend(self.wanted_tiles.iter().map(|tile| (*tile, if ready.contains_key(tile) { TileState::Ready } else if pending.contains(tile) { TileState::Pending } else { TileState::Absent })));
                 let states = &self.states;
-                let plan = planner::plan(&self.wanted, |tile| states.get(&tile).copied().unwrap_or(TileState::Absent), |tile| store.is_resident(tile), &self.shown);
-                self.drawn.extend(plan.drawn);
+                self.drawn = planner::plan(&self.wanted, |tile| states.get(&tile).copied().unwrap_or(TileState::Absent), |tile| store.is_resident(tile), &self.shown);
             }
             // The tiles are in the flat map's space and draw there alone. Below their zoom they draw nothing.
             self.shown.clear();
@@ -577,9 +590,9 @@ impl ModelTilesSubsystem {
         }
         {
             let standing = self.standing_buildings.lock().expect("the standing buildings");
-            let overlap = |a: &WantedTile, b: &WantedTile| a.wrap == b.wrap && share_ground(a.tile, b.tile);
+            let overlap = |a: &Slot, b: &Slot| a.wrap == b.wrap && share_ground(a.tile, b.tile);
             // Over standing buildings a tile takes the height of the ones that have stood the longest.
-            let standing_since = |tile: &WantedTile| standing.iter().filter(|standing| standing.square.wrap == tile.wrap && share_ground(standing.square.tile, tile.tile)).map(|standing| standing.since).reduce(f64::min);
+            let standing_since = |tile: &Slot| standing.iter().filter(|standing| standing.square.wrap == tile.wrap && share_ground(standing.square.tile, tile.tile)).map(|standing| standing.since).reduce(f64::min);
             self.rise.advance_over(&self.drawn, context.time_seconds, self.rise_seconds, overlap, standing_since);
         }
         self.stats = ModelTileStats { wanted: self.wanted_tiles.len(), pending: self.pending.len(), drawn: 0, resident_bytes: 0 };
@@ -727,8 +740,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_levels_are_at_the_zooms_the_tiles_are_asked_for() {
-        assert_eq!(KIND.zooms, Detail::ALL.map(Detail::tile_zoom));
+    fn the_tiles_are_asked_for_at_the_zooms_of_the_pyramid() {
+        assert_eq!(KIND.zooms, planner::ZOOMS.collect::<Vec<_>>());
     }
 
     #[test]

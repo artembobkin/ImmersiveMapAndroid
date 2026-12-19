@@ -213,8 +213,8 @@ pub struct TileLoadingSettings {
 
 /// The archive of 3D models drawn over the map in place of some of its
 /// buildings, and how they are loaded and drawn: the style file's
-/// `modelArchive`. The models are streamed as tiles, a level of detail in
-/// the tiles of each of the zooms 14, 15 and 16 (`model_tiles`).
+/// `modelArchive`. The models are streamed as tiles of the zooms 13
+/// to 16, lighter in the coarser ones (`model_tiles`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelArchiveSettings {
     /// The PMTiles archive of model tiles (`archiveURL`): an address, or
@@ -236,11 +236,6 @@ pub struct ModelArchiveSettings {
     pub depth_bias: ZoomCurve,
     /// The zoom the models are drawn from (`minimumZoom`).
     pub minimum_zoom: f64,
-    /// The zooms the middle and the finest levels of detail are shown from.
-    pub medium_detail_zoom: f64,
-    pub high_detail_zoom: f64,
-    /// How far under its zoom a level stays once shown (`detailSwitchMargin`).
-    pub detail_switch_margin: f64,
 }
 
 impl ModelArchiveSettings {
@@ -268,12 +263,6 @@ struct ModelArchiveRepr {
     depth_bias: ZoomCurve,
     #[serde(rename = "minimumZoom")]
     minimum_zoom: f64,
-    #[serde(rename = "mediumDetailZoom")]
-    medium_detail_zoom: f64,
-    #[serde(rename = "highDetailZoom")]
-    high_detail_zoom: f64,
-    #[serde(rename = "detailSwitchMargin")]
-    detail_switch_margin: f64,
 }
 
 impl From<ModelArchiveRepr> for ModelArchiveSettings {
@@ -285,16 +274,13 @@ impl From<ModelArchiveRepr> for ModelArchiveSettings {
             disk_cache_size_in_bytes: repr.disk_cache_size_in_bytes.max(0.0) as u64,
             depth_bias: repr.depth_bias,
             minimum_zoom: repr.minimum_zoom,
-            medium_detail_zoom: repr.medium_detail_zoom,
-            high_detail_zoom: repr.high_detail_zoom,
-            detail_switch_margin: repr.detail_switch_margin,
         }
     }
 }
 
 /// The map's buildings from zoom 13 on and how their tiles are kept: the
 /// settings file's `buildingTiles`. The buildings come in tiles of their
-/// own, at zooms 13, 14 and 15 (`tiles::building_tiles`).
+/// own, at zooms 13 to 16 (`tiles::building_tiles`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildingTilesSettings {
     /// Where the tiles are: a PMTiles archive (`archiveURL`), or a tile by
@@ -1416,9 +1402,6 @@ mod tests {
             ("modelArchive.diskCacheSizeInBytes", "0"),
             ("modelArchive.depthBias", curve),
             ("modelArchive.minimumZoom", "13"),
-            ("modelArchive.mediumDetailZoom", "15.5"),
-            ("modelArchive.highDetailZoom", "16.5"),
-            ("modelArchive.detailSwitchMargin", "0.2"),
             ("buildingTiles.tileURLTemplate", r#""https://example.org/buildings/{z}/{x}/{y}.mvt""#),
             ("buildingTiles.tileURLTemplate", "null"),
             ("buildingTiles.archiveURL", r#""https://example.org/buildings.pmtiles""#),
@@ -1540,7 +1523,7 @@ mod tests {
         let models = &settings.model_archive;
         assert_eq!((models.archive_url.as_deref(), models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (None, 1_048_576, 0));
         assert_eq!(models.request_headers, [("Authorization".to_owned(), "Bearer of-a-test".to_owned())]);
-        assert_eq!((models.minimum_zoom, models.medium_detail_zoom, models.high_detail_zoom, models.detail_switch_margin), (13.0, 15.5, 16.5, 0.2));
+        assert_eq!(models.minimum_zoom, 13.0);
         // The curve of the test runs to one, and a model is drawn nearer by a quarter of its distance at most.
         assert_eq!((models.depth_bias_at(3.0), models.depth_bias_at(9.0)), (0.25, 0.25));
         let buildings = &settings.building_tiles;
@@ -1605,13 +1588,13 @@ mod tests {
         assert_eq!(example.tile_source, TileArchiveLocation::Url("https://example.com/planet.pmtiles".to_owned()));
     }
 
-    /// The shipped files name the hosted archive of models, drawn from camera zoom 13 in three levels and no nearer than they stand.
+    /// The shipped files name the hosted archive of models, drawn from camera zoom 13 and no nearer than they stand.
     #[test]
     fn the_shipped_files_draw_the_hosted_models() {
         let models = MapSettings::day("en").model_archive;
         assert_eq!(models.archive_url.as_deref(), Some(crate::model_tiles::HOSTED_ARCHIVE_URL));
         assert_eq!((models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (134_217_728, 536_870_912));
-        assert_eq!((models.minimum_zoom, models.medium_detail_zoom, models.high_detail_zoom, models.detail_switch_margin), (13.0, 15.0, 16.0, 0.15));
+        assert_eq!(models.minimum_zoom, 13.0);
         assert_eq!([13.0, 14.0, 17.0].map(|zoom| models.depth_bias_at(zoom)), [0.0; 3]);
         assert_eq!(MapSettings::night("en").model_archive, models);
     }
