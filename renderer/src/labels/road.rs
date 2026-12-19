@@ -25,30 +25,11 @@ use std::sync::Arc;
 
 use map_frame::planner::Slot;
 use map_frame::road_labels::{GLYPH_FLOATS, RoadLabelGeometry, RoadLabelPlacement};
-use map_style::style::{ColorId, LabelFontWeight, LabelTextStyle};
 
 use super::cache::LabelSource;
 use crate::relief::lifts::TileLift;
 use super::tile_labels::TileLabels;
 use super::working_set::{LabelBlockMove, LabelWorkingSetChange};
-
-/// The style a tile without one of its own draws its road names in (the web's `roadLabelFallbackStyle`).
-pub fn fallback_style() -> LabelTextStyle {
-    LabelTextStyle {
-        key: 0,
-        fill_color: ColorId::TRANSPARENT,
-        stroke_color: ColorId::TRANSPARENT,
-        halo_em: 0.0,
-        size_points: 18.0,
-        weight: LabelFontWeight::Thin,
-        uppercased: false,
-        embolden_points: 0.375,
-        letter_spacing_em: 0.0,
-        opacity: 1.0,
-        halo_softness: 0.0,
-        is_point_of_interest: false,
-    }
-}
 
 /// The 64-bit FNV-1a the web and Swift name road instances by (`StableFNV1aHasher`).
 #[derive(Debug, Clone, Copy)]
@@ -98,7 +79,6 @@ pub struct RoadLabelTileRecord {
     pub labels: Arc<TileLabels>,
     /// 0 for a tile in its own slot, 1 for one standing in for another.
     pub source_priority: i32,
-    pub style: LabelTextStyle,
     pub geometry: RoadLabelGeometry,
     /// Per glyph, its instance in the record.
     pub glyph_instances: Vec<i32>,
@@ -274,7 +254,6 @@ impl RoadLabelTileRecord {
             owner: source.owner,
             labels: source.labels.clone(),
             source_priority,
-            style: road.label_style.unwrap_or_else(fallback_style),
             geometry,
             glyph_instances,
             instance_start: 0,
@@ -308,7 +287,7 @@ impl RoadLabelTileRecord {
 
     /// Whether the record has glyphs to draw: placed glyphs and their vertices.
     pub fn has_renderable_glyphs(&self) -> bool {
-        self.glyph_count() > 0 && self.labels.runs.road_glyphs.vertex_count > 0
+        self.glyph_count() > 0 && self.labels.runs.road_runs.iter().any(|run| run.vertex_count > 0)
     }
 }
 

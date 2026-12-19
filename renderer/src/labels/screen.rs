@@ -10,10 +10,11 @@
 //! updated after it, decides the labels ([`BaseLabelPrepare`]) and draws
 //! every visible tile's label runs: the POIs' discs first, then the route
 //! plates over them, then every name's text over both (a sign's number is a
-//! glyph run of its own), then the road names, one draw per road tile, with
-//! the glyphs laid along their roads by the frame's road glyph records.
-//! Each draw is one instance whose record (80 bytes, `LabelDraw`) carries
-//! its style and the first label (or road glyph) of its tile.
+//! glyph run of its own), then the road names and the rivers', one draw per
+//! run of one look (`RoadLabelStyleRun`), with the glyphs laid along their
+//! lines by the frame's road glyph records. Each draw is one instance whose
+//! record (80 bytes, `LabelDraw`) carries its style and the first label (or
+//! road glyph) of its tile.
 //!
 //! The road names hide behind the buildings from the file's zoom on, on the
 //! flat map (`LabelBaseSettings::road_names_hide_behind_buildings_from_zoom`):
@@ -68,6 +69,16 @@ enum Atlas {
     Bold,
     Thin,
     Poi,
+}
+
+impl Atlas {
+    /// The atlas a style's text is laid out against: its weight's.
+    fn of_text(style: &LabelTextStyle) -> Atlas {
+        match style.weight {
+            LabelFontWeight::Bold => Atlas::Bold,
+            LabelFontWeight::Thin => Atlas::Thin,
+        }
+    }
 }
 
 /// One draw of the frame: a run of a tile's label vertices.
@@ -351,25 +362,16 @@ impl ScreenLabelSubsystem {
         for (tile, shift) in &tiles {
             let text = &tile.meta.text;
             for (span, style) in tile.runs.glyph_runs.iter().zip(&text.glyph_run_styles).filter(|(span, _)| span.vertex_count > 0) {
-                let atlas = match style.weight {
-                    LabelFontWeight::Bold => Atlas::Bold,
-                    LabelFontWeight::Thin => Atlas::Thin,
-                };
-                self.push_draw(Kind::Text, atlas, tile, *span, text_style_record(style, palette, pixels_per_point, opacity.opacity(style)), *shift);
+                self.push_draw(Kind::Text, Atlas::of_text(style), tile, *span, text_style_record(style, palette, pixels_per_point, opacity.opacity(style)), *shift);
             }
         }
         // The road names, after every base label: their shift is the record's first glyph in the frame's glyph records.
-        let roads: Vec<(Arc<TileLabels>, LabelTextStyle, usize)> = self.prepare.road_draws.iter().map(|&(index, shift)| {
-            let record = &self.prepare.road.records[index];
-            (record.labels.clone(), record.style, shift)
-        }).collect();
-        for (tile, style, shift) in &roads {
-            let atlas = match style.weight {
-                LabelFontWeight::Bold => Atlas::Bold,
-                LabelFontWeight::Thin => Atlas::Thin,
-            };
+        let roads: Vec<(Arc<TileLabels>, usize)> = self.prepare.road_draws.iter().map(|&(index, shift)| (self.prepare.road.records[index].labels.clone(), shift)).collect();
+        for (tile, shift) in &roads {
             // The road names stand on the plane alone: the plane's colours.
-            self.push_draw(Kind::RoadText, atlas, tile, tile.runs.road_glyphs, text_style_record(style, palette, pixels_per_point, opacity.opacity(style)), *shift);
+            for (span, run) in tile.runs.road_runs.iter().zip(&tile.meta.road.style_runs).filter(|(span, _)| span.vertex_count > 0) {
+                self.push_draw(Kind::RoadText, Atlas::of_text(&run.style), tile, *span, text_style_record(&run.style, palette, pixels_per_point, opacity.opacity(&run.style)), *shift);
+            }
         }
     }
 }

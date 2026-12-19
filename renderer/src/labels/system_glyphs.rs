@@ -183,7 +183,8 @@ impl SystemGlyphAtlas {
         let spans: Vec<(usize, usize)> = runs
             .glyph_runs
             .iter()
-            .chain([&runs.road_glyphs, &runs.surface_glyphs])
+            .chain(&runs.road_runs)
+            .chain([&runs.surface_glyphs])
             .filter(|span| span.vertex_count > 0)
             .map(|span| (span.byte_offset as usize, span.vertex_count as usize * LABEL_VERTEX_BYTES as usize))
             .filter(|&(offset, length)| offset + length <= arena.len())

@@ -417,7 +417,7 @@ impl BaseLabelPrepare {
     }
 
     /// Advances the road fades and writes the frame's glyph records: every
-    /// record's placement and its instances' fades, one draw per record.
+    /// record's placement and its instances' fades.
     fn build_road_label_state(&mut self, frame: &LabelFrameInput) {
         let instance_count = self.road.instance_count;
         self.road_draws.clear();

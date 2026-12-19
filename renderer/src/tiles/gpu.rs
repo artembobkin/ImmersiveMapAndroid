@@ -172,7 +172,7 @@ pub struct ArenaMismatch(pub String);
 /// Where a prepared tile's label vertices lie in its arena.
 pub fn label_runs(meta: &TileArenaMeta) -> Result<LabelRuns, String> {
     // The label slots follow the geometry layers and the trees' span.
-    LabelRuns::read(&meta.spans, TREES_SPAN + 1, &meta.text_run_counts, &meta.labels.text)
+    LabelRuns::read(&meta.spans, TREES_SPAN + 1, &meta.text_run_counts, &meta.labels)
 }
 
 impl From<VulkanError> for ArenaMismatch {
