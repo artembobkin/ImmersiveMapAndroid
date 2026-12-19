@@ -1233,6 +1233,11 @@ impl FlatTilesSubsystem {
         self.loader.pending() + self.building_tiles.stats().pending
     }
 
+    /// The tile source's deepest zoom: an archive's once its header is read.
+    pub fn source_max_zoom(&self) -> Option<u8> {
+        self.loader.max_zoom()
+    }
+
     /// Whether there are tiles to bring in: the host draws again when they land.
     pub fn is_loading(&self) -> bool {
         self.loader.is_busy() || self.building_tiles.is_loading() || self.relief.as_ref().is_some_and(TileRelief::is_loading)

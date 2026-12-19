@@ -490,6 +490,33 @@ fn the_fixture_tiles_of_moscow_load_and_draw_the_ground_and_the_roads() {
     assert!(panned.tile_stats.placements > 0);
 }
 
+/// An app's archive may end before the hosted tiles do, or go deeper: the
+/// map asks for the tiles its header names, and stretches the deepest.
+#[test]
+fn an_archive_is_drawn_as_deep_as_its_header_says() {
+    let Some(fixtures) = fixture_archive() else { return };
+    let folder = std::env::temp_dir().join(format!("archive-depth-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("the test's folder");
+    let target = |header_depth: u8, cap: Option<i32>| {
+        // The header's deepest zoom, byte 101 of a PMTiles v3 file.
+        let mut bytes = std::fs::read(&fixtures).expect("the fixtures");
+        bytes[101] = header_depth;
+        let path = folder.join(format!("{header_depth}-{}.pmtiles", cap.unwrap_or(0)));
+        std::fs::write(&path, bytes).expect("the archive written");
+        let mut settings = MapSettings { tile_source: TileArchiveLocation::File(path.into()), ..shipped_day() };
+        settings.tile_depth.cap = cap;
+        let mut engine = engine_drawing(&tile_settings(), &settings)?;
+        engine.set_camera_position(55.7539, 37.6208, 16.2, 0.0, 0.0).expect("Moscow");
+        Some(frame_with_tiles(&mut engine).target_zoom)
+    };
+    let Some(shallow) = target(14, None) else { return };
+    assert_eq!(shallow, 14, "nothing deeper than the archive is asked for");
+    assert_eq!(target(16, None), Some(16), "a deeper archive is read to its end");
+    assert_eq!(target(14, Some(15)), Some(14), "a cap deeper than the archive changes nothing");
+    assert_eq!(target(14, Some(12)), Some(12), "a shallower cap is kept to");
+    std::fs::remove_dir_all(&folder).expect("the test's folder removed");
+}
+
 /// The fixtures' terrain directory, `terrain/` beside the archive.
 fn fixture_terrain() -> Option<PathBuf> {
     let path = fixture_archive()?.with_file_name("terrain");

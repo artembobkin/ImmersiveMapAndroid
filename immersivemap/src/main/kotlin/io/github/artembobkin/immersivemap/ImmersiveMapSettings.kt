@@ -1221,7 +1221,7 @@ class ImmersiveMapSettings private constructor(
      * as it is, and the values hold whichever archive [modelArchive]
      * names, before or after it:
      *
-     *     settings.modelArchiveSettings(depthBias = minimumZoom = 14.0)
+     *     settings.modelArchiveSettings(minimumZoom = 14.0)
      *
      * [memoryBudgetInBytes] is the GPU memory the loaded model tiles may
      * hold and [diskCacheSizeInBytes] the quota of those kept on disk.

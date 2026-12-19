@@ -64,7 +64,7 @@ use crate::labels::surface::SurfaceLabelSubsystem;
 use crate::scene::{SceneSettings, frame_clear_color};
 use crate::shadow_pass::{GroundShadowMaskSubsystem, ShadowTargets};
 use crate::shadows::{ShadowInput, ShadowWindows};
-use crate::settings::{CameraPadding, AttributionSettings, GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings};
+use crate::settings::{CameraPadding, AttributionSettings, GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings, TileDepth};
 use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
 use crate::model_tiles::{ModelTileStats, ModelTilesSubsystem};
@@ -421,6 +421,8 @@ pub struct MapEngine {
     camera: CameraStateController,
     view: FrameView,
     settings: ViewSettings,
+    /// How deep the tiles go, which `settings` takes at each frame's start.
+    tile_depth: TileDepth,
     /// The labels' settings: whether they show is the engine's, the rest is what the tiles are parsed with.
     label_settings: LabelSettings,
     /// The camera's settings, as the style file states them.
@@ -570,10 +572,10 @@ fn availability(surface: map_camera::SurfaceMode) -> RenderPassAvailability {
 }
 
 /// What a frame's view is resolved by: the file's presentation and the
-/// tileset's depth, with the margin the far rings' pictures reach past the
-/// visible ground by.
-fn view_settings(settings: &MapSettings) -> ViewSettings {
-    ViewSettings { presentation: settings.presentation, maximum_zoom_level: settings.maximum_zoom_level, raster_band_margin_share: settings.raster_band_margin_share, rule_sets: RingRuleSets::default() }
+/// depth the tiles go to (`MapEngine::tile_depth`), with the margin the far
+/// rings' pictures reach past the visible ground by.
+fn view_settings(settings: &MapSettings, maximum_zoom_level: i32) -> ViewSettings {
+    ViewSettings { presentation: settings.presentation, maximum_zoom_level, raster_band_margin_share: settings.raster_band_margin_share, rule_sets: RingRuleSets::default() }
 }
 
 impl MapEngine {
@@ -698,7 +700,8 @@ impl MapEngine {
             frame_number: 0,
             camera,
             view: FrameView::new(),
-            settings: view_settings(settings),
+            settings: view_settings(settings, settings.tile_depth.resolve(None)),
+            tile_depth: settings.tile_depth,
             label_settings: settings.labels.clone(),
             camera_settings: settings.camera,
             gestures: settings.gestures,
@@ -889,7 +892,8 @@ impl MapEngine {
         self.motion = settings.camera_motion;
         self.pitch_follow.set_half_life(settings.camera_motion.pitch_follow);
         self.bearing_follow.set_half_life(settings.camera_motion.bearing_follow);
-        self.settings = view_settings(settings);
+        self.tile_depth = settings.tile_depth;
+        self.settings = view_settings(settings, self.tile_depth.resolve(self.flat_tiles.source_max_zoom()));
         self.constrain();
         self.horizon.set_presentation(settings.presentation);
         self.pin_settings = pin_settings(settings);
@@ -1329,6 +1333,8 @@ impl MapEngine {
     /// Whether tiles are on their way: the host draws again until they land.
     pub fn is_loading(&self) -> bool {
         self.flat_tiles.is_loading()
+            // The archive's header told a depth no frame was planned by yet.
+            || self.tile_depth.resolve(self.flat_tiles.source_max_zoom()) != self.settings.maximum_zoom_level
             || self.tile_grid.as_ref().is_some_and(TileGridSubsystem::is_loading)
             || self.scene_models.as_ref().is_some_and(SceneModelsSubsystem::is_loading)
             || self.model_tiles.as_ref().is_some_and(ModelTilesSubsystem::is_loading)
@@ -1988,6 +1994,8 @@ impl MapEngine {
         if self.model_tiles.is_none() && self.model_archive.archive_url.is_some() && self.camera.planning_zoom() >= self.model_archive.minimum_zoom && !self.is_spherical() {
             self.ensure_model_tiles();
         }
+        // An archive tells its depth once a worker has read its header.
+        self.settings.maximum_zoom_level = self.tile_depth.resolve(self.flat_tiles.source_max_zoom());
         let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
         // The relief's frame starts before the coverage, which reaches the tiles it lifts into view.
         let relief_heights = self.start_relief_frame(time_seconds);

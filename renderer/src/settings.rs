@@ -321,6 +321,31 @@ impl From<BuildingTilesRepr> for BuildingTilesSettings {
     }
 }
 
+/// How deep the map's tiles go (`tiles.coverage.maximumZoomLevel`, and the
+/// tile source's own depth).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileDepth {
+    /// The deepest zoom the map asks the source for, at most, `None` for the source's own depth.
+    pub cap: Option<i32>,
+    /// The depth the map plans by until it has read its archive's header
+    /// (`tiles.network.tileURLMaximumZoom`, as on the web).
+    pub provisional: i32,
+}
+
+impl TileDepth {
+    /// The deepest tile zoom the map asks for: the source's own, under the
+    /// cap when there is one (the Swift and the web's
+    /// `resolvedMaximumZoomLevel`). Before the source's depth is known, the
+    /// cap, or the provisional depth without one.
+    pub fn resolve(self, source_depth: Option<u8>) -> i32 {
+        match (self.cap, source_depth.map(i32::from)) {
+            (Some(cap), Some(depth)) => cap.min(depth),
+            (Some(level), None) | (None, Some(level)) => level,
+            (None, None) => self.provisional,
+        }
+    }
+}
+
 /// Everything the renderer draws by, as one style file states it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapSettings {
@@ -359,9 +384,8 @@ pub struct MapSettings {
     pub label_glyphs: LabelGlyphs,
     /// Where the vector tiles come from (`tiles.network`).
     pub tile_source: TileArchiveLocation,
-    /// The deepest zoom of the tileset (`tiles.coverage.maximumZoomLevel`,
-    /// the tile source's own where the file names none).
-    pub maximum_zoom_level: i32,
+    /// How deep the map's tiles go.
+    pub tile_depth: TileDepth,
     /// The overview laid into the tiles (`tiles.overview`).
     pub overview: OverviewSettings,
     /// The ground flattened into one layer from a tile zoom on (`tiles.groundFlattening`).
@@ -1089,7 +1113,7 @@ impl MapSettings {
             },
             label_glyphs: labels.glyphs,
             tile_source,
-            maximum_zoom_level: repr.tiles.coverage.maximum_zoom_level.unwrap_or(i32::from(network.tile_url_maximum_zoom)),
+            tile_depth: TileDepth { cap: repr.tiles.coverage.maximum_zoom_level, provisional: i32::from(network.tile_url_maximum_zoom) },
             overview: OverviewSettings {
                 source: match repr.tiles.overview.source {
                     OverviewSourceRepr::BuiltIn => OverviewSource::BuiltIn,
@@ -1206,6 +1230,18 @@ mod tests {
         (path.to_owned(), value.to_owned())
     }
 
+    /// The map plans by its source's depth, and a cap only makes it less.
+    #[test]
+    fn the_tiles_go_as_deep_as_their_source_under_the_cap() {
+        let resolved = |cap, depth| TileDepth { cap, ..MapSettings::day("en").tile_depth }.resolve(depth);
+        assert_eq!(resolved(None, Some(12)), 12);
+        assert_eq!(resolved(None, Some(16)), 16);
+        assert_eq!(resolved(Some(14), Some(12)), 12);
+        assert_eq!(resolved(Some(10), Some(12)), 10);
+        assert_eq!(resolved(Some(10), None), 10);
+        assert_eq!(resolved(None, None), 15, "the hosted tiles' depth until the header is read");
+    }
+
     /// What an app's code sets over a file is in the file the map is drawn
     /// by, with every other setting as it was.
     #[test]
@@ -1229,7 +1265,7 @@ mod tests {
         assert_eq!(settings.tile_source, TileArchiveLocation::Url("https://example.com/planet.pmtiles".to_owned()));
         assert!(!settings.scene.trees.is_enabled);
         assert_eq!(settings.labels.language, LabelLanguage::new("ru"));
-        assert_eq!(settings.maximum_zoom_level, 12);
+        assert_eq!(settings.tile_depth.cap, Some(12));
         assert_eq!(settings.camera.bounds.unwrap().south_west, [55.5, 37.3]);
         assert_eq!(settings.camera.minimum_zoom, MapSettings::day("en").camera.minimum_zoom);
         // No change leaves the file's settings as they were.

@@ -35,7 +35,7 @@ use super::gpu::{GpuTile, TileMaker, label_runs};
 use crate::labels::system_glyphs::{GlyphLease, SystemGlyphAtlas};
 use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
 
@@ -203,6 +203,9 @@ struct Shared {
     /// Tiles sent and not taken by `landed` yet: counted before a worker
     /// lets go of its tile, so `is_busy` never misses one in between.
     unclaimed: AtomicUsize,
+    /// Whether an archive's header is still to be read, which tells the
+    /// map how deep its tiles go: `is_busy` until then.
+    reads_header: AtomicBool,
 }
 
 struct LoaderGpu {
@@ -435,7 +438,24 @@ impl TileLoader {
             gpu: RwLock::new(maker.map(|maker| LoaderGpu { maker, glyphs: None })),
             job_workers: (threads / 2).max(1),
             unclaimed: AtomicUsize::new(0),
+            reads_header: AtomicBool::new(false),
         });
+        // Read at once, and not with the first tile fetched: with every tile
+        // in the disk cache none is. A header that cannot be read is read
+        // again with the next tile.
+        if matches!(shared.source, TileSource::Archive(_)) {
+            shared.reads_header.store(true, Ordering::SeqCst);
+            let reader = Arc::downgrade(&shared);
+            shared.queue.lock().expect("not poisoned").jobs.push_back(Box::new(move |_| {
+                let Some(shared) = reader.upgrade() else { return };
+                if let TileSource::Archive(archive) = &shared.source
+                    && let Err(why) = archive.open()
+                {
+                    log::warn!("the tile archive's header cannot be read: {why}");
+                }
+                shared.reads_header.store(false, Ordering::SeqCst);
+            }));
+        }
         let (sender, landed) = channel();
         let workers = (0..threads)
             .map(|index| {
@@ -508,9 +528,12 @@ impl TileLoader {
     }
 
     /// Whether anything is wanted, on its way, or landed and not taken by
-    /// `landed` yet: a host that draws again while this says so takes in
+    /// `landed` yet, or an archive's header is being read: a host that draws again while this says so takes in
     /// every tile, the last one too.
     pub fn is_busy(&self) -> bool {
+        if self.shared.reads_header.load(Ordering::SeqCst) {
+            return true;
+        }
         {
             let queue = self.shared.queue.lock().expect("not poisoned");
             if !queue.wanted.is_empty() || !queue.taken.is_empty() {
