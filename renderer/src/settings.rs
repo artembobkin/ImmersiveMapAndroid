@@ -237,6 +237,10 @@ pub struct ModelArchiveSettings {
     pub depth_bias: ZoomCurve,
     /// The zoom the models are drawn from (`minimumZoom`).
     pub minimum_zoom: f64,
+    /// How many zooms coarser the models' tiles are for each doubling of
+    /// their distance from the eye (`distanceZoomDrop`). 0 leaves the zooms
+    /// of the map's rings.
+    pub distance_zoom_drop: f64,
 }
 
 impl ModelArchiveSettings {
@@ -266,6 +270,8 @@ struct ModelArchiveRepr {
     depth_bias: ZoomCurve,
     #[serde(rename = "minimumZoom")]
     minimum_zoom: f64,
+    #[serde(rename = "distanceZoomDrop")]
+    distance_zoom_drop: f64,
 }
 
 impl From<ModelArchiveRepr> for ModelArchiveSettings {
@@ -277,6 +283,7 @@ impl From<ModelArchiveRepr> for ModelArchiveSettings {
             disk_cache_size_in_bytes: repr.disk_cache_size_in_bytes.max(0.0) as u64,
             depth_bias: repr.depth_bias,
             minimum_zoom: repr.minimum_zoom,
+            distance_zoom_drop: repr.distance_zoom_drop,
         }
     }
 }
@@ -1443,6 +1450,8 @@ mod tests {
             ("modelArchive.diskCacheSizeInBytes", "0"),
             ("modelArchive.depthBias", curve),
             ("modelArchive.minimumZoom", "13"),
+            ("modelArchive.distanceZoomDrop", "1.5"),
+            ("scene.extrusion.buildingsDistanceZoomDrop", "1.5"),
             ("buildingTiles.tileURLTemplate", r#""https://example.org/buildings/{z}/{x}/{y}.mvt""#),
             ("buildingTiles.tileURLTemplate", "null"),
             ("buildingTiles.archiveURL", r#""https://example.org/buildings.pmtiles""#),
@@ -1642,7 +1651,7 @@ mod tests {
         assert_eq!(models.source, Some(Location::Addresses("https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile".to_owned())));
         assert!(models.request_headers.is_empty());
         assert_eq!((models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (134_217_728, 536_870_912));
-        assert_eq!(models.minimum_zoom, 13.0);
+        assert_eq!((models.minimum_zoom, models.distance_zoom_drop), (13.0, 1.0));
         assert_eq!([13.0, 14.0, 17.0].map(|zoom| models.depth_bias_at(zoom)), [0.0; 3]);
         assert_eq!(MapSettings::night("en").model_archive, models);
     }
@@ -1676,7 +1685,7 @@ mod tests {
             assert_eq!(buildings.source, Some(Location::Addresses("https://tiles.immersivemap.dev/buildings/1/{z}/{x}/{y}.mvt".to_owned())));
             assert_eq!((buildings.memory_budget_in_bytes, buildings.disk_cache_size_in_bytes), (64 << 20, 128 << 20));
             assert!(buildings.request_headers.is_empty());
-            assert_eq!(settings.scene.extrusion.buildings_minimum_zoom, 13.0);
+            assert_eq!((settings.scene.extrusion.buildings_minimum_zoom, settings.scene.extrusion.buildings_distance_zoom_drop), (13.0, 1.0));
         }
     }
 

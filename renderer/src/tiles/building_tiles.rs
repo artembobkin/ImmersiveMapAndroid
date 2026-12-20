@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use map_frame::buildings::coverage::{self, BuildingPlacement, TileState};
 use map_frame::planner::Slot;
-use map_frame::pyramid;
+use map_frame::pyramid::{self, Distance};
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use map_style::style::{AnyMapStyle, MapStyleRuntime, TilePolygonStyle};
 use tile_parse::buildings::packing::ModelRanges;
@@ -170,6 +170,8 @@ pub struct BuildingTiles {
     store: Option<VersionedTileStore<BuildingTile>>,
     /// The squares the last frame drew, for what stands in for a tile on its way.
     shown: HashSet<Slot>,
+    /// The squares the last frame wanted (`pyramid::squares`).
+    wanted: Vec<Slot>,
     stats: BuildingTileStats,
 }
 
@@ -179,7 +181,7 @@ fn parser(style: &ProtomapsBasemapMapStyle) -> BuildingTileParser {
 
 impl BuildingTiles {
     pub fn new(maker: BuildingTileMaker, style: &ProtomapsBasemapMapStyle, settings: &BuildingTilesSettings, cache_dir: Option<PathBuf>, clears_disk: bool) -> BuildingTiles {
-        let mut tiles = BuildingTiles { maker, parser: parser(style), cache_dir, clears_disk, settings: settings.clone(), source: None, store: None, shown: HashSet::new(), stats: BuildingTileStats::default() };
+        let mut tiles = BuildingTiles { maker, parser: parser(style), cache_dir, clears_disk, settings: settings.clone(), source: None, store: None, shown: HashSet::new(), wanted: Vec::new(), stats: BuildingTileStats::default() };
         tiles.remake_source();
         tiles
     }
@@ -226,14 +228,15 @@ impl BuildingTiles {
     /// The frame's building tiles over the map's `targets`, nearest first:
     /// asks for the ones in view and places what is in. `base_zoom` is the
     /// zoom of the frame's finest targets, which the map stretches under a
-    /// closer camera. None off the flat map.
-    pub fn place(&mut self, targets: &[Slot], base_zoom: i32, camera_zoom: f64, on_flat_map: bool) -> Vec<(BuildingPlacement, Arc<BuildingTile>)> {
+    /// closer camera, and `distance` how the tiles get coarser far from the
+    /// eye. None off the flat map.
+    pub fn place(&mut self, targets: &[Slot], base_zoom: i32, camera_zoom: f64, distance: &Distance, on_flat_map: bool) -> Vec<(BuildingPlacement, Arc<BuildingTile>)> {
         self.stats = BuildingTileStats::default();
         let Some(store) = &mut self.store else { return Vec::new() };
         let now = Instant::now();
         store.take_landed(now);
-        let wanted = if on_flat_map { pyramid::squares(targets, base_zoom, camera_zoom, &(COARSEST_ZOOM..=DEEPEST_ZOOM)) } else { Vec::new() };
-        let (placed, pending) = place(store, &mut self.shown, &wanted, now);
+        self.wanted = if on_flat_map { pyramid::squares(targets, base_zoom, camera_zoom, &(COARSEST_ZOOM..=DEEPEST_ZOOM), distance, &self.wanted) } else { Vec::new() };
+        let (placed, pending) = place(store, &mut self.shown, &self.wanted, now);
         store.evict();
         self.stats = BuildingTileStats { drawn: placed.len(), pending };
         placed

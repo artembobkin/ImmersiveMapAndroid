@@ -1000,10 +1000,19 @@ class ImmersiveMapSettings private constructor(
     /**
      * The zoom the buildings stand from and the seconds they rise out of
      * the ground in. A rise of zero stands them up at once.
+     * [buildingsDistanceZoomDrop] is how many zooms coarser the buildings
+     * are for each doubling of their distance from the camera, from 0, the
+     * zooms of the map's rings, to 8. It is 1 in the engine's style files,
+     * which keeps the detail the same size on the screen.
      */
-    fun buildingExtrusion(buildingsMinimumZoom: Double? = null, riseSeconds: Double? = null) = changed(
+    fun buildingExtrusion(
+        buildingsMinimumZoom: Double? = null,
+        riseSeconds: Double? = null,
+        buildingsDistanceZoomDrop: Double? = null,
+    ) = changed(
         "scene.extrusion.buildingsMinimumZoom" to buildingsMinimumZoom?.json(),
         "scene.extrusion.riseSeconds" to riseSeconds?.coerceAtLeast(0.0)?.json(),
+        "scene.extrusion.buildingsDistanceZoomDrop" to buildingsDistanceZoomDrop?.coerceIn(0.0, 8.0)?.json(),
     )
 
     /**
@@ -1295,17 +1304,23 @@ class ImmersiveMapSettings private constructor(
      *
      * [minimumZoom] is the camera zoom the models draw from, 13 in the
      * engine's style files. There are no model tiles under zoom 13.
+     *
+     * [distanceZoomDrop] is how many zooms coarser the models are for each
+     * doubling of their distance from the camera, from 0, the zooms of the
+     * map's rings, to 8. It is 1 in the engine's style files.
      */
     fun modelArchiveSettings(
         memoryBudgetInBytes: Long? = null,
         diskCacheSizeInBytes: Long? = null,
         depthBias: ImmersiveMapZoomCurve? = null,
         minimumZoom: Double? = null,
+        distanceZoomDrop: Double? = null,
     ) = changed(
         "modelArchive.memoryBudgetInBytes" to memoryBudgetInBytes?.coerceAtLeast(0)?.json(),
         "modelArchive.diskCacheSizeInBytes" to diskCacheSizeInBytes?.coerceAtLeast(0)?.json(),
         "modelArchive.depthBias" to depthBias?.json,
         "modelArchive.minimumZoom" to minimumZoom?.json(),
+        "modelArchive.distanceZoomDrop" to distanceZoomDrop?.coerceIn(0.0, 8.0)?.json(),
     )
 
     // The buildings.

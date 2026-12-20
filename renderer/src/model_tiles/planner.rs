@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use map_frame::planner::Slot;
-use map_frame::pyramid;
+use map_frame::pyramid::{self, Distance};
 use map_visibility::rules::FlatRingBand;
 
 pub use crate::versioned_tiles::Tile;
@@ -43,9 +43,10 @@ pub fn reach(bands: &[FlatRingBand]) -> Option<i32> {
 /// them the ones next to those, since a model reaches over its tile's edge
 /// and its shadow further still. `base_zoom` is the zoom of the frame's
 /// finest targets, `center` the tile of it the camera looks at, and the
-/// neighbours end at `reach`.
-pub fn wanted_tiles(targets: &[Slot], base_zoom: i32, camera_zoom: f64, center: (i32, i32), reach: Option<i32>) -> Vec<Slot> {
-    let mut wanted = pyramid::squares(targets, base_zoom, camera_zoom, &ZOOMS);
+/// neighbours end at `reach`. Far from the eye the tiles are coarser than
+/// the rings' (`distance`), and `last` are the tiles the last frame wanted.
+pub fn wanted_tiles(targets: &[Slot], base_zoom: i32, camera_zoom: f64, center: (i32, i32), reach: Option<i32>, distance: &Distance, last: &[Slot]) -> Vec<Slot> {
+    let mut wanted = pyramid::squares(targets, base_zoom, camera_zoom, &ZOOMS, distance, last);
     let neighbours = pyramid::neighbours(&wanted, base_zoom, center, reach);
     wanted.extend(neighbours);
     wanted
@@ -182,7 +183,9 @@ mod tests {
         let band = |zoom, distance| FlatRingBand { zoom, distance, tile_count: 1, terrain_zoom: zoom };
         let reach = reach(&[band(15, 1.0), band(14, 3.0), band(11, 13.0)]);
         assert_eq!(reach, Some(3));
-        let wanted = wanted_tiles(&slots(&[near, far, beyond]), 15, 16.2, (near.x, near.y), reach);
+        // The distance takes nothing.
+        let rings_alone = Distance { eye: [0.0, 0.0, 1.0], flat: map_geo::FlatRenderState { pan: [0.0, 0.0], render_map_size: 1.0 }, zoom_drop: 0.0, coarsest: 13 };
+        let wanted = wanted_tiles(&slots(&[near, far, beyond]), 15, 16.2, (near.x, near.y), reach, &rings_alone, &[]);
         assert_eq!(wanted[..5], slots(&[&fine()[..], &[far]].concat()));
         assert_eq!(wanted.iter().collect::<HashSet<_>>().len(), wanted.len());
         assert!(wanted.iter().all(|slot| ZOOMS.contains(&slot.tile.z)));

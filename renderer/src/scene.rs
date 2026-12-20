@@ -116,6 +116,9 @@ pub struct ExtrusionSettings {
     /// How long a tile's buildings take to rise out of the ground, from the
     /// frame they first draw in. Zero stands them up at once.
     pub rise_seconds: f64,
+    /// How many zooms coarser the buildings' tiles are for each doubling of
+    /// their distance from the eye. 0 leaves the zooms of the map's rings.
+    pub buildings_distance_zoom_drop: f64,
 }
 
 /// The trees of the woods and the parks on the flat map (the web's

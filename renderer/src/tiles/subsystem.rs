@@ -65,6 +65,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use map_frame::buildings::coverage::coarsest_raised_zoom;
 use map_frame::planner::{self, NoRelief, Placement, PlannerInput, Rules, Slot, T};
+use map_frame::pyramid::Distance;
 use map_frame::view::View;
 
 use super::relief::{self, LiftKey, ReliefPasses, TileRelief};
@@ -1700,11 +1701,13 @@ impl FlatTilesSubsystem {
         self.caster_sources.clear();
         self.drawn_buildings.clear();
         self.stats.hidden_building_tiles = 0;
-        let placed = self.building_tiles.place(targets, context.view.target_zoom, context.planning_zoom, !self.sphere);
+        let coarsest = coarsest_raised_zoom(self.extrusion.buildings_minimum_zoom);
+        // Far buildings come from coarser tiles, but none so coarse that they would lie flat.
+        let distance = Distance { eye: context.view.camera.eye, flat: context.view.presentation.flat, zoom_drop: self.extrusion.buildings_distance_zoom_drop, coarsest };
+        let placed = self.building_tiles.place(targets, context.view.target_zoom, context.planning_zoom, &distance, !self.sphere);
         // The models updated before the tiles: the buildings they stand in for go from the same frame.
         self.hidden_buildings.update(&self.drawn_models.lock().expect("the drawn models"));
         let camera_raises = context.planning_zoom >= self.extrusion.buildings_minimum_zoom;
-        let coarsest = coarsest_raised_zoom(self.extrusion.buildings_minimum_zoom);
         let stands = |slot: &Slot, tile: &BuildingTile| camera_raises && slot.tile.z >= coarsest && !tile.is_flat;
         let standing: Vec<Slot> = placed.iter().filter(|(placement, tile)| stands(&placement.place_in, tile)).map(|(placement, _)| placement.place_in).collect();
         // A tile taking over the ground of standing buildings keeps their height.

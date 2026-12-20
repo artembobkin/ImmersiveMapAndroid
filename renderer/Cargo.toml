@@ -7,27 +7,27 @@ repository = "https://github.com/artembobkin/ImmersiveMapAndroid"
 description = "The Android renderer: the core's camera, tiles and style drawn with Vulkan on the shaders of map-shaders, the tiles loaded from a PMTiles archive over HTTP or from a file. It runs on the machine it is written on too, off the screen, where its tests are."
 
 [dependencies]
-map-camera = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
-map-frame = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
-map-geo = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
-map-visibility = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
-map-style = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
+map-camera = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
+map-frame = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
+map-geo = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
+map-visibility = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
+map-style = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
 # The .imstyle file the settings are read from, the day and the night among them.
-map-style-file = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
+map-style-file = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
 # The shaders, in WGSL, shared with the web.
-map-shaders = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
-pmtiles = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
-tile-parse = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
+map-shaders = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
+pmtiles = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
+tile-parse = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
 # When a tile that failed is asked for again.
-tile-loading = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
+tile-loading = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
 # The terrain tiles' decoder and the half floats the relief's heights are kept as.
-ground-relief = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
+ground-relief = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
 # The glyphs the label atlases carry, which the parse lays labels out in.
-text-layout = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
+text-layout = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
 # The layers of the app's data: GeoJSON read into shapes, the shapes made a mesh, the mesh as a file.
-layer-mesh = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
+layer-mesh = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
 # The pieces of text a host's fonts measure and draw, for the text in every script.
-system-glyphs = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
+system-glyphs = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
 ash = { version = "0.38", default-features = false, features = ["std", "debug", "loaded"] }
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 # Makes the core's WGSL shaders SPIR-V.
@@ -40,7 +40,7 @@ ureq = "3"
 # The label images, lossless WebP.
 image-webp = "0.2"
 # The model tiles of the model archive: their layout, and their textures decoded where the GPU reads no ASTC.
-model-tile = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
+model-tile = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
 # The pictures of the scene models' materials.
 png = "0.18"
 zune-jpeg = "0.5"
@@ -48,7 +48,7 @@ log = "0.4"
 
 [dev-dependencies]
 # The overview archive the tests lay into the fixtures' tiles, and the tiles' layers read back.
-map-assets = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
-mvt = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "d16cbcd2969bc70455a65adcc73d0595291150cd" }
+map-assets = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
+mvt = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "7e0d73128f43e2a60b37b49023337e05a0fc2994" }
 # The terrain images the relief's tests decode, PNG as the core's decoder reads them.
 png = "0.18"

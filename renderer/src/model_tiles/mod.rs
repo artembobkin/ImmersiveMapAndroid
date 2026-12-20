@@ -42,6 +42,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use map_camera::SurfaceMode;
 use map_frame::planner::Slot;
+use map_frame::pyramid::Distance;
 use map_geo::matrix::{self, Mat4};
 use model_tile::ModelTileContents;
 
@@ -325,12 +326,14 @@ struct WantedOf {
     /// Whether the models draw at all: on the flat map, from their zoom on.
     is_raised: bool,
     coverage_version: u32,
-    /// The zoom of the frame's finest map tiles, and the camera's whole zoom.
+    /// The zoom of the frame's finest map tiles.
     base_zoom: i32,
-    camera_zoom: i32,
     /// The map tile the camera looks at, and how far round it the models stand.
     center: (i32, i32),
     reach: Option<i32>,
+    /// What the distances from the eye are read from, bit for bit: the eye,
+    /// the plane's pan and size, the camera's zoom and the fall of the detail.
+    distance: [u64; 8],
 }
 
 /// The models of the model tiles, drawn.
@@ -540,21 +543,23 @@ impl ModelTilesSubsystem {
         let now = Instant::now();
         store.take_landed(now);
         let [center_x, center_y] = view.center_in_tiles.map(|place| place.floor() as i32);
+        let distance = Distance { eye: view.camera.eye, flat: view.presentation.flat, zoom_drop: settings.distance_zoom_drop, coarsest: *planner::ZOOMS.start() };
+        let ([eye_x, eye_y, eye_z], [pan_x, pan_y]) = (distance.eye, distance.flat.pan);
         let wanted_of = WantedOf {
             is_raised,
             coverage_version: view.content.coverage_version,
             base_zoom: view.target_zoom,
-            camera_zoom: context.planning_zoom.floor() as i32,
             center: (center_x, center_y),
             reach: planner::reach(&view.content.bands),
+            distance: [eye_x, eye_y, eye_z, pan_x, pan_y, distance.flat.render_map_size, context.planning_zoom, distance.zoom_drop].map(f64::to_bits),
         };
         if self.wanted_of != Some(wanted_of) {
             self.wanted_of = Some(wanted_of);
-            self.wanted.clear();
+            let last = std::mem::take(&mut self.wanted);
             // Below the models' zoom nothing is loaded ahead.
             if is_raised {
                 let targets: Vec<Slot> = view.content.targets.iter().map(|target| Slot { tile: Tile { z: target.tile.z, x: target.tile.x, y: target.tile.y }, wrap: target.tile.wrap }).collect();
-                self.wanted = planner::wanted_tiles(&targets, wanted_of.base_zoom, context.planning_zoom, wanted_of.center, wanted_of.reach);
+                self.wanted = planner::wanted_tiles(&targets, wanted_of.base_zoom, context.planning_zoom, wanted_of.center, wanted_of.reach, &distance, &last);
             }
             self.wanted_tiles.clear();
             for wanted in &self.wanted {
@@ -569,7 +574,7 @@ impl ModelTilesSubsystem {
         let (ready, pending) = (&mut self.ready, &self.pending);
         // What the plan is a function of: while it stays, the last frame's draws stand.
         let mut planned_of = std::collections::hash_map::DefaultHasher::new();
-        (wanted_of, store.resident_version(), self.shown_name).hash(&mut planned_of);
+        (&self.wanted, store.resident_version(), self.shown_name).hash(&mut planned_of);
         for tile in &self.wanted_tiles {
             (ready.contains_key(tile), pending.contains(tile)).hash(&mut planned_of);
         }
