@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "immersive-map-engine"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "android_logger",
  "jni",
@@ -722,7 +722,7 @@ source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=7e0d73128f43e2
 
 [[package]]
 name = "map-renderer"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "ash",
  "flate2",
