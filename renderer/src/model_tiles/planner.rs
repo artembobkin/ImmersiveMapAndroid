@@ -4,8 +4,8 @@
 //! Which model tiles a frame asks for and which it draws (the Swift
 //! engine's `ModelTilePlanner` and `ModelTileRenderSubsystem.wantedTiles`).
 //!
-//! The wanted tiles are of the zooms the map's rings give their ground
-//! (`map_frame::pyramid`), and a wanted tile that is loaded draws itself.
+//! The wanted tiles are of the zooms the map's rings and the distance from
+//! the eye give their ground (`map_frame::pyramid`), and a wanted tile that is loaded draws itself.
 //! Until it is, the ground keeps the models it had: a loaded coarser tile
 //! stands in for the tiles in it, or the loaded finer ones for the tile they
 //! lie in, and the swap is one frame. Nothing is loaded for a stand-in, and

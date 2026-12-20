@@ -11,7 +11,7 @@
 //! The core reads a tile's bytes into an arena, metadata and roofs
 //! (`tile_parse::buildings::tile_parser`) on the store's threads, and this
 //! uploads them. Each frame it names the tiles the map's rings show
-//! (`map_frame::pyramid`), each of its own ground's zoom, takes the ones that
+//! (`map_frame::pyramid`), coarser far from the eye, takes the ones that
 //! are in and what stands in for the rest (`map_frame::buildings::coverage`),
 //! so tiles of two zooms change places with no frame between them.
 //!

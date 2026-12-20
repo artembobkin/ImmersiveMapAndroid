@@ -1246,7 +1246,8 @@ class ImmersiveMapSettings private constructor(
      *
      * The models show on the flat map and follow the map's rings, as the
      * buildings do: ground the map shows in tiles of a zoom shows the
-     * models of the model tiles of that zoom, so they get lighter
+     * models of the model tiles of that zoom, or of a coarser one far from
+     * the camera ([modelArchiveSettings]), so they get lighter
      * toward the horizon. A camera closer than zoom 16 sees the zoom 16
      * tiles. No zoom shows another's tiles: a source without a zoom has
      * no models there. While a tile is on its way, the models that stood
