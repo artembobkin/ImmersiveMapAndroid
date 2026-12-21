@@ -98,7 +98,8 @@ use crate::labels::cache::label_sources;
 use crate::labels::screen::SharedLabelSources;
 use crate::model_tiles::SharedDrawnModels;
 use crate::render_layer::RenderLayer;
-use crate::shadow_pass::ShadowTargets;
+use crate::scene_models::math::Volume;
+use crate::shadow_pass::{ShadowTargets, ShadowTile};
 use crate::versioned_tiles::{share_ground, tile_over};
 use crate::vulkan::passes::FramePass;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pass, Pipeline, Resource, Sampler, VulkanError};
@@ -371,10 +372,10 @@ struct CasterSource {
 type CasterDraw = (usize, u8, u32, Option<LiftKey>);
 
 impl DrawnBuildings {
-    /// The buildings in the quarters of `quarters`, one draw a run of them:
-    /// from the tile's own indices, or from its working buffer without the
-    /// buildings a model stands in for (`hidden_buildings`).
-    fn draw(&self, pass: &mut Pass<'_>, quarters: u8, instance: u32) {
+    /// The quarters in view. Only the tile's own indices on the plane use
+    /// the loader's bounds: a working buffer has other index offsets and
+    /// the relief lifts individual buildings. Casters use the light's quarters.
+    fn draw(&self, pass: &mut Pass<'_>, quarters: u8, instance: u32, camera: Option<&Volume>) {
         let tile = &self.tile;
         let (buffer, first_index, index_count, starts) = match &self.indices {
             HiddenIndices::Whole => (&tile.buffer, tile.first_index, tile.index_count, &tile.quarter_index_starts),
@@ -383,10 +384,16 @@ impl DrawnBuildings {
         };
         pass.set_vertex_buffer(0, &tile.buffer, tile.vertex_offset);
         pass.set_index_buffer(buffer, 0, tile.index_type);
+        let mut draw = |indices: std::ops::Range<u32>| pass.draw_indexed(first_index + indices.start..first_index + indices.end, 0, instance..instance + 1);
         for (start, end) in buildings::quarter_runs(starts, (0, index_count), quarters) {
             let end = end.min(index_count);
-            if end > start {
-                pass.draw_indexed(first_index + start..first_index + end, 0, instance..instance + 1);
+            if end <= start {
+                continue;
+            }
+            if let Some(camera) = camera {
+                tile.visibility.draw(start..end, camera, &mut draw);
+            } else {
+                draw(start..end);
             }
         }
     }
@@ -419,20 +426,18 @@ struct ReliefCaster {
 struct BuildingDraw {
     buildings: usize,
     quarters: u8,
+    camera: Option<Volume>,
     instance: u32,
     stencil: u32,
     /// Its lifts on the relief, `None` on the plane.
     lifts: Option<LiftKey>,
 }
 
-/// One kind of a tile's trees in the frame: its uniform slot, where the
-/// tile's instances lie and the runs of them drawn.
+/// One kind of a tile's trees: its uniform slot and run in the frame's buffer.
 struct TreeDraw {
     kind: TreeKind,
     slot: u32,
-    buffer: Buffer,
-    byte_offset: u64,
-    ranges: Vec<(u32, u32)>,
+    instances: std::ops::Range<u32>,
     stencil: u32,
 }
 
@@ -454,7 +459,7 @@ pub struct TileStats {
     pub pending_building_tiles: usize,
     /// The building tiles that leave out buildings a drawn model stands in for.
     pub hidden_building_tiles: usize,
-    /// The trees drawn in the frame: instances, after the thinning and the quarters out of view.
+    /// The trees drawn in the frame: instances, after thinning and culling the trees and their shadows.
     pub trees: usize,
     /// The labels of the resident tiles: the screen labels' placement records, the road names and the names painted on the map.
     pub labels: usize,
@@ -599,6 +604,9 @@ pub struct FlatTilesSubsystem {
     tree_tiles: Buffer,
     tree_tiles_group: Group,
     tree_slots: Vec<u8>,
+    /// The visible instances for both the trees and their ground shadows.
+    tree_instances: Vec<u8>,
+    tree_buffer: Option<Buffer>,
     tree_settings: TreeSettings,
     light: SceneLightSettings,
     /// The sun on the globe.
@@ -971,7 +979,7 @@ impl FlatTilesSubsystem {
             shared_standing_group: Arc::new(Mutex::new(nothing)),
             other_casters: Vec::new(),
             drawn_models: SharedDrawnModels::default(),
-            hidden_buildings: HiddenBuildingIndexBuffers::default(),
+            hidden_buildings: HiddenBuildingIndexBuffers::for_frames(),
             building_tiles,
             drawn_buildings: Vec::new(),
             standing_buildings: SharedStanding::default(),
@@ -988,6 +996,8 @@ impl FlatTilesSubsystem {
             tree_tiles,
             tree_tiles_group,
             tree_slots: Vec::new(),
+            tree_instances: Vec::new(),
+            tree_buffer: None,
             tree_settings: settings.scene.trees,
             light: settings.scene.light,
             globe_light: settings.scene.globe_light.clone(),
@@ -1762,7 +1772,11 @@ impl FlatTilesSubsystem {
             for value in values {
                 self.records.extend_from_slice(&value.to_le_bytes());
             }
-            self.building_draws.push(BuildingDraw { buildings: place, quarters, instance, stencil: stencil::reference(slot.tile.z) | stencil::SURFACE_MASK_BIT, lifts });
+            let camera = (lifts.is_none() && matches!(self.drawn_buildings[place].indices, HiddenIndices::Whole)).then(|| {
+                let model = std::array::from_fn(|i| f64::from(values[i]));
+                Volume::new(&matrix::multiply(&context.view.camera.projection_view, &model))
+            });
+            self.building_draws.push(BuildingDraw { buildings: place, quarters, camera, instance, stencil: stencil::reference(slot.tile.z) | stencil::SURFACE_MASK_BIT, lifts });
         }
         roofs.signature = signature.finish();
         self.stats.buildings = standing.len();
@@ -1781,6 +1795,7 @@ impl FlatTilesSubsystem {
     fn record_trees(&mut self, context: &FrameContext, placements: &[Placement]) {
         self.tree_draws.clear();
         self.tree_slots.clear();
+        self.tree_instances.clear();
         self.stats.trees = 0;
         if self.tree_models.is_empty() {
             return;
@@ -1808,6 +1823,7 @@ impl FlatTilesSubsystem {
         self.tree_rise.advance(&keys, context.time_seconds, self.extrusion.rise_seconds, buildings::squares_overlap);
         // All of a tile's trees from the full-density zoom, halving with every zoom below it.
         let density = 2f64.powf(zoom - settings.full_density_zoom).min(1.0) as f32;
+        let view = trees::TreeView::new(Volume::new(&context.view.camera.projection_view), self.light.direction);
         self.tree_level = if zoom >= settings.near_detail_zoom { 0 } else { 1 };
         let roofs = self.roofs.lock().expect("the roofs").clone();
         let flat = &context.view.presentation.flat;
@@ -1826,33 +1842,39 @@ impl FlatTilesSubsystem {
             if quarters == 0 {
                 continue;
             }
-            let Some(standing) = self.tree_clearance.trees(&self.device, tile, landed, &gpu.buffer, geometry, &roofs.coverage) else { continue };
-            let ranges = trees::instance_ranges(standing.count, &standing.quarter_starts, quarters, density);
+            let standing = self.tree_clearance.instances(tile, landed, &gpu.buffer, geometry, &roofs.coverage);
+            let count = (standing.instances.len() as u64 / trees::TREE_INSTANCE_STRIDE) as u32;
+            let ranges = trees::instance_ranges(count, &standing.quarter_starts, quarters, density);
             if ranges.is_empty() {
                 continue;
             }
             let ground = TreeGround { origin: [ox, oy], size, rise };
-            let mut stands_any = false;
             for (kind, share, model) in self.tree_models.stands(tile) {
-                stands_any = true;
+                let instances = view.append(&mut self.tree_instances, ground, &standing.instances, &ranges, share, model.reach);
+                if instances.is_empty() {
+                    continue;
+                }
+                self.stats.trees += instances.len();
                 let slot = self.tree_draws.len() as u32;
                 self.tree_slots.extend_from_slice(&trees::tree_tile_bytes(ground, share, &model.contents, &self.tree_palettes[kind as usize], zoom));
                 self.tree_slots.resize((slot as usize + 1) * trees::TREE_TILE_SLOT_BYTES as usize, 0);
-                self.tree_draws.push(TreeDraw { kind, slot, buffer: standing.buffer.clone(), byte_offset: standing.byte_offset, ranges: ranges.clone(), stencil: stencil::reference(tile.z) | stencil::SURFACE_MASK_BIT });
-            }
-            if stands_any {
-                self.stats.trees += ranges.iter().map(|(start, end)| (end - start) as usize).sum::<usize>();
+                self.tree_draws.push(TreeDraw { kind, slot, instances, stencil: stencil::reference(tile.z) | stencil::SURFACE_MASK_BIT });
             }
         }
         // A model is bound once for all its draws.
         self.tree_draws.sort_by_key(|draw| draw.kind as usize);
     }
 
-    /// The trees' draws' uniforms and their frame, once a frame.
+    /// The visible instances and uniforms, shared by both passes.
     fn write_trees(&mut self, frame: &Frame) -> Result<(), VulkanError> {
         if self.tree_draws.is_empty() {
             return Ok(());
         }
+        let bytes = self.tree_instances.len() as u64;
+        if self.tree_buffer.as_ref().is_none_or(|buffer| buffer.size() < bytes) {
+            self.tree_buffer = Some(Buffer::per_frame(&self.device, "visible trees", vk::BufferUsageFlags::VERTEX_BUFFER, bytes.next_power_of_two())?);
+        }
+        frame.write(self.tree_buffer.as_ref().expect("the trees' buffer"), 0, &self.tree_instances);
         let slots = self.tree_draws.len() as u64;
         if slots * trees::TREE_TILE_SLOT_BYTES > self.tree_tiles.size() {
             (self.tree_tiles, self.tree_tiles_group) = tree_tiles(&self.device, &self.tree_tile_layout, slots.next_power_of_two())?;
@@ -1881,6 +1903,7 @@ impl FlatTilesSubsystem {
         }
         pass.set_pipeline(pipeline);
         pass.set_group(0, &self.standing_group);
+        pass.set_vertex_buffer(1, self.tree_buffer.as_ref().expect("the trees' buffer"), 0);
         let mut bound = None;
         for draw in &self.tree_draws {
             let Some(model) = self.tree_models.mesh(draw.kind) else { continue };
@@ -1894,10 +1917,7 @@ impl FlatTilesSubsystem {
             if has_stencil {
                 pass.set_stencil_reference(draw.stencil);
             }
-            pass.set_vertex_buffer(1, &draw.buffer, draw.byte_offset);
-            for &(start, end) in &draw.ranges {
-                pass.draw_indexed(0..level.index_count, 0, start..end);
-            }
+            pass.draw_indexed(0..level.index_count, 0, draw.instances.clone());
         }
     }
 
@@ -2013,7 +2033,7 @@ impl FlatTilesSubsystem {
             if !self.bind_lifts(pass, &mut lifted, lifts, true) {
                 continue;
             }
-            self.drawn_buildings[buildings].draw(pass, quarters, instance);
+            self.drawn_buildings[buildings].draw(pass, quarters, instance, None);
         }
         self.encode_relief_casters(pass, window);
     }
@@ -2085,7 +2105,7 @@ impl FlatTilesSubsystem {
             }
             pass.set_group(2, &buildings.tile.styles);
             pass.set_stencil_reference(draw.stencil);
-            buildings.draw(pass, draw.quarters, draw.instance);
+            buildings.draw(pass, draw.quarters, draw.instance, draw.camera.as_ref());
         }
     }
 
@@ -2410,6 +2430,26 @@ fn horizon_backdrops(targets: &[(Slot, Rules)]) -> Vec<Placement> {
 }
 
 impl RenderSubsystem for FlatTilesSubsystem {
+    fn shadow_tiles(&self, window: usize, tiles: &mut Vec<ShadowTile>) -> bool {
+        // A relief draw or lift can move vertices beyond the stored box.
+        if !self.relief_caster_draws[window].is_empty() {
+            return false;
+        }
+        for &(index, quarters, instance, lifts) in &self.caster_draws[window] {
+            if lifts.is_some() {
+                return false;
+            }
+            let buildings = &self.drawn_buildings[index];
+            if matches!(buildings.indices, HiddenIndices::Nothing) {
+                continue;
+            }
+            let hidden = self.hidden_buildings.hidden_bounds(buildings.tile.id, &buildings.indices);
+            let start = instance as usize * pipelines::TILE_DRAW_BYTES as usize;
+            tiles.push(ShadowTile::buildings(buildings.tile.id, buildings.indices.name(), quarters, &self.records[start..], buildings.tile.caster_bounds, hidden));
+        }
+        true
+    }
+
     fn name(&self) -> &'static str {
         "flat tiles"
     }
@@ -2569,6 +2609,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
     }
 
     fn prepare(&self, device: &Device, frame: &Frame, _context: &FrameContext) {
+        self.hidden_buildings.prepare(device, frame);
         self.bake_raster(device, frame);
     }
 

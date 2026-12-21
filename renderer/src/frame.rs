@@ -103,6 +103,11 @@ pub trait RenderSubsystem {
     /// Draws, before the frame's passes, what they read of images of its
     /// own, in passes of its own. Recorded only for a frame that is drawn.
     fn prepare(&self, _device: &Device, _frame: &Frame, _context: &FrameContext) {}
+    /// Describe every draw into this window, or return false to require
+    /// a full pass. Asked only for a window being recorded.
+    fn shadow_tiles(&self, _window: usize, _tiles: &mut Vec<crate::shadow_pass::ShadowTile>) -> bool {
+        false
+    }
     /// Draws one of its layers into the half of the pass that hosts it.
     fn encode(&self, layer: RenderLayer, pass: &mut Pass<'_>, context: &FrameContext);
 }
@@ -160,7 +165,10 @@ pub fn draw(device: &Device, frame: &Frame, picture: &Picture, layers: &FrameLay
         // A window whose map holds what the frame reads is not drawn again.
         let windows = [RenderLayer::ShadowCasters, RenderLayer::FarShadowCasters];
         for (window, layer) in windows.into_iter().enumerate().filter(|(window, _)| layers.shadow_windows[*window]) {
-            let mut pass = Pass::begin_side(device, frame, targets.caster_pass(), targets.map_targets(), window, [0.0; 4]);
+            let mut tiles = Vec::new();
+            let known = subsystems.iter().filter(|s| s.layers().contains(&layer)).all(|s| s.shadow_tiles(window, &mut tiles));
+            let fit = context.shadows.expect("a frame with shadows").fits[window];
+            let mut pass = targets.begin_window(device, frame, window, fit, known.then_some(tiles));
             encode(&[layer], &mut pass);
         }
         // Lit where the mask's triangle leaves a pixel, which it does nowhere.

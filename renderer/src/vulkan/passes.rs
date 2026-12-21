@@ -201,12 +201,22 @@ impl FramePass {
     /// (`Subpass::World`), and finds the image as the shaders read it and
     /// leaves it so.
     pub fn side(device: &Arc<Device>, name: &str, format: vk::Format) -> Result<FramePass, VulkanError> {
+        Self::side_with_load(device, name, format, vk::AttachmentLoadOp::CLEAR)
+    }
+
+    /// Compatible with the caster pass, preserving depths between the
+    /// rectangles cleared by the frame.
+    pub(crate) fn load_shadow(device: &Arc<Device>) -> Result<FramePass, VulkanError> {
+        Self::side_with_load(device, "the partial shadow pass", super::image::SHADOW_MAP_FORMAT, vk::AttachmentLoadOp::LOAD)
+    }
+
+    fn side_with_load(device: &Arc<Device>, name: &str, format: vk::Format, load: vk::AttachmentLoadOp) -> Result<FramePass, VulkanError> {
         use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
         let has_color = format != super::image::SHADOW_MAP_FORMAT;
         let attachments = [vk::AttachmentDescription::default()
             .format(format)
             .samples(vk::SampleCountFlags::TYPE_1)
-            .load_op(vk::AttachmentLoadOp::CLEAR)
+            .load_op(load)
             .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)

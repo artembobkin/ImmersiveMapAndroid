@@ -13,10 +13,14 @@
 //! trees lay their shadows over it (`tiles/trees.rs`). What stands on the
 //! ground compares with the map itself.
 //!
-//! Each window is drawn whole in every frame that has shadows, by a pass of
-//! its own into its layer.
+//! A window keeps its depths until the fit or the casters change. With
+//! a fixed fit a tile need only update the texels it could have touched.
 
-use std::sync::Arc;
+mod updates;
+
+use std::sync::{Arc, Mutex};
+
+pub use updates::ShadowTile;
 
 use ash::vk;
 
@@ -38,19 +42,22 @@ const MASK_UNIFORM_BYTES: u64 = 80;
 pub struct ShadowTargets {
     device: Arc<Device>,
     caster_pass: FramePass,
+    loaded_pass: FramePass,
     mask_pass: FramePass,
     /// The light's windows and the ground's mask: one texel each until a frame has shadows.
     map: SideTargets,
     mask: SideTargets,
+    previous: [Mutex<updates::Previous>; 2],
 }
 
 impl ShadowTargets {
     pub fn new(device: &Arc<Device>) -> Result<ShadowTargets, VulkanError> {
         let caster_pass = FramePass::side(device, "the shadow casters' pass", SHADOW_MAP_FORMAT)?;
+        let loaded_pass = FramePass::load_shadow(device)?;
         let mask_pass = FramePass::side(device, "the ground shadow mask's pass", SHADOW_MASK_FORMAT)?;
         let map = SideTargets::new(device, &caster_pass, &Image::shadow_map(device, 1)?)?;
         let mask = SideTargets::new(device, &mask_pass, &Image::shadow_mask(device, 1, 1)?)?;
-        Ok(ShadowTargets { device: device.clone(), caster_pass, mask_pass, map, mask })
+        Ok(ShadowTargets { device: device.clone(), caster_pass, loaded_pass, mask_pass, map, mask, previous: Default::default() })
     }
 
     /// The pass the casters' pipelines are built for, and the mask's.
@@ -71,8 +78,15 @@ impl ShadowTargets {
         self.mask.image()
     }
 
-    pub(crate) fn map_targets(&self) -> &SideTargets {
-        &self.map
+    /// Advance the history only when recording a window. An update that
+    /// missed the surface or waited for its turn did not touch the image.
+    pub(crate) fn begin_window<'a>(&self, device: &'a Device, frame: &Frame, window: usize, fit: u64, tiles: Option<Vec<ShadowTile>>) -> Pass<'a> {
+        let update = self.previous[window].lock().expect("the last shadow pass").replace(fit, self.map.width, tiles);
+        let Some(update) = update else {
+            return Pass::begin_side(device, frame, &self.caster_pass, &self.map, window, [0.0; 4]);
+        };
+        let pass = if update.regions.len() > 1 { &self.loaded_pass } else { &self.caster_pass };
+        Pass::begin_shadow(device, frame, pass, &self.map, window, update.area, &update.regions)
     }
 
     pub(crate) fn mask_targets(&self) -> &SideTargets {
@@ -85,6 +99,7 @@ impl ShadowTargets {
     pub fn prepare(&mut self, resolution: u32, draw_size: (u32, u32)) -> Result<(), VulkanError> {
         if self.map.width != resolution {
             self.map = SideTargets::new(&self.device, &self.caster_pass, &Image::shadow_map(&self.device, resolution)?)?;
+            self.previous = Default::default();
         }
         let side = |pixels: u32| ((f64::from(pixels) * MASK_SCALE).ceil() as u32).max(1);
         let (width, height) = (side(draw_size.0), side(draw_size.1));

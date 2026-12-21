@@ -5,7 +5,8 @@
 //! `storageModeShared`: the CPU writes the bytes the GPU reads, with no
 //! copy between. Any thread can make one and fill it.
 //!
-//! A buffer is filled once, when it is made, or it is written every frame.
+//! A buffer is filled once, by the CPU or by copies from another buffer,
+//! or it is written every frame.
 //! One of the second kind holds its bytes once for each frame on its way
 //! (`ring::FRAMES`), and a frame writes and reads its own.
 
@@ -162,7 +163,56 @@ impl Buffer {
     }
 }
 
+/// The pieces of an immutable index buffer that a frame needs in one run.
+/// Both handles stay live until recorded, then follow the frame's lifetime.
+pub(crate) struct IndexCopy {
+    source: Buffer,
+    pub destination: Buffer,
+    regions: Vec<vk::BufferCopy>,
+}
+
+impl IndexCopy {
+    /// `source` was made with TRANSFER_SRC. The ranges are disjoint runs
+    /// of its indices, in bytes, already in the order to draw them.
+    pub(crate) fn new(name: &str, source: &Buffer, runs: impl Iterator<Item = std::ops::Range<u64>>) -> Result<Self, VulkanError> {
+        let mut size = 0;
+        let mut regions = Vec::new();
+        for range in runs {
+            if range.start >= range.end || range.end > source.size() {
+                return Err(VulkanError::new(format!("{name}: an index run lies outside the buffer")));
+            }
+            let bytes = range.end - range.start;
+            regions.push(vk::BufferCopy { src_offset: range.start, dst_offset: size, size: bytes });
+            size += bytes;
+        }
+        if size == 0 || size > source.size() || source.is_per_frame() {
+            return Err(VulkanError::new(format!("{name}: invalid index copy")));
+        }
+        let usage = vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDEX_BUFFER;
+        let destination = Buffer::new(&source.0.device, name, usage, size, 0, MemoryLocation::GpuOnly)?;
+        Ok(Self { source: source.clone(), destination, regions })
+    }
+}
+
 impl Frame {
+    /// Fill the new buffers before either the shadows or the world reads
+    /// their indices. The barrier covers all of this frame's copies.
+    pub(crate) fn copy_indices(&self, device: &Device, copies: impl Iterator<Item = IndexCopy>) {
+        let commands = self.commands();
+        let mut copied = false;
+        for copy in copies {
+            // Safety: the source is immutable, the destination is new and the
+            // byte ranges were checked on creation. Outside every render pass.
+            unsafe { device.raw().cmd_copy_buffer(commands, copy.source.raw(), copy.destination.raw(), &copy.regions) };
+            copied = true;
+        }
+        if copied {
+            let barrier = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::INDEX_READ);
+            // Safety: still recording, before the first index read.
+            unsafe { device.raw().cmd_pipeline_barrier(commands, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::VERTEX_INPUT, vk::DependencyFlags::empty(), &[barrier], &[], &[]) };
+        }
+    }
+
     /// Writes `bytes` at `offset` of this frame's copy of a buffer made
     /// `per_frame`. The frames before it read theirs undisturbed, so what a
     /// frame reads it has to write, the same bytes or not.
