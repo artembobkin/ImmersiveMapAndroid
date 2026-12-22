@@ -55,9 +55,9 @@ pub type LiftKey = u64;
 /// sun left stripes on the lit slopes at the web's.
 const CASTER_SLOPE_DEPTH_BIAS: i32 = 12;
 
-/// The most cells a side a flattened ground's square casts with: shadows of
-/// the same shape at a quarter of the near ring's triangles
-/// (`GroundReliefShadowCasterSubsystem.maximumVectorCells`).
+/// The most cells a side a flattened ground's square casts with: the near
+/// ring's flattening grids reach 512, sixteen times the triangles for
+/// shadows of the same shape (`GroundReliefShadowCasterSubsystem.maximumVectorCells`).
 pub const MAXIMUM_CASTER_CELLS: u32 = 128;
 
 /// What the relief's pipelines are made for: the frame's pass, the light's
@@ -345,8 +345,7 @@ impl TileRelief {
 
     /// The cells a side of the grid a vector source of `zoom` is cut to (`groundFlatteningGrid`).
     pub fn grid_cells(&self, zoom: i32) -> u32 {
-        let grid = self.flattening.grid_by_tile_zoom.get(&zoom).copied().unwrap_or(self.flattening.grid);
-        grid.clamp(1, 256) as u32
+        self.flattening.grid_for_tile_zoom(zoom) as u32
     }
 }
 

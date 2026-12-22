@@ -73,6 +73,7 @@ use crate::relief::frame::ground_relief_gpu::ReliefBinding;
 use crate::relief::ground_relief_runtime::GroundReliefFrameStart;
 use map_geo::matrix;
 use tile_loading::retry::TileRetryController;
+use tile_parse::options::TileParseOptions;
 use tile_parse::unification::{GroundStyleRun, RUN_ALPHA_OPAQUE, RUN_FLATTENED, RUN_LINES_CLASS};
 
 use super::building_tiles::{BuildingTile, BuildingTileMaker, BuildingTiles};
@@ -240,9 +241,11 @@ pub fn grid_cells(tile_zoom: i32) -> u32 {
 
 /// A grid of `cells` cells a side (`RasterTileGrid.geometry`): x, y in tile
 /// units row by row from the tile's south edge, two counter-clockwise
-/// triangles a cell. The indices are 32-bit past 255 cells a side.
+/// triangles a cell. The most cells a side are the flattening grid's
+/// ceiling, so the pictures and the placement marks lie on the vector
+/// ground's lines at every zoom.
 pub fn grid_geometry(cells: u32) -> (Vec<f32>, Vec<u32>) {
-    let n = cells.clamp(1, 256);
+    let n = cells.clamp(1, *TileParseOptions::GROUND_FLATTENING_GRID_RANGE.end() as u32);
     let side = n + 1;
     let mut vertices = Vec::with_capacity((side * side * 2) as usize);
     for row in 0..=n {
@@ -260,6 +263,12 @@ pub fn grid_geometry(cells: u32) -> (Vec<f32>, Vec<u32>) {
         }
     }
     (vertices, indices)
+}
+
+/// The width of the indices of a grid of `cells` cells a side: 16 bits reach
+/// 255 cells, a side of 256 vertices, and a finer grid takes 32.
+fn grid_index_type(cells: u32) -> vk::IndexType {
+    if cells <= 255 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 }
 }
 
 /// The spans of each run passing `filter`, from the highest rank down: the
@@ -2219,7 +2228,7 @@ impl FlatTilesSubsystem {
     fn ensure_grid(&mut self, cells: u32) -> Result<(), VulkanError> {
         if let std::collections::hash_map::Entry::Vacant(entry) = self.grids.entry(cells) {
             let (vertices, indices) = grid_geometry(cells);
-            entry.insert(GridMesh::new(&self.device, "globe grid", &vertices, &indices, if cells <= 255 { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 })?);
+            entry.insert(GridMesh::new(&self.device, "globe grid", &vertices, &indices, grid_index_type(cells))?);
         }
         Ok(())
     }
@@ -2680,6 +2689,18 @@ mod tests {
         assert!(layers.windows(2).all(|pair| pair[0].2 > pair[1].2));
         assert_eq!(depth_rank::band(0, 0), 0);
         assert_eq!(depth_rank::band(3, 3), 15);
+    }
+
+    #[test]
+    fn a_grid_goes_up_to_the_flattening_grids_ceiling() {
+        for (asked, cells) in [(3, 3), (255, 255), (256, 256), (512, 512), (1000, 512)] {
+            let (vertices, indices) = grid_geometry(asked);
+            assert_eq!((vertices.len(), indices.len()), ((cells + 1) * (cells + 1) * 2, cells * cells * 6));
+            assert_eq!(indices.iter().max().map(|&index| index as usize), Some((cells + 1) * (cells + 1) - 1));
+            assert_eq!(vertices[vertices.len() - 2..], [4096.0, 4096.0]);
+        }
+        assert_eq!(grid_index_type(255), vk::IndexType::UINT16);
+        assert_eq!(grid_index_type(256), vk::IndexType::UINT32, "a side of 257 vertices is past 16-bit indices");
     }
 
     #[test]

@@ -120,6 +120,18 @@ impl GroundFlatteningSettings {
     pub fn off() -> GroundFlatteningSettings {
         GroundFlatteningSettings { is_enabled: false, from_tile_zoom: None, grid: 16, grid_by_tile_zoom: Default::default() }
     }
+
+    /// The grid of a tile of `tile_zoom`, inside the range a tile is cut
+    /// to, so what is drawn over the ground takes its lines.
+    pub fn grid_for_tile_zoom(&self, tile_zoom: i32) -> i32 {
+        clamped_grid(self.grid_by_tile_zoom.get(&tile_zoom).copied().unwrap_or(self.grid))
+    }
+}
+
+/// A grid's cells a side inside the range the parse cuts a tile to.
+fn clamped_grid(cells: i32) -> i32 {
+    let range = TileParseOptions::GROUND_FLATTENING_GRID_RANGE;
+    cells.clamp(*range.start(), *range.end())
 }
 
 /// What the workers parse with: the style and the label settings.
@@ -247,8 +259,8 @@ fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom
             None => flattening.is_enabled.then(|| flattening.from_tile_zoom.unwrap_or(deepest_zoom)),
         },
         ground_relief_enabled: settings.ground_relief_tile_zoom.is_some(),
-        ground_flattening_grid: flattening.grid.clamp(*TileParseOptions::GROUND_FLATTENING_GRID_RANGE.start(), *TileParseOptions::GROUND_FLATTENING_GRID_RANGE.end()),
-        ground_flattening_grid_by_tile_zoom: flattening.grid_by_tile_zoom.iter().map(|(&zoom, &grid)| (zoom, grid.clamp(*TileParseOptions::GROUND_FLATTENING_GRID_RANGE.start(), *TileParseOptions::GROUND_FLATTENING_GRID_RANGE.end()))).collect(),
+        ground_flattening_grid: clamped_grid(flattening.grid),
+        ground_flattening_grid_by_tile_zoom: flattening.grid_by_tile_zoom.iter().map(|(&zoom, &grid)| (zoom, clamped_grid(grid))).collect(),
         tree_minimum_source_zoom: (settings.trees_maximum_per_tile > 0).then_some(tile_parse::trees::COARSEST_ZOOM),
         tree_maximum_per_tile: settings.trees_maximum_per_tile.max(0),
         ..TileParseOptions::basic(labels)
@@ -602,5 +614,16 @@ impl Drop for TileLoader {
         *self.shared.gpu.write().expect("not poisoned") = None;
         // A worker in the middle of a fetch finishes it first: the threads are let go, not waited for.
         self.workers.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_draws_take_the_grid_the_tile_was_cut_to() {
+        let flattening = GroundFlatteningSettings { grid: 0, grid_by_tile_zoom: [(12, 128), (13, 512), (14, 1000)].into(), ..GroundFlatteningSettings::off() };
+        assert_eq!([11, 12, 13, 14].map(|zoom| flattening.grid_for_tile_zoom(zoom)), [1, 128, 512, 512]);
     }
 }

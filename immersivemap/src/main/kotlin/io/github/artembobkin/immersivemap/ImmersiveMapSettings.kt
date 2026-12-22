@@ -457,7 +457,9 @@ class ImmersiveMapSettings private constructor(
      * ground whole with the camera in the street and the tiles many
      * screens wide. The engine's style files flatten the tileset's
      * deepest zoom on a grid of 16. [gridByTileZoom] gives a tile zoom a
-     * grid of its own, over [grid]. Null leaves a value as it is. A
+     * grid of its own, over [grid]. Both are clamped to 1 to 512 cells:
+     * 512 give a tile a vertex per height of the terrain of its own zoom
+     * and some 520 thousand triangles. Null leaves a value as it is. A
      * change parses the tiles again.
      */
     fun groundFlattening(fromTileZoom: Int? = null, grid: Int? = null, gridByTileZoom: Map<Int, Int>? = null) = changed(
@@ -1421,8 +1423,8 @@ class ImmersiveMapSettings private constructor(
             "maximumOpacity", "veilsBuildings", "takesSkyColor", "heightsFromSeaLevel", "baseAltitudeMeters",
         )
 
-        /** The cells a side a flattened tile's grid may have. */
-        private val GROUND_GRID_RANGE = 1..256
+        /** The cells a side a flattened tile's grid may have, at most a vertex per height of a terrain tile. */
+        private val GROUND_GRID_RANGE = 1..512
 
         private fun Boolean.json() = toString()
 
