@@ -30,7 +30,6 @@ use map_frame::buildings::hidden::{copy_indices, index_runs, working_layout};
 use tile_parse::buildings::packing::IndexRun;
 
 use super::building_tiles::BuildingTile;
-use crate::scene_models::math::Bounds;
 use crate::vulkan::buffer::IndexCopy;
 use crate::vulkan::{Buffer, Device, Frame};
 
@@ -58,17 +57,12 @@ impl HiddenIndices {
     }
 }
 
-/// Model ordinal in one immutable tile and the box of the buildings it
-/// replaces. The two shadow windows can still hold different selections.
-pub(crate) type HiddenBounds = Arc<[(usize, Bounds)]>;
-
 struct Entry {
     tile: Weak<BuildingTile>,
     /// The hidden set the entry was last checked against.
     generation: u64,
     /// The runs the working buffer holds, `None` for a tile that draws whole.
     runs: Option<Vec<IndexRun>>,
-    hidden: Option<HiddenBounds>,
     indices: HiddenIndices,
 }
 
@@ -131,16 +125,8 @@ impl HiddenBuildingIndexBuffers {
             return entry.indices.clone();
         }
         let indices = self.make_indices(device, tile, runs.as_deref());
-        let hidden = tile.replacement_bounds.as_ref().filter(|_| runs.is_some()).map(|boxes| {
-            tile.model_ranges.keys().enumerate().filter(|(_, name)| self.models.contains(*name)).map(|(i, _)| (i, boxes[i])).collect()
-        });
-        self.entries.insert(tile.id, Entry { tile: Arc::downgrade(tile), generation: self.generation, runs, hidden, indices: indices.clone() });
+        self.entries.insert(tile.id, Entry { tile: Arc::downgrade(tile), generation: self.generation, runs, indices: indices.clone() });
         indices
-    }
-
-    pub(super) fn hidden_bounds(&self, tile: u64, indices: &HiddenIndices) -> Option<HiddenBounds> {
-        let entry = self.entries.get(&tile)?;
-        if indices.name() == entry.indices.name() { entry.hidden.clone() } else { None }
     }
 
     fn make_indices(&mut self, device: &Arc<Device>, tile: &BuildingTile, runs: Option<&[IndexRun]>) -> HiddenIndices {

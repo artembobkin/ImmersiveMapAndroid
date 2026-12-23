@@ -15,7 +15,6 @@ pub mod cache;
 pub mod gpu;
 pub mod hidden_buildings;
 pub mod loader;
-pub(crate) mod mesh_visibility;
 pub mod pipelines;
 pub mod raster;
 pub mod relief;

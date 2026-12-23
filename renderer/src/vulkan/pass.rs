@@ -19,28 +19,11 @@ use super::ring::Frame;
 /// The groups a pipeline may read, the fewest Vulkan lets a device have.
 const GROUPS: usize = 4;
 
-/// The viewport is always the size of the image. A partial shadow pass
-/// narrows only the render area and scissor, leaving rasterization in place.
-struct Viewport {
-    width: u32,
-    height: u32,
-    turn: Turn,
-    area: vk::Rect2D,
-}
-
-impl Viewport {
-    fn new(width: u32, height: u32, turn: Turn) -> Self {
-        let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } };
-        Self { width, height, turn, area }
-    }
-}
-
 /// The pass being recorded, the world's half first. It ends when it is dropped.
 pub struct Pass<'a> {
     device: &'a Device,
     commands: vk::CommandBuffer,
     slot: usize,
-    shadow_regions: Vec<[f64; 4]>,
     /// What the shaders are told of the picture's turn.
     turn: [f32; 8],
     layout: vk::PipelineLayout,
@@ -58,7 +41,7 @@ impl<'a> Pass<'a> {
         let far = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } };
         let color = vk::ClearValue { color: vk::ClearColorValue { float32: clear } };
         // The last two are a smooth world's: its samples and the first of its depth.
-        Pass::record(device, frame, pass, targets.framebuffer(picture), Viewport::new(targets.width, targets.height, targets.turn), &[color, far, far, color, far])
+        Pass::record(device, frame, pass, targets.framebuffer(picture), (targets.width, targets.height), targets.turn, &[color, far, far, color, far])
     }
 
     /// Begins a pass beside the frame's into a layer of `targets`: its
@@ -67,38 +50,7 @@ impl<'a> Pass<'a> {
     pub fn begin_side(device: &'a Device, frame: &Frame, pass: &FramePass, targets: &SideTargets, layer: usize, clear: [f32; 4]) -> Pass<'a> {
         let value = if pass.has_color() { vk::ClearValue { color: vk::ClearColorValue { float32: clear } } } else { vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } } };
         // The second is unread but by a pass that draws into samples first.
-        Pass::record(device, frame, pass, targets.framebuffer(layer), Viewport::new(targets.width, targets.height, Turn::None), &[value, value])
-    }
-
-    /// One rectangle is cleared by the load operation. With several,
-    /// load existing depth and clear just those rectangles in one pass.
-    pub(crate) fn begin_shadow(device: &'a Device, frame: &Frame, pass: &FramePass, targets: &SideTargets, layer: usize, area: vk::Rect2D, regions: &[vk::ClearRect]) -> Pass<'a> {
-        let far = vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } };
-        let view = Viewport { area, ..Viewport::new(targets.width, targets.height, Turn::None) };
-        let mut result = Self::record(device, frame, pass, targets.framebuffer(layer), view, &[far]);
-        if regions.len() > 1 {
-            let depth = vk::ClearAttachment::default().aspect_mask(vk::ImageAspectFlags::DEPTH).clear_value(far);
-            // Safety: this framebuffer has a single depth layer. The disjoint
-            // rectangles all lie within the render area, on that layer.
-            unsafe { device.raw().cmd_clear_attachments(frame.commands(), &[depth], regions) };
-        }
-        // The viewport flips y. Allow a texel at each edge for rounding
-        // between the models' boxes and the shader's transforms.
-        let x = |at: f64| 2.0 * at / f64::from(targets.width) - 1.0;
-        let y = |at: f64| 1.0 - 2.0 * at / f64::from(targets.height);
-        result.shadow_regions = regions.iter().map(|region| {
-            let rect = region.rect;
-            let left = f64::from(rect.offset.x);
-            let top = f64::from(rect.offset.y);
-            [x(left - 1.0), y(top + f64::from(rect.extent.height) + 1.0), x(left + f64::from(rect.extent.width) + 1.0), y(top - 1.0)]
-        }).collect();
-        result
-    }
-
-    /// Parts of a shadow map to redraw, in clip coordinates. Empty for
-    /// the ordinary pass that draws everything.
-    pub(crate) fn shadow_regions(&self) -> &[[f64; 4]] {
-        &self.shadow_regions
+        Pass::record(device, frame, pass, targets.framebuffer(layer), (targets.width, targets.height), Turn::None, &[value, value])
     }
 
     /// Begins the last pass (`FramePass::last`) onto a picture of
@@ -106,11 +58,11 @@ impl<'a> Pass<'a> {
     pub fn begin_last(device: &'a Device, frame: &Frame, pass: &FramePass, targets: &LastTargets, picture: usize) -> Pass<'a> {
         // Never read: the pass clears nothing.
         let value = vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } };
-        Pass::record(device, frame, pass, targets.framebuffer(picture), Viewport::new(targets.width, targets.height, Turn::None), &[value])
+        Pass::record(device, frame, pass, targets.framebuffer(picture), (targets.width, targets.height), Turn::None, &[value])
     }
 
-    fn record(device: &'a Device, frame: &Frame, pass: &FramePass, framebuffer: vk::Framebuffer, view: Viewport, values: &[vk::ClearValue]) -> Pass<'a> {
-        let Viewport { width, height, turn, area } = view;
+    fn record(device: &'a Device, frame: &Frame, pass: &FramePass, framebuffer: vk::Framebuffer, (width, height): (u32, u32), turn: Turn, values: &[vk::ClearValue]) -> Pass<'a> {
+        let area = vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width, height } };
         let commands = frame.commands();
         let raw = device.raw();
         // Safety: the pass and the targets are live until the frame is done.
@@ -120,7 +72,7 @@ impl<'a> Pass<'a> {
             raw.cmd_set_viewport(commands, 0, &[vk::Viewport { x: 0.0, y: height as f32, width: width as f32, height: -(height as f32), min_depth: 0.0, max_depth: 1.0 }]);
             raw.cmd_set_scissor(commands, 0, &[area]);
         }
-        Pass { device, commands, slot: frame.slot(), shadow_regions: Vec::new(), turn: turn.constants((width, height)), layout: vk::PipelineLayout::null(), group_count: 0, groups: [None; GROUPS], unbound: [false; GROUPS] }
+        Pass { device, commands, slot: frame.slot(), turn: turn.constants((width, height)), layout: vk::PipelineLayout::null(), group_count: 0, groups: [None; GROUPS], unbound: [false; GROUPS] }
     }
 
     /// Goes on to the overlay. What was bound stays the world's: the overlay binds its own.

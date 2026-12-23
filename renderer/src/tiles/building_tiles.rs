@@ -38,7 +38,6 @@ use tile_parse::buildings::{COARSEST_ZOOM, DEEPEST_ZOOM};
 
 use super::archive::Archive;
 use super::buildings::{EXTRUDED_VERTEX_STRIDE, QUARTER_COUNT};
-use super::mesh_visibility::MeshVisibility;
 use crate::settings::BuildingTilesSettings;
 use crate::versioned_tiles::source::{TileBytes, VersionedTileSource};
 use crate::versioned_tiles::store::{Fetched, Loaded, VersionedTileStore};
@@ -68,10 +67,6 @@ pub struct BuildingTile {
     pub styles: Group,
     /// Where each quarter's indices start, the last the count: empty for a tile kept whole.
     pub quarter_index_starts: Vec<u32>,
-    /// Runs within quarters. Tiles that name replacement models keep their original indices.
-    pub(super) visibility: MeshVisibility,
-    pub(super) caster_bounds: crate::scene_models::math::Bounds,
-    pub(super) replacement_bounds: Option<Vec<crate::scene_models::math::Bounds>>,
     /// Each building's anchor by its ordinal, the middle of its footprint in
     /// the tile's render units (y up, 0 to 4096): where the relief lifts it from.
     pub anchors: Vec<[f32; 2]>,
@@ -100,15 +95,12 @@ pub struct BuildingTileMaker {
 impl BuildingTileMaker {
     fn make(&self, tile: Tile, prepared: PreparedBuildingTile) -> Result<BuildingTile, String> {
         static MADE: AtomicU64 = AtomicU64::new(1);
-        let PreparedBuildingTile { mut arena, meta, roofs } = prepared;
+        let PreparedBuildingTile { arena, meta, roofs } = prepared;
         let [vertices, indices, styles] = meta.spans;
         if meta.spans.iter().any(|span| span.byte_offset + span.byte_count > arena.len()) || vertices.byte_count as u64 != vertices.element_count as u64 * EXTRUDED_VERTEX_STRIDE || styles.byte_count < TilePolygonStyle::BYTES {
             return Err("its spans do not fit its arena".to_owned());
         }
         let (width, index_type) = if indices.index_width == Some(2) { (2, vk::IndexType::UINT16) } else { (4, vk::IndexType::UINT32) };
-        let caster_bounds = MeshVisibility::building_bounds(&arena[vertices.byte_offset..][..vertices.byte_count]);
-        let replacement_bounds = MeshVisibility::replacement_bounds(&arena, &meta);
-        let visibility = MeshVisibility::buildings(&mut arena, &meta);
         let name = format!("building tile {}/{}/{}", tile.z, tile.x, tile.y);
         let mut usage = vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER;
         if !meta.model_ranges.is_empty() {
@@ -125,9 +117,6 @@ impl BuildingTileMaker {
             index_type,
             styles: group,
             quarter_index_starts: meta.quarter_index_starts,
-            visibility,
-            caster_bounds,
-            replacement_bounds,
             anchors: meta.building_anchors,
             model_ranges: meta.model_ranges,
             is_flat: meta.is_flat,

@@ -420,11 +420,6 @@ impl SceneModelsSubsystem {
 }
 
 impl RenderSubsystem for SceneModelsSubsystem {
-    fn shadow_tiles(&self, window: usize, _: &mut Vec<crate::shadow_pass::ShadowTile>) -> bool {
-        // An individually placed model can move independently of the tiles.
-        self.caster_items[window].is_empty()
-    }
-
     fn name(&self) -> &'static str {
         "scene models"
     }

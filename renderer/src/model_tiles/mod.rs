@@ -7,8 +7,9 @@
 //! the model tiles in and round the view, takes the ones the store has on
 //! the GPU, and draws each in the scene models' layer and into the light's
 //! windows. A tile's models are one mesh in the tile's space with one
-//! array of textures. Consecutive models in view draw together under the
-//! same matrix. Like the buildings, they draw on the flat map only, from
+//! array of textures, so a tile is one draw under the matrix the map's own
+//! buildings of that tile take, and the models lie on the flat map as the
+//! buildings do. Like the buildings, they draw on the flat map only, from
 //! the settings' zoom on, each tile coming up out of the ground.
 //!
 //! Which tiles those are is the map's own answer: the rings the map draws
@@ -36,7 +37,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -51,11 +51,10 @@ use planner::{Tile, TileState};
 
 use crate::frame::{FrameContext, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
-use crate::scene_models::math::{Bounds, Volume};
+use crate::scene_models::math::Volume;
 use crate::settings::ModelArchiveSettings;
 use crate::tiles::archive::Archive;
 use crate::tiles::buildings::{ExtrusionRise, STANDING_DEPTH, STANDING_STENCIL, SharedStanding};
-use crate::tiles::mesh_visibility::MeshVisibility;
 use crate::tiles::pipelines::{globe_shader, stencil};
 use crate::tiles::subsystem::{SharedCasters, SharedGroup};
 use crate::versioned_tiles::source::{Location, TileBytes, VersionedTileSource};
@@ -87,10 +86,8 @@ const SHADER: &str = "scene-models/shaders/model-tile.wgsl";
 /// A model tile on the GPU: one vertex buffer, one index buffer and one
 /// array of textures for every model of the tile.
 pub struct ModelTileMesh {
-    /// Loading the same coordinates again may bring different geometry.
-    id: u64,
     pub tile: Tile,
-    /// Every index of the tile, including the models outside the camera.
+    /// Every index of the tile: what one draw of it takes.
     pub index_count: u32,
     /// The bounds of the whole tile, in tile space.
     pub bounds_minimum: [f32; 3],
@@ -99,7 +96,6 @@ pub struct ModelTileMesh {
     pub position_matrix: Mat4,
     /// The ids of the tile's models, letter for letter as the buildings they stand in for name them.
     pub model_ids: BTreeSet<String>,
-    visibility: MeshVisibility,
     vertices: Buffer,
     indices: Buffer,
     /// The array of the tile's textures and how it is read.
@@ -183,16 +179,13 @@ impl Maker {
         let vertex_buffer = Buffer::with_contents(&self.device, &name, vk::BufferUsageFlags::VERTEX_BUFFER, vertices).map_err(MakeError::Gpu)?;
         let index_buffer = Buffer::with_contents(&self.device, &name, vk::BufferUsageFlags::INDEX_BUFFER, indices).map_err(MakeError::Gpu)?;
         let material = Group::new(&self.material, &name, &[Resource::Image(&image), Resource::Sampler(&self.sampler)]).map_err(MakeError::Gpu)?;
-        static MADE: AtomicU64 = AtomicU64::new(1);
         let mesh = ModelTileMesh {
-            id: MADE.fetch_add(1, Ordering::Relaxed),
             tile,
             index_count: contents.index_count as u32,
             bounds_minimum: contents.bounds_minimum,
             bounds_maximum: contents.bounds_maximum,
             position_matrix: contents.position_matrix().map(f64::from),
             model_ids: contents.models.iter().map(|model| model.id.clone()).collect(),
-            visibility: MeshVisibility::models(&contents.models, contents.index_count, Bounds { minimum: contents.bounds_minimum, maximum: contents.bounds_maximum }),
             vertices: vertex_buffer,
             indices: index_buffer,
             material,
@@ -272,7 +265,6 @@ struct Item {
     mesh: Arc<ModelTileMesh>,
     record: u32,
     is_rising: bool,
-    camera: Volume,
 }
 
 /// What a frame's model tiles came to, for the diagnostics and the tests.
@@ -319,15 +311,6 @@ fn push_record(records: &mut Vec<u8>, model: &Mat4, depth_bias: f32) {
     }
 }
 
-/// A different planner order does not move any caster. Only real changes
-/// to the meshes, their world copies or their rise require both windows at once.
-fn caster_contents(mut keys: Vec<(u64, i32, u64)>) -> u64 {
-    keys.sort_unstable();
-    let mut name = std::collections::hash_map::DefaultHasher::new();
-    keys.hash(&mut name);
-    name.finish()
-}
-
 /// Where a model tile stands in the frame's flat world: the matrix of its
 /// space into the world, the one the map's own buildings of the tile take,
 /// and the world units a unit of tile space takes.
@@ -370,8 +353,6 @@ pub struct ModelTilesSubsystem {
     casters: SharedCasters,
     /// Where the drawn tiles name their models.
     drawn_models: SharedDrawnModels,
-    /// The loaded meshes whose model ids are already in `drawn_models`.
-    named_meshes: Vec<u64>,
     /// The map's buildings as the last frame stood them.
     standing_buildings: SharedStanding,
     settings: ModelArchiveSettings,
@@ -397,8 +378,7 @@ pub struct ModelTilesSubsystem {
     pending: HashSet<Tile>,
     records: Vec<u8>,
     items: Vec<Item>,
-    /// Mesh, draw record and the light's view in the models' tile space.
-    caster_items: [Vec<(Arc<ModelTileMesh>, u32, Mat4)>; 2],
+    caster_items: [Vec<(Arc<ModelTileMesh>, u32)>; 2],
     stats: ModelTileStats,
 }
 
@@ -433,7 +413,6 @@ impl ModelTilesSubsystem {
             standing: standing.1,
             casters,
             drawn_models,
-            named_meshes: Vec::new(),
             standing_buildings,
             settings: settings.clone(),
             rise_seconds,
@@ -555,7 +534,6 @@ impl ModelTilesSubsystem {
         self.stats = ModelTileStats::default();
         let Some((_, store)) = &mut self.store else {
             *self.casters.lock().expect("the model tiles' casters") = Default::default();
-            self.named_meshes.clear();
             *self.drawn_models.lock().expect("the drawn models") = Arc::default();
             return;
         };
@@ -640,24 +618,15 @@ impl ModelTilesSubsystem {
         let volume = Volume::new(&view.camera.projection_view);
         let windows = context.shadows.map(|shadows| [Some(&shadows.near), shadows.far.as_ref()]).unwrap_or([None, None]);
         let lights = windows.map(|window| window.map(|window| (window.light_projection_view, Volume::new(&window.light_projection_view))));
-        let mut contents = [Vec::new(), Vec::new()];
-        // A drawn tile, in view or not, names its models. A tile not yet in
-        // names nothing. A pan can change the order or the world copies
-        // without changing a single id. Rebuild the set only if needed.
-        let mut named: Vec<_> = self.drawn.iter().filter_map(|slot| self.ready.get(&slot.tile)).collect();
-        named.sort_unstable_by_key(|mesh| mesh.id);
-        named.dedup_by_key(|mesh| mesh.id);
-        if self.named_meshes.iter().copied().ne(named.iter().map(|mesh| mesh.id)) {
-            self.named_meshes.clear();
-            self.named_meshes.extend(named.iter().map(|mesh| mesh.id));
-            let drawn_models: BTreeSet<_> = named.iter().flat_map(|mesh| mesh.model_ids.iter().cloned()).collect();
-            let mut shared = self.drawn_models.lock().expect("the drawn models");
-            if **shared != drawn_models {
-                *shared = Arc::new(drawn_models);
-            }
-        }
+        let mut contents = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
+        // A drawn tile, in view or not, names its models. A tile not yet in names nothing, and the buildings stand.
+        let mut drawn_models = BTreeSet::new();
+        let mut named = HashSet::new();
         for drawn_tile in &self.drawn {
             let Some(mesh) = self.ready.get(&drawn_tile.tile) else { continue };
+            if named.insert(mesh.tile) {
+                drawn_models.extend(mesh.model_ids.iter().cloned());
+            }
             let (placed, scale) = placement(&view.presentation.flat, mesh.tile, drawn_tile.wrap);
             // Coming up out of the ground whole: the tile is lowered by what
             // is left of its tallest model's height, so its models keep
@@ -666,9 +635,6 @@ impl ModelTilesSubsystem {
             let depth = (1.0 - height_scale) * f64::from(mesh.bounds_maximum[2].max(0.0)) * scale;
             let mut model = matrix::multiply(&placed, &mesh.position_matrix);
             model[14] -= depth;
-            // The boxes are already in tile units, before vertex unpacking.
-            let mut placement = placed;
-            placement[14] -= depth;
             let (minimum, maximum) = (mesh.bounds_minimum.map(f64::from), mesh.bounds_maximum.map(f64::from));
             let center = [placed[12] + (minimum[0] + maximum[0]) * 0.5 * scale, placed[13] + (minimum[1] + maximum[1]) * 0.5 * scale, (minimum[2] + maximum[2]) * 0.5 * scale - depth];
             let radius = (0..3).map(|axis| (maximum[axis] - minimum[axis]).powi(2)).sum::<f64>().sqrt() * 0.5 * scale;
@@ -682,16 +648,15 @@ impl ModelTilesSubsystem {
                 }
                 let record = (self.records.len() / DRAW_BYTES) as u32;
                 push_record(&mut self.records, &matrix::multiply(light_projection_view, &model), 0.0);
-                self.caster_items[window].push((mesh.clone(), record, matrix::multiply(light_projection_view, &placement)));
-                contents[window].push((mesh.id, drawn_tile.wrap, depth.to_bits()));
+                self.caster_items[window].push((mesh.clone(), record));
+                (mesh.tile, drawn_tile.wrap, depth.to_bits()).hash(&mut contents[window]);
             }
             if !volume.holds_sphere(center, radius) {
                 continue;
             }
             let record = (self.records.len() / DRAW_BYTES) as u32;
             push_record(&mut self.records, &model, depth_bias);
-            let camera = Volume::new(&matrix::multiply(&view.camera.projection_view, &placement));
-            self.items.push(Item { mesh: mesh.clone(), record, is_rising: height_scale < 1.0, camera });
+            self.items.push(Item { mesh: mesh.clone(), record, is_rising: height_scale < 1.0 });
         }
         store.evict();
         self.stats.drawn = self.items.len();
@@ -700,7 +665,12 @@ impl ModelTilesSubsystem {
         self.ready.clear();
         let mut casters = self.casters.lock().expect("the model tiles' casters");
         casters.casts = [!self.caster_items[0].is_empty(), !self.caster_items[1].is_empty()];
-        casters.contents = contents.map(caster_contents);
+        casters.contents = contents.map(|contents| contents.finish());
+        // The same ids are the same set: what reads it compares the handle first.
+        let mut shared = self.drawn_models.lock().expect("the drawn models");
+        if **shared != drawn_models {
+            *shared = Arc::new(drawn_models);
+        }
     }
 
     fn encode_tiles(&self, pass: &mut Pass<'_>) {
@@ -721,7 +691,7 @@ impl ModelTilesSubsystem {
                 pass.set_group(2, &item.mesh.material);
                 pass.set_vertex_buffer(0, &item.mesh.vertices, 0);
                 pass.set_index_buffer(&item.mesh.indices, 0, vk::IndexType::UINT32);
-                item.mesh.visibility.draw(0..item.mesh.index_count, &item.camera, |indices| pass.draw_indexed(indices, 0, item.record..item.record + 1));
+                pass.draw_indexed(0..item.mesh.index_count, 0, item.record..item.record + 1);
             }
         }
     }
@@ -733,30 +703,15 @@ impl ModelTilesSubsystem {
         }
         pass.set_pipeline(&self.pipelines.caster);
         pass.set_group(1, &self.draws_group);
-        let mut volumes = Vec::new();
-        for (mesh, record, light) in items {
+        for (mesh, record) in items {
             pass.set_vertex_buffer(0, &mesh.vertices, 0);
             pass.set_index_buffer(&mesh.indices, 0, vk::IndexType::UINT32);
-            if pass.shadow_regions().is_empty() {
-                pass.draw_indexed(0..mesh.index_count, 0, *record..*record + 1);
-            } else {
-                volumes.clear();
-                volumes.extend(pass.shadow_regions().iter().map(|&region| Volume::window(light, region)));
-                mesh.visibility.draw_in(0..mesh.index_count, &volumes, |indices| pass.draw_indexed(indices, 0, *record..*record + 1));
-            }
+            pass.draw_indexed(0..mesh.index_count, 0, *record..*record + 1);
         }
     }
 }
 
 impl RenderSubsystem for ModelTilesSubsystem {
-    fn shadow_tiles(&self, window: usize, tiles: &mut Vec<crate::shadow_pass::ShadowTile>) -> bool {
-        for (mesh, record, _) in &self.caster_items[window] {
-            let start = *record as usize * DRAW_BYTES;
-            tiles.push(crate::shadow_pass::ShadowTile::models(mesh.id, &self.records[start..]));
-        }
-        true
-    }
-
     fn name(&self) -> &'static str {
         "model tiles"
     }
@@ -803,17 +758,6 @@ impl RenderSubsystem for ModelTilesSubsystem {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_reordered_plan_casts_the_same_shadow_but_motion_and_reloading_do_not() {
-        let a = (7, 0, 0);
-        let b = (8, 1, 0);
-        let original = caster_contents(vec![a, b]);
-        assert_eq!(original, caster_contents(vec![b, a]));
-        for changed in [(7, 1, 0), (7, 0, 0.5_f64.to_bits()), (9, 0, 0)] {
-            assert_ne!(original, caster_contents(vec![changed, b]));
-        }
-    }
 
     #[test]
     fn the_tiles_are_asked_for_at_the_zooms_of_the_pyramid() {

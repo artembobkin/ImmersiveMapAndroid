@@ -386,7 +386,7 @@ pub fn screen_bounds(bounds: &Bounds, model: &Mat4, projection_view: &Mat4, size
 }
 
 /// The sides of what a projection-view shows, and the plane the eye is
-/// on: what the models and tiles are culled by, whatever the matrix does with depth.
+/// on: what a sphere is culled by, whatever the matrix does with depth.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Volume {
     planes: [[f64; 4]; 5],
@@ -394,34 +394,20 @@ pub struct Volume {
 
 impl Volume {
     pub fn new(pv: &Mat4) -> Volume {
-        Self::window(pv, [-1.0, -1.0, 1.0, 1.0])
-    }
-
-    /// A rectangle of the view, in normalized device coordinates.
-    pub(crate) fn window(pv: &Mat4, [left, bottom, right, top]: [f64; 4]) -> Volume {
         let row = |row: usize| [pv[row], pv[4 + row], pv[8 + row], pv[12 + row]];
         let (x, y, w) = (row(0), row(1), row(3));
-        let plane = |a: [f64; 4], sign: f64, offset: f64| {
-            let plane: [f64; 4] = std::array::from_fn(|at| offset * w[at] + sign * a[at]);
+        let plane = |a: [f64; 4], sign: f64| {
+            let plane: [f64; 4] = std::array::from_fn(|at| w[at] + sign * a[at]);
             let length = (plane[0] * plane[0] + plane[1] * plane[1] + plane[2] * plane[2]).sqrt();
             // A plane with no direction cuts nothing: the eye's, of a light that has none.
             if length > 1e-12 { plane.map(|value| value / length) } else { [0.0, 0.0, 0.0, 1.0] }
         };
-        Volume { planes: [plane(x, 1.0, -left), plane(x, -1.0, right), plane(y, 1.0, -bottom), plane(y, -1.0, top), plane([0.0; 4], 0.0, 1.0)] }
+        Volume { planes: [plane(x, 1.0), plane(x, -1.0), plane(y, 1.0), plane(y, -1.0), plane([0.0; 4], 0.0)] }
     }
 
     /// Whether a sphere is at least partly inside.
     pub fn holds_sphere(&self, center: Vec3, radius: f64) -> bool {
         self.planes.iter().all(|plane| plane[0] * center[0] + plane[1] * center[1] + plane[2] * center[2] + plane[3] >= -radius)
-    }
-
-    /// Reject a box only when all its corners are outside the same plane.
-    /// The corner furthest into that plane gives the test in one dot product.
-    pub(crate) fn holds_box(&self, low: Vec3, high: Vec3) -> bool {
-        self.planes.iter().all(|p| {
-            let support = |i: usize| p[i] * if p[i] < 0.0 { low[i] } else { high[i] };
-            support(0) + support(1) + support(2) + p[3] >= 0.0
-        })
     }
 }
 
@@ -528,12 +514,8 @@ mod tests {
         assert!(volume.holds_sphere([4.0, 0.0, 0.0], 2.0), "partly in");
         assert!(!volume.holds_sphere([40.0, 0.0, 0.0], 1.0));
         assert!(!volume.holds_sphere([0.0, 0.0, 20.0], 1.0), "behind the eye");
-        assert!(volume.holds_box([-50.0, -50.0, -1.0], [50.0, 50.0, 1.0]), "all corners outside, middle in view");
-        assert!(!volume.holds_box([-1.0, -1.0, 18.0], [1.0, 1.0, 20.0]), "behind the eye");
         // A light's matrix has no eye: its sides alone cut.
         let light = Volume::new(&matrix::orthographic(-1.0, 1.0, -1.0, 1.0, 0.0, 10.0));
         assert!(light.holds_sphere([0.5, 0.5, 100.0], 0.1) && !light.holds_sphere([3.0, 0.0, -1.0], 0.5));
-        assert!(light.holds_box([1.0, -2.0, 100.0], [3.0, 0.0, 120.0]), "touches the right edge");
-        assert!(!light.holds_box([-3.0, -1.0, -1.0], [-1.01, 1.0, 0.0]));
     }
 }

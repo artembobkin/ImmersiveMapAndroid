@@ -22,9 +22,7 @@
 //!
 //! A tree stands in no building: the buildings come in tiles of their own,
 //! so a tile's trees under the roofs drawn over it are left out of the
-//! frame (`TreeClearance`). After thinning, `TreeView` packs just the
-//! instances whose crown or shadow can enter the picture. Both passes
-//! draw the same runs from the frame's buffer.
+//! frame (`TreeClearance`).
 //!
 //! A tree's shadow is its model laid flat on the ground along the sun's
 //! rays, drawn into the ground's shadow mask after what the light's windows
@@ -35,16 +33,15 @@ use std::sync::Arc;
 
 use ash::vk;
 use map_frame::buildings::roofs::{BuildingRoofCoverage, Source};
-use map_frame::buildings::trees::{ClearedTrees, trees_off_buildings};
+use map_frame::buildings::trees::trees_off_buildings;
 use map_frame::planner::T;
-use map_frame::trees::{TreeShare, TreeZones, tree_side};
+use map_frame::trees::{TreeShare, TreeZones};
 pub use map_style::style::TreeKind;
 use map_style::style::TreePalette;
 
 use super::buildings::{STANDING_DEPTH, STANDING_STENCIL};
 use super::gpu::TreeGeometry;
 use super::loader::TileKey;
-use crate::scene_models::math::Volume;
 use crate::vulkan::passes::{FramePass, Subpass};
 use crate::vulkan::pipeline::{Color, Cull, DepthTest, VertexBuffer};
 use crate::vulkan::shader::Shader;
@@ -214,14 +211,9 @@ pub fn instance_ranges(count: u32, starts: &[u32], quarters: u8, share: f32) -> 
 
 /// The trees' frame uniform (standing-frame.wgsl `TreeFrame`): the light, normalized.
 pub fn tree_frame_bytes(light: [f32; 3]) -> [u8; super::buildings::TREE_FRAME_BYTES as usize] {
-    let [x, y, z] = light_direction(light);
-    floats([x, y, z, 0.0])
-}
-
-fn light_direction(light: [f32; 3]) -> [f32; 3] {
     let length = (light[0] * light[0] + light[1] * light[1] + light[2] * light[2]).sqrt();
     let length = if length > 0.0 { length } else { 1.0 };
-    light.map(|v| v / length)
+    floats([light[0] / length, light[1] / length, light[2] / length, 0.0])
 }
 
 /// Little-endian floats, for a uniform of `BYTES`.
@@ -266,75 +258,13 @@ pub fn tree_tile_bytes(ground: TreeGround, share: TreeShare, contents: &TreeMode
 pub struct TreeModelMesh {
     pub contents: TreeModelContents,
     pub buffer: Buffer,
-    /// The furthest vertex from the foot, in multiples of the tree's height.
-    pub(super) reach: f64,
 }
 
 impl TreeModelMesh {
     pub fn new(device: &Arc<Device>, bytes: &[u8]) -> Result<TreeModelMesh, String> {
         let contents = TreeModelContents::read(bytes)?;
         let buffer = Buffer::with_contents(device, "tree model", vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER, bytes).map_err(|error| error.to_string())?;
-        let reach = model_reach(&contents, bytes);
-        Ok(TreeModelMesh { contents, buffer, reach })
-    }
-}
-
-/// Bound every level including the cheaper crowns, which can slightly
-/// exceed the height in the header. Turning a tree preserves this length.
-fn model_reach(contents: &TreeModelContents, bytes: &[u8]) -> f64 {
-    let mut squared = 0.0f64;
-    let stride = TreeModelContents::VERTEX_STRIDE as usize;
-    for level in &contents.levels {
-        let vertices = &bytes[level.vertex_offset as usize..][..level.vertex_count as usize * stride];
-        for vertex in vertices.chunks_exact(stride) {
-            let [x, y, z, ..] = vertex.as_chunks::<4>().0 else { unreachable!() };
-            let [x, y, z] = [x, y, z].map(|v| f64::from(f32::from_le_bytes(*v)));
-            squared = squared.max(x * x + y * y + z * z);
-        }
-    }
-    squared.sqrt() / f64::from(contents.height_metres)
-}
-
-/// The trees and their ground shadows share one instance buffer. A tree
-/// outside the picture can still cast into it, especially at a low sun.
-pub(super) struct TreeView {
-    camera: Volume,
-    stretch: f64,
-}
-
-impl TreeView {
-    pub fn new(camera: Volume, light: [f32; 3]) -> Self {
-        let [x, y, z] = light_direction(light);
-        // trees.wgsl projects (xy, z) to xy - slide * z. Its greatest
-        // stretch is sqrt(1 + |slide|^2), at least one for the tree itself.
-        let slide = x.hypot(y) / z.max(0.2);
-        Self { camera, stretch: 1.0f64.hypot(f64::from(slide)) }
-    }
-
-    /// Keep the priority prefixes chosen by instance_ranges, even when
-    /// some of their trees are outside. Pack a single run per kind in the
-    /// same order for both passes.
-    pub fn append(&self, out: &mut Vec<u8>, ground: TreeGround, instances: &[u8], ranges: &[(u32, u32)], share: TreeShare, reach: f64) -> std::ops::Range<u32> {
-        const STRIDE: usize = TREE_INSTANCE_STRIDE as usize;
-        let start = (out.len() / STRIDE) as u32;
-        let trees = instances.as_chunks::<STRIDE>().0;
-        let scale = ground.size / 4096.0;
-        let radius = reach * self.stretch * ground.rise;
-        let [ox, oy] = ground.origin;
-        for &(first, end) in ranges {
-            for tree in &trees[first as usize..end as usize] {
-                let [x, y, height, packed] = tree.as_chunks::<4>().0 else { unreachable!() };
-                if let TreeShare::Side(side) = share && tree_side(u32::from_le_bytes(*packed)) != side {
-                    continue;
-                }
-                let [x, y, height] = [x, y, height].map(|v| f64::from(f32::from_le_bytes(*v)));
-                let foot = [ox + x * scale, oy + y * scale, 0.0];
-                if self.camera.holds_sphere(foot, (height.abs() * radius + 0.25) * scale) {
-                    out.extend_from_slice(tree);
-                }
-            }
-        }
-        start..(out.len() / STRIDE) as u32
+        Ok(TreeModelMesh { contents, buffer })
     }
 }
 
@@ -394,11 +324,8 @@ pub struct StandingTrees {
 struct Cleared {
     /// The buildings the trees were cleared of.
     sources: BTreeSet<Source>,
-    /// Read the mapped arena once. Scanning it on the CPU every frame
-    /// can cost more than drawing the trees on a phone.
-    trees: ClearedTrees,
-    /// Allocated only for a caller asking for the whole filtered buffer.
-    buffer: Option<Buffer>,
+    /// `None` for a tile none of whose trees is left.
+    trees: Option<StandingTrees>,
 }
 
 /// The trees of each drawn tile off the buildings drawn over it, worked out
@@ -410,43 +337,28 @@ pub struct TreeClearance {
 }
 
 impl TreeClearance {
-    fn cleared(&mut self, tile: T, landed: u64, arena: &Buffer, own: &TreeGeometry, roofs: &BuildingRoofCoverage) -> &mut Cleared {
-        let sources = roofs.sources(tile);
-        let key = ((tile.z, tile.x, tile.y), landed);
-        if self.entries.get(&key).is_none_or(|entry| entry.sources != sources) {
-            let instances = arena.bytes(own.byte_offset, u64::from(own.count) * TREE_INSTANCE_STRIDE);
-            let filtered = if sources.is_empty() { None } else { trees_off_buildings(tile, &instances, &own.quarter_starts, roofs) };
-            let trees = filtered.unwrap_or_else(|| ClearedTrees { instances, quarter_starts: own.quarter_starts.clone() });
-            self.entries.insert(key, Cleared { sources, trees, buffer: None });
-        }
-        self.entries.get_mut(&key).expect("the tile just cleared")
-    }
-
-    pub(super) fn instances(&mut self, tile: T, landed: u64, arena: &Buffer, own: &TreeGeometry, roofs: &BuildingRoofCoverage) -> &ClearedTrees {
-        &self.cleared(tile, landed, arena, own, roofs).trees
-    }
-
     /// What is left of the trees of `tile` in `arena` off the buildings of `roofs`, `None` for nothing.
     pub fn trees(&mut self, device: &Arc<Device>, tile: T, landed: u64, arena: &Buffer, own: &TreeGeometry, roofs: &BuildingRoofCoverage) -> Option<StandingTrees> {
-        let entry = self.cleared(tile, landed, arena, own, roofs);
-        let count = (entry.trees.instances.len() as u64 / TREE_INSTANCE_STRIDE) as u32;
-        if count == 0 {
-            return None;
+        let sources = roofs.sources(tile);
+        let key = ((tile.z, tile.x, tile.y), landed);
+        if let Some(entry) = self.entries.get(&key).filter(|entry| entry.sources == sources) {
+            return entry.trees.clone();
         }
         let whole = || StandingTrees { buffer: arena.clone(), byte_offset: own.byte_offset, count: own.count, quarter_starts: own.quarter_starts.clone() };
-        if count == own.count {
-            return Some(whole());
-        }
-        if entry.buffer.is_none() {
-            match Buffer::with_contents(device, "trees off buildings", vk::BufferUsageFlags::VERTEX_BUFFER, &entry.trees.instances) {
-                Ok(buffer) => entry.buffer = Some(buffer),
+        let cleared = if sources.is_empty() { None } else { trees_off_buildings(tile, &arena.bytes(own.byte_offset, u64::from(own.count) * TREE_INSTANCE_STRIDE), &own.quarter_starts, roofs) };
+        let trees = match cleared {
+            None => Some(whole()),
+            Some(cleared) if cleared.instances.is_empty() => None,
+            Some(cleared) => match Buffer::with_contents(device, "trees off buildings", vk::BufferUsageFlags::VERTEX_BUFFER, &cleared.instances) {
+                Ok(buffer) => Some(StandingTrees { buffer, byte_offset: 0, count: (cleared.instances.len() as u64 / TREE_INSTANCE_STRIDE) as u32, quarter_starts: cleared.quarter_starts }),
                 Err(error) => {
                     log::warn!("the trees of {}/{}/{} keep off no building: {error}", tile.z, tile.x, tile.y);
-                    return Some(whole());
+                    Some(whole())
                 }
-            }
-        }
-        Some(StandingTrees { buffer: entry.buffer.clone()?, byte_offset: 0, count, quarter_starts: entry.trees.quarter_starts.clone() })
+            },
+        };
+        self.entries.insert(key, Cleared { sources, trees: trees.clone() });
+        trees
     }
 
     /// Lets go of the copies of the tiles that are gone.
@@ -562,18 +474,6 @@ mod tests {
     }
 
     #[test]
-    fn a_far_crown_past_the_headers_height_is_still_inside_the_bound() {
-        let near = TreeModelLevel { vertex_offset: 256, vertex_count: 3, index_offset: 512, index_count: 3 };
-        let far = TreeModelLevel { vertex_offset: 768, index_offset: 1024, ..near };
-        let mut bytes = model(&[near, far], 1280);
-        bytes[264..268].copy_from_slice(&10f32.to_le_bytes());
-        bytes[768..772].copy_from_slice(&5f32.to_le_bytes());
-        bytes[776..780].copy_from_slice(&12f32.to_le_bytes());
-        let contents = TreeModelContents::read(&bytes).unwrap();
-        assert_eq!(model_reach(&contents, &bytes), 1.3);
-    }
-
-    #[test]
     fn a_malformed_model_says_why() {
         let level = TreeModelLevel { vertex_offset: 256, vertex_count: 3, index_offset: 512, index_count: 3 };
         let good = model(&[level], 1024);
@@ -606,35 +506,6 @@ mod tests {
         assert_eq!(instance_ranges(7, &[], QUARTERS_ALL, 1.0), vec![(0, 7)]);
         assert!(instance_ranges(7, &[], 0b0111, 1.0).is_empty());
         assert!(instance_ranges(0, &[], QUARTERS_ALL, 1.0).is_empty());
-    }
-
-    fn tree(x: f32, packed: u32) -> [u8; 16] {
-        floats([x, 0.0, 1.0, f32::from_bits(packed)])
-    }
-
-    #[test]
-    fn the_crown_or_its_shadow_can_be_in_view_with_the_trunk_outside() {
-        let camera = Volume::new(&map_geo::matrix::IDENTITY);
-        let high = TreeView::new(camera, [0.0, 0.0, 1.0]);
-        let low = TreeView::new(camera, [3.0, 0.0, 0.0]);
-        let ground = TreeGround { origin: [-8.0, 0.0], size: 4096.0, rise: 1.0 };
-        let trees = [tree(9.8, 0), tree(13.0, 0), tree(18.0, 0)].concat();
-        let mut drawn = Vec::new();
-        assert_eq!(high.append(&mut drawn, ground, &trees, &[(0, 3)], TreeShare::All, 1.0), 0..1);
-        assert_eq!(low.append(&mut drawn, ground, &trees, &[(0, 3)], TreeShare::All, 1.0), 1..3);
-        assert_eq!(drawn, [tree(9.8, 0), tree(9.8, 0), tree(13.0, 0)].concat());
-    }
-
-    #[test]
-    fn clipping_keeps_the_priority_prefix_and_each_kind_gets_its_own_trees() {
-        let view = TreeView::new(Volume::new(&map_geo::matrix::IDENTITY), [0.0, 0.0, 1.0]);
-        let ground = TreeGround { origin: [0.0; 2], size: 4096.0, rise: 1.0 };
-        let trees = [tree(20.0, 0), tree(0.0, 1), tree(0.5, 0), tree(-0.5, 1)].concat();
-        let ranges = instance_ranges(4, &[], QUARTERS_ALL, 0.75);
-        let mut drawn = Vec::new();
-        assert_eq!(view.append(&mut drawn, ground, &trees, &ranges, TreeShare::Side(0), 1.0), 0..1);
-        assert_eq!(view.append(&mut drawn, ground, &trees, &ranges, TreeShare::Side(1), 1.0), 1..2);
-        assert_eq!(drawn, [tree(0.5, 0), tree(0.0, 1)].concat());
     }
 
     #[test]
