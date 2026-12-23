@@ -1104,11 +1104,25 @@ impl ImmersiveMapEngine {
     }
 
     /// The drag ended with the finger moving at a velocity, points per
-    /// second, at `now`, seconds: on the globe a fast enough release keeps it
-    /// turning, slowing to a stop. True when it does: the view draws while
+    /// second, at `now`, seconds: a fast enough release keeps the map
+    /// gliding, slowing to a stop. True when it does: the view draws while
     /// `advance_animations` says so.
     pub fn end_pan_with_velocity(&self, velocity_x: f64, velocity_y: f64, now: f64) -> bool {
         self.engine().end_pan_with_velocity(velocity_x, velocity_y, now)
+    }
+
+    /// The fingers of a pinch lifted `finger_distance` points apart about a
+    /// point of the view, parting at `spread_velocity` points a second
+    /// (closing when negative), at `now`, seconds: fast enough, the zoom
+    /// glides on about the point. True when it does.
+    pub fn end_pinch_with_velocity(&self, spread_velocity: f64, finger_distance: f64, focus_x: f64, focus_y: f64, now: f64) -> bool {
+        self.engine().end_pinch_with_velocity(spread_velocity, finger_distance, focus_x, focus_y, now)
+    }
+
+    /// A finger came down on the map: the glides of a drag and a pinch stop
+    /// under it. True when there was one, and then the touch is no tap.
+    pub fn stop_glides(&self) -> bool {
+        self.engine().stop_glides()
     }
 
     /// A pinch by `scale` about a point of the view, in points from its top left.

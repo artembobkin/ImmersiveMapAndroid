@@ -18,6 +18,7 @@ import android.net.Network
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.Choreographer
 import android.view.GestureDetector
@@ -46,8 +47,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.PI
-import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.hypot
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.nanoseconds
 
@@ -1630,6 +1631,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             val now = System.nanoTime() / NANOS_PER_SECOND
             // The frame on screen says what was tapped: the answer follows the frames in the render thread's queue.
             render.post {
+                // The touch was meant for the glide it stopped and not for what lay under it.
+                if (gesture == GRID_TAP && touchStoppedGlide) return@post
                 val engine = engine
                 val (pointX, pointY) = x / density.toDouble() to y / density.toDouble()
                 val pin = if (gesture == GRID_TAP) engine?.pinAt(pointX, pointY) else null
@@ -1691,7 +1694,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             scrolledSinceDown = true
             // Two fingers that may be tilting, or are, don't also pan the map.
             val twoFingerMode = twoFingers?.mode
-            if (current.pointerCount >= 2 && twoFingerMode != null && twoFingerMode != TwoFingerGestureArbiter.Mode.ZOOM_ROTATE) return true
+            if (current.pointerCount >= 2 && (twoFingerMode == TwoFingerGestureArbiter.Mode.UNDECIDED || twoFingerMode == TwoFingerGestureArbiter.Mode.TILT)) return true
             // The distances are from the current event back to the last: the finger's move is their negative.
             val (deltaX, deltaY) = -distanceX / density.toDouble() to -distanceY / density.toDouble()
             // One thumb that came down in a corner zone drives the camera there, and pans nothing.
@@ -1718,8 +1721,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             when (twoFingers?.mode) {
                 // Held: the spread so far is applied if the touch turns out a pinch.
                 TwoFingerGestureArbiter.Mode.UNDECIDED -> heldScale *= detector.scaleFactor.toDouble()
-                // A tilt never zooms.
-                TwoFingerGestureArbiter.Mode.TILT -> heldScale = 1.0
+                // Neither a tilt nor a turn zooms.
+                TwoFingerGestureArbiter.Mode.TILT, TwoFingerGestureArbiter.Mode.ROTATE -> heldScale = 1.0
                 else -> {
                     val scale = detector.scaleFactor.toDouble() * heldScale
                     heldScale = 1.0
@@ -1776,17 +1779,28 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** The angle of the line between the first two pointers, null with fewer than two. */
     private var twoFingerAngle: Double? = null
 
-    /** The fingers' turn so far, until it passes [ROTATION_SLOP] and the map starts turning; null once it has. */
-    private var pendingTurn: Double? = 0.0
+    /** The fingers' turn held while the touch is undecided. */
+    private var heldTurn = 0.0
+
+    /** What a pinch glides on from: how fast the fingers part and how far apart they are, about which point, in points, and when one lifted. */
+    private class PinchLift(val spreadVelocity: Double, val fingerDistance: Double, val focusX: Double, val focusY: Double, val time: Long)
+
+    /** The pinch whose first finger is up, until the last one is. */
+    private var pinchLift: PinchLift? = null
+
+    /** Whether the touch under way stopped a glide: lifted in place it is no tap. The render thread's. */
+    private var touchStoppedGlide = false
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         // A touch takes the camera from its animation, where it is.
         if (event.actionMasked == MotionEvent.ACTION_DOWN) {
             command {
+                touchStoppedGlide = it.stopGlides()
                 it.cancelAnimations()
                 endFlight(landed = false)
             }
+            pinchLift = null
             cameraController?.userInteractionBegan()
             velocity?.recycle()
             velocity = VelocityTracker.obtain()
@@ -1794,6 +1808,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
         if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) secondFingerSinceDown = true
         velocity?.addMovement(event)
+        liftPinch(event)
         tilt(event)
         pinch.onTouchEvent(event)
         drag.onTouchEvent(event)
@@ -1806,12 +1821,15 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /**
      * The last finger is up. A one-finger drag released while moving hands
-     * its velocity to the engine, which keeps the globe turning, as on the
-     * web; a cancelled touch, a tap or a gesture that had two fingers just ends.
+     * its velocity to the engine, which keeps the map gliding, and a pinch
+     * released while its fingers part or close keeps zooming; a cancelled
+     * touch, a tap or any other gesture that had two fingers just ends.
      */
     private fun endDrag(released: Boolean) {
         val tracker = velocity
         velocity = null
+        val lift = pinchLift.takeIf { released }
+        pinchLift = null
         if (released && scrolledSinceDown && !secondFingerSinceDown && tracker != null && zone == null) {
             tracker.computeCurrentVelocity(MILLIS_PER_SECOND)
             val (velocityX, velocityY) = tracker.xVelocity / density.toDouble() to tracker.yVelocity / density.toDouble()
@@ -1819,20 +1837,51 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             command { it.endPanWithVelocity(velocityX, velocityY, now) }
         } else {
             command { it.endPan() }
+            if (lift != null && SystemClock.uptimeMillis() - lift.time <= PINCH_LIFT_MILLIS) {
+                val now = System.nanoTime() / NANOS_PER_SECOND
+                command { it.endPinchWithVelocity(lift.spreadVelocity, lift.fingerDistance, lift.focusX, lift.focusY, now) }
+            }
         }
         tracker?.recycle()
     }
 
     /**
-     * Two fingers turning about each other turn the map with them, once they
-     * have turned [ROTATION_SLOP] together, as on the web: a pinch's wobble
-     * doesn't turn the map. Not while the touch is a tilt or undecided
-     * ([TwoFingerGestureArbiter]).
+     * Keeps what a pinch glides on from as the first of its two fingers
+     * lifts. The two never lift at once, and the glide starts when the last
+     * is up: a finger that stays down goes on dragging the map instead.
+     */
+    private fun liftPinch(event: MotionEvent) {
+        if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) pinchLift = null
+        if (event.actionMasked != MotionEvent.ACTION_POINTER_UP || event.pointerCount != 2) return
+        val tracker = velocity
+        if (tracker == null || twoFingers?.mode != TwoFingerGestureArbiter.Mode.ZOOM) return
+        val points = density.toDouble()
+        val (lineX, lineY) = (event.getX(1) - event.getX(0)) / points to (event.getY(1) - event.getY(0)) / points
+        val distance = hypot(lineX, lineY)
+        if (distance <= 0) return
+        tracker.computeCurrentVelocity(MILLIS_PER_SECOND)
+        val (first, second) = event.getPointerId(0) to event.getPointerId(1)
+        val partingX = (tracker.getXVelocity(second) - tracker.getXVelocity(first)) / points
+        val partingY = (tracker.getYVelocity(second) - tracker.getYVelocity(first)) / points
+        pinchLift = PinchLift(
+            // The fingers' parting along the line between them.
+            spreadVelocity = (partingX * lineX + partingY * lineY) / distance,
+            fingerDistance = distance,
+            focusX = (event.getX(0) + event.getX(1)) / 2 / points,
+            focusY = (event.getY(0) + event.getY(1)) / 2 / points,
+            time = event.eventTime,
+        )
+    }
+
+    /**
+     * Two fingers turning about each other turn the map with them, once the
+     * touch is a turn: a pinch's wobble doesn't turn the map, nor does a
+     * tilt ([TwoFingerGestureArbiter]).
      */
     private fun turn(event: MotionEvent) {
         if (event.pointerCount < 2 || event.actionMasked == MotionEvent.ACTION_POINTER_UP) {
             twoFingerAngle = null
-            if (event.pointerCount < 2) pendingTurn = 0.0
+            if (event.pointerCount < 2) heldTurn = 0.0
             return
         }
         val angle = atan2((event.getY(1) - event.getY(0)).toDouble(), (event.getX(1) - event.getX(0)).toDouble())
@@ -1842,28 +1891,24 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             // On a screen whose y runs down, fingers turning clockwise give a
             // positive delta, and a growing bearing turns the map clockwise on
             // screen (the core's RenderCamera::pose): the map turns with them.
-            val pending = pendingTurn
-            val mode = twoFingers?.mode
-            if (mode == TwoFingerGestureArbiter.Mode.TILT) {
-                // A tilt never turns.
-            } else if (mode == TwoFingerGestureArbiter.Mode.UNDECIDED) {
+            when (twoFingers?.mode) {
                 // Held: the turn so far is applied if the touch turns out a turn.
-                pendingTurn = (pending ?: 0.0) + delta
-            } else if (pending == null) {
-                if (delta != 0.0) command { it.rotateByGesture(delta) }
-            } else if (abs(pending + delta) >= ROTATION_SLOP) {
-                pendingTurn = null
-                command { it.rotateByGesture(pending + delta) }
-            } else {
-                pendingTurn = pending + delta
+                TwoFingerGestureArbiter.Mode.UNDECIDED -> heldTurn += delta
+                // Neither a tilt nor a pinch turns.
+                TwoFingerGestureArbiter.Mode.TILT, TwoFingerGestureArbiter.Mode.ZOOM -> heldTurn = 0.0
+                else -> {
+                    val turned = heldTurn + delta
+                    heldTurn = 0.0
+                    if (turned != 0.0) command { it.rotateByGesture(turned) }
+                }
             }
         }
         twoFingerAngle = angle
     }
 
     /**
-     * Which one meaning the two fingers on the map have: zoom and rotation,
-     * or tilt, never both. Null until two fingers are down, and kept once
+     * Which one meaning the two fingers on the map have: zoom, rotation or
+     * tilt, never two of them. Null until two fingers are down, and kept once
      * settled until the last finger lifts.
      */
     private var twoFingers: TwoFingerGestureArbiter? = null
@@ -1917,9 +1962,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         if (arbiter == null) {
             twoFingers = TwoFingerGestureArbiter(firstX, firstY, secondX, secondY)
             heldScale = 1.0
-            pendingTurn = 0.0
+            heldTurn = 0.0
         }
         if (arbiter == null || !tiltTracking) {
+            arbiter?.rejoin(firstX, firstY, secondX, secondY)
             tiltTracking = true
             tiltLastX = x
             tiltLastY = y
@@ -1950,8 +1996,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         const val ZOOM_ZONE_WIDTH = 132.0
         const val ZOOM_ZONE_HEIGHT = 240.0
 
-        /** How far two fingers turn together before the map turns with them, radians. */
-        const val ROTATION_SLOP = 0.06
+        /** How soon after a pinch's first finger the last one lifts for the zoom to glide on, milliseconds. */
+        const val PINCH_LIFT_MILLIS = 150L
 
         /** The gestures the tile grid may pick by, as the engine numbers them (`TileGridSelection.gesture`). */
         const val DEBUG_REPORTS_PER_SECOND = 4

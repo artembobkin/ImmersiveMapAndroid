@@ -42,6 +42,7 @@ use map_camera::controller::{CameraPositionError, CameraStateController};
 use map_camera::flight::{CameraFlightAnimator, FlightAltitude, FlightRoute};
 use map_camera::follow::{ZoomAnchorInput, zoom_anchor_center};
 use map_camera::pan_inertia::{PanInertia, PanInertiaConfiguration};
+use map_camera::pinch_inertia::PinchInertia;
 
 use crate::camera_follow::{FollowOptions, PathCurve, PathFollow, PathMetrics};
 use crate::camera_motion::{Angle, AngleFollow, AnimatedZoom, CameraMotionSettings};
@@ -478,8 +479,12 @@ pub struct MapEngine {
     projection: Option<ScreenProjection>,
     /// The places the host keeps views of its own over, worked out once for the projection.
     annotations: Vec<ProjectionBasis>,
-    /// The globe's turn on after a fling (`end_pan_with_velocity`).
+    /// The map's glide on after a fling (`end_pan_with_velocity`).
     pan_inertia: PanInertia,
+    /// The zoom's glide on after a pinch (`end_pinch_with_velocity`), and
+    /// the point of the view the ground stays put under meanwhile.
+    pinch_inertia: PinchInertia,
+    pinch_anchor: [f64; 2],
     /// What moves the camera between the gestures, as the style file states it.
     motion: CameraMotionSettings,
     /// The tilt easing to where a drag put it, and the turn to where the app did.
@@ -750,6 +755,8 @@ impl MapEngine {
             projection: None,
             annotations: Vec::new(),
             pan_inertia: PanInertia::new(PanInertiaConfiguration::from_settings(&settings.camera)),
+            pinch_inertia: PinchInertia::new(PanInertiaConfiguration::from_settings(&settings.camera)),
+            pinch_anchor: [0.0; 2],
             motion: settings.camera_motion,
             pitch_follow: AngleFollow::new(Angle::Pitch, settings.camera_motion.pitch_follow),
             bearing_follow: AngleFollow::new(Angle::Bearing, settings.camera_motion.bearing_follow),
@@ -1014,7 +1021,9 @@ impl MapEngine {
             labels.set_base_settings(settings.label_base);
         }
         self.camera.apply(settings.camera);
-        self.pan_inertia.update_configuration(PanInertiaConfiguration::from_settings(&settings.camera));
+        let inertia = PanInertiaConfiguration::from_settings(&settings.camera);
+        self.pan_inertia.update_configuration(inertia);
+        self.pinch_inertia.update_configuration(inertia);
         self.camera_settings = settings.camera;
         self.gestures = settings.gestures;
         // The settings' padding is taken when it changes, and not with every other setting:
@@ -1333,9 +1342,8 @@ impl MapEngine {
         if self.model_tiles.is_some() || self.model_archive.source.is_none() {
             return;
         }
-        let casters = self.flat_tiles.share_casters();
         let (cache_dir, clears) = self.model_cache.clone();
-        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.standing_bindings(), casters, self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
+        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.flat_tiles.standing_bindings(), self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
             Ok(mut made) => {
                 made.set_hidden_model_ids(self.hidden_model_ids.clone());
                 made.set_local_tiles(self.local_model_tiles.clone());
@@ -1607,9 +1615,9 @@ impl MapEngine {
         self.camera.clamp_pitch(|pitch| map_camera::follow::constrained_pitch(pitch, &settings, state.zoom));
     }
 
-    /// A drag by a distance in points. It takes the camera from the pan inertia.
+    /// A drag by a distance in points. It takes the camera from the glides.
     pub fn pan(&mut self, delta_x: f64, delta_y: f64) {
-        self.pan_inertia.cancel();
+        self.cancel_glides();
         self.pan_camera(delta_x, delta_y);
     }
 
@@ -1627,22 +1635,42 @@ impl MapEngine {
     /// The drag ended with no fling: a cancelled touch, or a second finger.
     pub fn end_pan(&mut self) {
         self.camera.end_pan();
-        self.pan_inertia.cancel();
+        self.cancel_glides();
     }
 
     /// The drag ended with the finger moving at a velocity, points per
     /// second, at `now`, seconds on the clock `advance_animations` is given.
-    /// On the globe a fast enough release keeps it turning, slowing to a
-    /// stop (the camera settings' `globe_pan_inertia_*`); the flat map stops
-    /// where the finger left it, as on the web. True when the inertia
-    /// started: the host draws frames while `advance_animations` says so.
+    /// A fast enough release keeps the map gliding, on the globe and on the
+    /// plane, slowing to a stop (the camera settings' `globe_pan_inertia_*`).
+    /// True when the inertia started: the host draws frames while
+    /// `advance_animations` says so.
     pub fn end_pan_with_velocity(&mut self, velocity_x: f64, velocity_y: f64, now: f64) -> bool {
         self.camera.end_pan();
-        if !self.is_spherical() {
-            self.pan_inertia.cancel();
-            return false;
-        }
         self.pan_inertia.start([velocity_x, velocity_y], now)
+    }
+
+    /// The fingers of a pinch lifted `finger_distance` points apart about a
+    /// point of the view, in points from its top left, parting at
+    /// `spread_velocity` points a second (closing when negative), at `now`,
+    /// seconds: fast enough, the zoom glides on about the point
+    /// (`PinchInertia`). True when it does.
+    pub fn end_pinch_with_velocity(&mut self, spread_velocity: f64, finger_distance: f64, focus_x: f64, focus_y: f64, now: f64) -> bool {
+        self.pinch_anchor = [focus_x, focus_y];
+        self.pinch_inertia.start(spread_velocity, finger_distance, now)
+    }
+
+    /// A finger came down on the map: the glides a drag and a pinch left
+    /// behind stop under it. Whether there was one to stop, and then the
+    /// touch is no tap.
+    pub fn stop_glides(&mut self) -> bool {
+        let was_gliding = self.pan_inertia.is_active() || self.pinch_inertia.is_active();
+        self.cancel_glides();
+        was_gliding
+    }
+
+    fn cancel_glides(&mut self) {
+        self.pan_inertia.cancel();
+        self.pinch_inertia.cancel();
     }
 
     /// Whether the surface drawn is the sphere, the unroll included.
@@ -1653,6 +1681,7 @@ impl MapEngine {
     /// A pinch by `scale` about a point of the view, in points from its top
     /// left: the map under the point stays under it.
     pub fn zoom_about(&mut self, scale: f64, focus_x: f64, focus_y: f64) {
+        self.cancel_glides();
         self.zoom_about_over(scale, focus_x, focus_y, true);
     }
 
@@ -1667,7 +1696,6 @@ impl MapEngine {
         if !scale.is_finite() || scale <= 0.0 {
             return;
         }
-        self.pan_inertia.cancel();
         let before = self.camera.camera_state();
         let transition = self.transition();
         let globe_radius_scale = self.settings.presentation.globe_radius_scale;
@@ -1700,7 +1728,7 @@ impl MapEngine {
 
     /// A turn of the map by an angle, radians.
     pub fn rotate(&mut self, delta: f64) {
-        self.pan_inertia.cancel();
+        self.cancel_glides();
         self.bearing_follow.cancel();
         self.camera.rotate_yaw(delta);
         self.constrain();
@@ -1722,6 +1750,7 @@ impl MapEngine {
         if !self.gestures.is_double_tap_zoom_enabled {
             return false;
         }
+        self.cancel_glides();
         let start = self.camera.camera_state();
         self.zoom_about_over(DOUBLE_TAP_ZOOM_DELTA.exp2(), x, y, false);
         let target = self.camera.camera_state();
@@ -1869,16 +1898,18 @@ impl MapEngine {
             goes_on |= self.bearing_follow.is_active();
         }
         if self.pan_inertia.is_active() {
-            // The plane has no inertia: an unroll into it stops the turn.
-            if self.is_spherical() {
-                let step = self.pan_inertia.advance(now);
-                if step.translation != [0.0, 0.0] {
-                    self.pan_camera(step.translation[0], step.translation[1]);
-                }
-                goes_on |= step.is_active;
-            } else {
-                self.pan_inertia.cancel();
+            let step = self.pan_inertia.advance(now);
+            if step.translation != [0.0, 0.0] {
+                self.pan_camera(step.translation[0], step.translation[1]);
             }
+            goes_on |= step.is_active;
+        }
+        if self.pinch_inertia.is_active() {
+            let step = self.pinch_inertia.advance(now);
+            if step.zoom_delta != 0.0 {
+                self.zoom_about_over(step.zoom_delta.exp2(), self.pinch_anchor[0], self.pinch_anchor[1], true);
+            }
+            goes_on |= step.is_active;
         }
         // The camera is read back every frame, so an angle the limits held is taken as it is and not fought.
         if let Some(step) = self.path_follow.advance(self.camera.camera_state(), now) {
@@ -1948,14 +1979,14 @@ impl MapEngine {
         self.path_follow.cancel();
         self.flight.cancel();
         self.flight_landing = None;
-        self.pan_inertia.cancel();
+        self.cancel_glides();
         self.pitch_follow.cancel();
         self.bearing_follow.cancel();
     }
 
     /// A tilt of the camera by an angle, radians, within the settings' range, at once.
     pub fn tilt(&mut self, delta: f64) {
-        self.pan_inertia.cancel();
+        self.cancel_glides();
         self.pitch_follow.cancel();
         let pitch = self.camera.camera_state().pitch;
         self.camera.set_pitch(pitch + delta);
@@ -2005,7 +2036,7 @@ impl MapEngine {
     /// given. The step is added to the pitch the follow is still heading
     /// to, so none of the drag is lost to the follow's lag, as on the web.
     pub fn tilt_by_drag(&mut self, translation_y: f64, now: f64) {
-        self.pan_inertia.cancel();
+        self.cancel_glides();
         let state = self.camera.camera_state();
         let maximum_pitch = self.camera_settings.maximum_reachable_pitch(state.zoom);
         let view_height = self.height as f64 / self.pixels_per_point;
@@ -2080,7 +2111,7 @@ impl MapEngine {
     /// in a zone `zone_height` points high: up zooms in, about the
     /// centre of the view (`drag_zoom_delta`).
     pub fn zoom_by_zone_drag(&mut self, translation_y: f64, velocity_y: f64, zone_height: f64) {
-        self.pan_inertia.cancel();
+        self.cancel_glides();
         let delta = drag_zoom_delta(translation_y, velocity_y, zone_height, self.gestures.drag_zoom_factor, self.gestures.drag_zoom_velocity_factor, self.gestures.drag_zoom_velocity_limit);
         if delta != 0.0 {
             let terrain = self.flat_tiles.camera_terrain(self.camera.camera_state().zoom);
@@ -2096,7 +2127,7 @@ impl MapEngine {
     /// its least to its most. The camera eases to the new pitch from
     /// `now`, as a two-finger tilt does.
     pub fn tilt_by_zone_drag(&mut self, translation_y: f64, zone_height: f64, now: f64) {
-        self.pan_inertia.cancel();
+        self.cancel_glides();
         if zone_height.is_nan() || zone_height <= 0.0 {
             return;
         }

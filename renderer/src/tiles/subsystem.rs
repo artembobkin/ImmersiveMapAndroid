@@ -338,7 +338,7 @@ type CasterMapContents = (u64, u64);
 pub type SharedGroup = Arc<Mutex<Group>>;
 
 /// What stands on the plane beside the tiles' buildings and casts into the
-/// light's windows, the scene models and the model tiles: written by its
+/// light's windows, the scene models: written by its
 /// subsystem, which updates before the tiles, and read by them, whose the
 /// windows' maps are.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -351,10 +351,12 @@ pub struct OtherCasters {
 
 pub type SharedCasters = Arc<Mutex<OtherCasters>>;
 
-/// A building tile as the frame draws it, in whatever world copies: the tile and the indices it draws from.
+/// A building tile as the frame draws it, in whatever world copies: the tile, the indices it draws from and the
+/// ones it casts from.
 struct DrawnBuildings {
     tile: Arc<BuildingTile>,
     indices: HiddenIndices,
+    caster_indices: HiddenIndices,
 }
 
 /// A tile's standing buildings as they may cast: their place and height in the world, and the quarters they draw.
@@ -382,10 +384,11 @@ type CasterDraw = (usize, u8, u32, Option<LiftKey>);
 impl DrawnBuildings {
     /// The buildings in the quarters of `quarters`, one draw a run of them:
     /// from the tile's own indices, or from its working buffer without the
-    /// buildings a model stands in for (`hidden_buildings`).
-    fn draw(&self, pass: &mut Pass<'_>, quarters: u8, instance: u32) {
+    /// buildings a model stands in for (`hidden_buildings`). `indices` are
+    /// the tile's to draw or to cast by.
+    fn draw(&self, pass: &mut Pass<'_>, indices: &HiddenIndices, quarters: u8, instance: u32) {
         let tile = &self.tile;
-        let (buffer, first_index, index_count, starts) = match &self.indices {
+        let (buffer, first_index, index_count, starts) = match indices {
             HiddenIndices::Whole => (&tile.buffer, tile.first_index, tile.index_count, &tile.quarter_index_starts),
             HiddenIndices::Working { buffer, index_count, quarter_starts, .. } => (buffer, 0, *index_count, quarter_starts),
             HiddenIndices::Nothing => return,
@@ -587,6 +590,10 @@ pub struct FlatTilesSubsystem {
     drawn_models: SharedDrawnModels,
     /// The tiles' indices without the buildings those stand in for, kept while their tiles live.
     hidden_buildings: HiddenBuildingIndexBuffers,
+    /// The same for the light's windows, without the buildings of the models
+    /// the app has hidden alone: a building a drawn model stands in for
+    /// casts the model's shadow, as a plain box.
+    caster_hidden_buildings: HiddenBuildingIndexBuffers,
     /// The building tiles, and the ones this frame draws.
     building_tiles: BuildingTiles,
     drawn_buildings: Vec<DrawnBuildings>,
@@ -981,6 +988,7 @@ impl FlatTilesSubsystem {
             other_casters: Vec::new(),
             drawn_models: SharedDrawnModels::default(),
             hidden_buildings: HiddenBuildingIndexBuffers::for_frames(),
+            caster_hidden_buildings: HiddenBuildingIndexBuffers::for_frames(),
             building_tiles,
             drawn_buildings: Vec::new(),
             standing_buildings: SharedStanding::default(),
@@ -1730,7 +1738,11 @@ impl FlatTilesSubsystem {
         let distance = Distance { eye: context.view.camera.eye, flat: context.view.presentation.flat, zoom_drop: self.extrusion.buildings_distance_zoom_drop, coarsest };
         let placed = self.building_tiles.place(targets, context.view.target_zoom, context.planning_zoom, &distance, !self.sphere);
         // The models updated before the tiles: the buildings they stand in for go from the same frame.
-        self.hidden_buildings.update(&self.drawn_models.lock().expect("the drawn models"));
+        {
+            let models = self.drawn_models.lock().expect("the drawn models");
+            self.hidden_buildings.update(&models.drawn);
+            self.caster_hidden_buildings.update(&models.hidden);
+        }
         let camera_raises = context.planning_zoom >= self.extrusion.buildings_minimum_zoom;
         let stands = |slot: &Slot, tile: &BuildingTile| camera_raises && slot.tile.z >= coarsest && !tile.is_flat;
         let standing: Vec<Slot> = placed.iter().filter(|(placement, tile)| stands(&placement.place_in, tile)).map(|(placement, _)| placement.place_in).collect();
@@ -1755,7 +1767,9 @@ impl FlatTilesSubsystem {
             // Without the buildings a drawn model stands in for (`hidden_buildings`).
             let indices = self.hidden_buildings.indices(&self.device, tile);
             self.stats.hidden_building_tiles += usize::from(!matches!(indices, HiddenIndices::Whole));
-            if matches!(indices, HiddenIndices::Nothing) {
+            let caster_indices = self.caster_hidden_buildings.indices(&self.device, tile);
+            let draws = !matches!(indices, HiddenIndices::Nothing);
+            if !draws && matches!(caster_indices, HiddenIndices::Nothing) {
                 continue;
             }
             let displacement = if on_terrain { building_displacement(placements, slot) } else { None };
@@ -1769,12 +1783,12 @@ impl FlatTilesSubsystem {
             let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, heights, placement.quarters, tile.by_quarters());
             let height_scale = rise.unwrap_or(0.0).max(buildings::FLAT_HEIGHT_SCALE);
             let place = self.drawn_buildings.len();
-            self.drawn_buildings.push(DrawnBuildings { tile: tile.clone(), indices });
+            self.drawn_buildings.push(DrawnBuildings { tile: tile.clone(), indices, caster_indices });
             // Out of view it may still cast into it.
             if let Some(rise) = rise {
                 self.caster_sources.push(CasterSource { buildings: place, wrap: slot.wrap, square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, rise_step: buildings::rise_shadow_step(rise), quarters: placement.quarters, lifts, heights });
             }
-            if quarters == 0 {
+            if quarters == 0 || !draws {
                 continue;
             }
             let scale = (size / 4096.0) as f32;
@@ -1974,8 +1988,8 @@ impl FlatTilesSubsystem {
                 draws.push((source.buildings, quarters, instance, source.lifts));
                 // Its height by its step of the rise: the map is drawn again at a step, not at every frame of it.
                 (buildings.tile.id, source.wrap, quarters, size.to_bits(), source.rise_step, source.lifts.is_some()).hash(&mut contents);
-                // A building a model stands in for casts no more.
-                buildings.indices.name().hash(&mut contents);
+                // The buildings of a model the app has hidden cast no more.
+                buildings.caster_indices.name().hash(&mut contents);
             }
             let light = &window.light_projection_view;
             for caster in &self.relief_casters {
@@ -2039,7 +2053,8 @@ impl FlatTilesSubsystem {
             if !self.bind_lifts(pass, &mut lifted, lifts, true) {
                 continue;
             }
-            self.drawn_buildings[buildings].draw(pass, quarters, instance);
+            let buildings = &self.drawn_buildings[buildings];
+            buildings.draw(pass, &buildings.caster_indices, quarters, instance);
         }
         self.encode_relief_casters(pass, window);
     }
@@ -2111,7 +2126,7 @@ impl FlatTilesSubsystem {
             }
             pass.set_group(2, &buildings.tile.styles);
             pass.set_stencil_reference(draw.stencil);
-            buildings.draw(pass, draw.quarters, draw.instance);
+            buildings.draw(pass, &buildings.indices, draw.quarters, draw.instance);
         }
     }
 
@@ -2596,6 +2611,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
 
     fn prepare(&self, device: &Device, frame: &Frame, _context: &FrameContext) {
         self.hidden_buildings.prepare(device, frame);
+        self.caster_hidden_buildings.prepare(device, frame);
         self.bake_raster(device, frame);
     }
 

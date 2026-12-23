@@ -359,7 +359,7 @@ fn a_double_tap_flies_one_level_in_toward_the_point() {
 }
 
 #[test]
-fn a_fling_keeps_the_globe_turning_and_never_the_plane() {
+fn a_fling_keeps_the_globe_and_the_plane_gliding() {
     let Some(mut engine) = engine() else { return };
     engine.set_camera_position(30.0, 0.0, 2.0, 0.0, 0.0).expect("the globe");
     // A release at 2,000 points per second carries the globe on, slowing.
@@ -382,10 +382,32 @@ fn a_fling_keeps_the_globe_turning_and_never_the_plane() {
     assert!(engine.end_pan_with_velocity(3000.0, 0.0, 30.0));
     engine.pan(1.0, 0.0);
     assert!(!engine.advance_animations(30.016), "a pan takes the camera from the inertia");
-    // On the plane the map stops where the finger left it.
+    // The plane glides as the globe does, until a finger comes down.
     engine.set_camera_position(40.7, -74.0, 12.0, 0.0, 0.0).expect("the plane");
-    assert!(!engine.end_pan_with_velocity(3000.0, 0.0, 40.0));
-    assert!(!engine.advance_animations(40.016));
+    let start = longitude(&engine);
+    assert!(engine.end_pan_with_velocity(-3000.0, 0.0, 40.0));
+    assert!(engine.advance_animations(40.016));
+    assert!(longitude(&engine) > start);
+    assert!(engine.stop_glides(), "there was a glide to stop");
+    assert!(!engine.advance_animations(40.032) && !engine.stop_glides());
+}
+
+#[test]
+fn a_pinch_lifted_fast_zooms_on() {
+    let Some(mut engine) = engine() else { return };
+    engine.set_camera_position(40.7, -74.0, 12.0, 0.0, 0.0).expect("the plane");
+    let zoom = |engine: &MapEngine| engine.camera_state().zoom;
+    assert!(!engine.end_pinch_with_velocity(300.0, 200.0, 100.0, 100.0, 10.0), "too slow");
+    assert!(engine.end_pinch_with_velocity(2000.0, 200.0, 100.0, 100.0, 10.0));
+    assert!(engine.advance_animations(10.016) && engine.advance_animations(10.032));
+    let glided = zoom(&engine);
+    assert!(glided > 12.1);
+    assert!(engine.end_pinch_with_velocity(-2000.0, 200.0, 100.0, 100.0, 20.0));
+    engine.advance_animations(20.016);
+    assert!(zoom(&engine) < glided, "a pinch that closed zooms out");
+    // A new pinch takes the camera from the glide.
+    engine.zoom_about(1.1, 100.0, 100.0);
+    assert!(!engine.advance_animations(20.032));
 }
 
 #[test]
@@ -3006,6 +3028,8 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     let mut settings = day();
     settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
     settings.scene.extrusion.rise_seconds = 0.0;
+    // No building of the map stands, whose shadows would be taken for the models'.
+    settings.building_tiles.source = None;
     let mut without = settings.clone();
     without.model_archive.source = None;
     let Some(mut engine) = engine_drawing(&tile_settings(), &without) else { return };
@@ -3040,7 +3064,7 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     let apart = coarse.chunks(4).zip(decoded.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3)).count();
     assert!(apart < 500, "decoded or sampled, the same picture: {apart}");
 
-    // Their shadows lie on the ground.
+    // They cast no shadow of their own: the map's buildings they stand in for do, and this map has none.
     let mut scene = engine.scene_settings();
     scene.shadows.is_enabled = false;
     engine.set_scene_settings(scene.clone());
@@ -3057,7 +3081,7 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     let light = |pixel: &[u8]| pixel[..3].iter().map(|&value| u32::from(value)).sum::<u32>();
     let darker = fine.chunks(4).zip(lit.chunks(4)).filter(|(shaded, lit)| light(shaded) + 12 < light(lit)).count();
     eprintln!("pixels in the model tile's shadow: {darker}");
-    assert!(darker > 5_000, "the shadows lie: {darker}");
+    assert!(darker < 100, "no shadow without the buildings: {darker}");
 
     // The archive has no tiles of zoom 16 and none of 13: no other zoom's stand in for them.
     engine.set_camera_position(55.7539, 37.6208, 16.4, 0.4, 0.9).expect("closer still");

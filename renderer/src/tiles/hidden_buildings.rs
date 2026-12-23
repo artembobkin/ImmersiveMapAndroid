@@ -20,7 +20,9 @@
 //! kept for as long as its tile lives. With nothing hidden (the models are
 //! gone, or not shown yet) the tile draws its own indices, and the working
 //! buffer waits: the same buildings hidden again cost nothing. The world
-//! pass and the shadow casters draw the same tiles and share the buffers.
+//! pass and the shadow casters have buffers of their own: a building a model
+//! stands in for casts the model's shadow, and only the ones of a model the
+//! app has hidden cast none.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};

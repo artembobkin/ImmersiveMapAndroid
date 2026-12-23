@@ -31,6 +31,11 @@ use crate::versioned_tiles::{children, tile_over};
 /// deepest zoom's tiles.
 pub const ZOOMS: RangeInclusive<i32> = 13..=16;
 
+/// How many zooms past the coarsest model tiles the distance may want
+/// before the models give way to the buildings' boxes: the coarsest models
+/// still draw where they are up to twice too fine for the screen.
+const ZOOMS_PAST_COARSEST_DRAWN: f64 = 1.0;
+
 /// How far round the tile the camera looks at the models stand, in tiles of
 /// the frame's finest zoom: to the end of the last ring that has model
 /// tiles. `None` where no ring has any.
@@ -45,11 +50,13 @@ pub fn reach(bands: &[FlatRingBand]) -> Option<i32> {
 /// finest targets, `center` the tile of it the camera looks at, and the
 /// neighbours end at `reach`. Far from the eye the tiles are coarser than
 /// the rings' (`distance`), and `last` are the tiles the last frame wanted.
+/// Past the distance that wants models coarser than any there are, none is
+/// wanted, and the buildings stand there as plain boxes.
 pub fn wanted_tiles(targets: &[Slot], base_zoom: i32, camera_zoom: f64, center: (i32, i32), reach: Option<i32>, distance: &Distance, last: &[Slot]) -> Vec<Slot> {
     let mut wanted = pyramid::squares(targets, base_zoom, camera_zoom, &ZOOMS, distance, last);
     let neighbours = pyramid::neighbours(&wanted, base_zoom, center, reach);
     wanted.extend(neighbours);
-    wanted
+    pyramid::without_past_coarsest(&wanted, ZOOMS_PAST_COARSEST_DRAWN, camera_zoom, distance, last)
 }
 
 /// What the store says of a wanted tile.

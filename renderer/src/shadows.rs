@@ -224,6 +224,26 @@ fn extremes(footprint: &[[f64; 2]], max_caster_height: f64, ground: (f64, f64), 
     (is_wide && [x.0, x.1, y.0, y.1, depth.0, depth.1].iter().all(|value| value.is_finite())).then_some(ranges)
 }
 
+/// The least and the greatest depth of the ground and of what stands on it
+/// under a whole window, the square of `extent` about `center` in the
+/// light's view: at the square's corners, on the ground's lowest and at the
+/// tallest caster over its highest.
+fn square_depths(center: [f64; 2], extent: f64, max_caster_height: f64, ground: (f64, f64), light_view: &Mat4) -> Option<(f64, f64)> {
+    let world = matrix::inverted(light_view)?;
+    // How far a point sinks for each unit further from the light.
+    let fall = world[10];
+    let half = extent * 0.5;
+    let mut depths = (f64::INFINITY, f64::NEG_INFINITY);
+    for (x, y) in [(-half, -half), (half, -half), (half, half), (-half, half)] {
+        let height_at_no_depth = world[2] * (center[0] + x) + world[6] * (center[1] + y) + world[14];
+        for height in [ground.0, ground.1 + max_caster_height] {
+            let depth = (height_at_no_depth - height) / fall;
+            depths = (depths.0.min(depth), depths.1.max(depth));
+        }
+    }
+    (depths.0.is_finite() && depths.1.is_finite()).then_some(depths)
+}
+
 /// The orthographic matrix with the depth in 0...1, as Metal's and Vulkan's.
 fn orthographic(left: f64, right: f64, bottom: f64, top: f64, near: f64, far: f64) -> Mat4 {
     let (width, height, depth) = (right - left, top - bottom, far - near);
@@ -370,9 +390,13 @@ impl FitInputs {
         let snapped = |range: (f64, f64), pan: f64| (((range.0 + range.1) * 0.5 - pan) / texel).round() * texel;
         // The planes keep the room too: a zoom changes the casters' height
         // in world units and a tilt the footprint's depths every frame.
-        let near = depth.0 - spec.max_caster_height / self.light[2] - pad;
-        let far = depth.1 + (2.0 * texel).max(0.01) + pad;
-        Some(AnchoredFit { light: self.light, map_resolution: self.map_resolution, center: [snapped(x, self.pan[0]), snapped(y, self.pan[1])], extent, depth: (near - self.pan[2], far - self.pan[2]) })
+        let center = [snapped(x, self.pan[0]), snapped(y, self.pan[1])];
+        // The depth holds for the whole square and not for what the camera
+        // sees in it alone, so moving inside the square never asks for another fit.
+        let square = square_depths([center[0] + self.pan[0], center[1] + self.pan[1]], extent, spec.max_caster_height, self.ground, &self.light_view)?;
+        let near = depth.0.min(square.0) - spec.max_caster_height / self.light[2] - pad;
+        let far = depth.1.max(square.1) + (2.0 * texel).max(0.01) + pad;
+        Some(AnchoredFit { light: self.light, map_resolution: self.map_resolution, center, extent, depth: (near - self.pan[2], far - self.pan[2]) })
     }
 
     /// Whether a kept fit still serves the frame: the same light and map,

@@ -5,8 +5,7 @@
 //! read by address or from an archive and drawn (the Swift engine's
 //! `ModelTileRenderSubsystem`): each frame names
 //! the model tiles in and round the view, takes the ones the store has on
-//! the GPU, and draws each in the scene models' layer and into the light's
-//! windows. A tile's models are one mesh in the tile's space with one
+//! the GPU, and draws each in the scene models' layer. A tile's models are one mesh in the tile's space with one
 //! array of textures, so a tile is one draw under the matrix the map's own
 //! buildings of that tile take, and the models lie on the flat map as the
 //! buildings do. Like the buildings, they draw on the flat map only, from
@@ -19,6 +18,9 @@
 //! the coarse tiles. Which tiles draw while some are on their way is
 //! `planner::plan`'s answer.
 //!
+//! The models cast no shadow of their own: the map's buildings they stand in
+//! for cast it, as plain boxes a fraction as heavy.
+//!
 //! A model hides the map's buildings that name it: the frame's drawn tiles
 //! say the ids of their models (`SharedDrawnModels`), and the buildings'
 //! drawer leaves those out of the same frame (`tiles::hidden_buildings`).
@@ -27,10 +29,10 @@
 //!
 //! The models the app has hidden by their ids
 //! (`ModelTilesSubsystem::set_hidden_model_ids`) are left out of the
-//! picture and of the light's windows: a model is a range of its tile's
-//! indices, so the tile draws and casts the runs of the others, and nothing
-//! is loaded. The buildings of a tile's models stay left out for all of
+//! picture: a model is a range of its tile's indices, so the tile draws the
+//! runs of the others, and nothing is loaded. The buildings of a tile's models stay left out for all of
 //! them, the hidden ones too, since the app stands a model of its own there.
+//! Those of a hidden model cast nothing either (`DrawnModels::hidden`).
 //!
 //! The shader is the core's `model-tile.wgsl`. A tile's textures are ASTC
 //! where the GPU samples it, and decoded as the tile loads elsewhere. The
@@ -64,7 +66,7 @@ use crate::settings::ModelArchiveSettings;
 use crate::tiles::archive::Archive;
 use crate::tiles::buildings::{ExtrusionRise, STANDING_DEPTH, STANDING_STENCIL, SharedStanding};
 use crate::tiles::pipelines::{globe_shader, stencil};
-use crate::tiles::subsystem::{SharedCasters, SharedGroup};
+use crate::tiles::subsystem::SharedGroup;
 use crate::versioned_tiles::source::{Location, TileBytes, VersionedTileSource};
 use crate::versioned_tiles::local::LocalTiles;
 use crate::versioned_tiles::store::{Loaded, Refreshed, VersionedTileStore};
@@ -82,10 +84,25 @@ pub const KIND: Kind = Kind { name: "model tiles", folder: "immersivemap-model-t
 /// What to check when the source does not answer.
 const SOURCE_HINT: &str = "Check that modelArchive names the addresses or a PMTiles archive of model tiles.";
 
-/// The ids of the models drawn this frame, by which the map's buildings
-/// they stand in for are hidden: written by the model tiles, which update
-/// before the map's tiles, and read by these.
-pub type SharedDrawnModels = Arc<Mutex<Arc<BTreeSet<String>>>>;
+/// The ids of the models of the frame's drawn tiles.
+#[derive(Debug, Default, Clone)]
+pub struct DrawnModels {
+    /// All of them: the map's buildings they stand in for are not drawn.
+    pub drawn: Arc<BTreeSet<String>>,
+    /// The ones the app has hidden: their buildings cast no shadow either,
+    /// since the app stands a model of its own there, which casts its own.
+    pub hidden: Arc<BTreeSet<String>>,
+}
+
+/// Written by the model tiles, which update before the map's tiles, and read by these.
+pub type SharedDrawnModels = Arc<Mutex<DrawnModels>>;
+
+/// Puts another set of ids in place, or leaves the handle when the ids are the same: what reads it compares the handle first.
+fn share(held: &mut Arc<BTreeSet<String>>, ids: BTreeSet<String>) {
+    if **held != ids {
+        *held = Arc::new(ids);
+    }
+}
 
 /// The bytes of a draw record, the shader's `ModelTileDraw`.
 pub const DRAW_BYTES: usize = 80;
@@ -231,13 +248,11 @@ struct Pipelines {
     standing: Pipeline,
     /// A tile coming up out of the ground: what is still below it is not drawn.
     rising: Pipeline,
-    caster: Pipeline,
 }
 
 impl Pipelines {
-    fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, standing_frame: &GroupLayout, draws: &GroupLayout, material: &GroupLayout, lighting: &GroupLayout) -> Result<Pipelines, VulkanError> {
+    fn new(device: &Arc<Device>, pass: &FramePass, standing_frame: &GroupLayout, draws: &GroupLayout, material: &GroupLayout, lighting: &GroupLayout) -> Result<Pipelines, VulkanError> {
         let shader = Shader::new("model tiles", &globe_shader(SHADER, device.capabilities.clip_distances))?;
-        let nothing = GroupLayout::new(device, "nothing", &[])?;
         let stride = ModelTileContents::VERTEX_STRIDE as u32;
         // The 16 bytes of a vertex, as the shader reads them: the position
         // in three of four shorts, the texture coordinate in the middle two
@@ -247,7 +262,6 @@ impl Pipelines {
             is_per_instance: false,
             attributes: &[(0, vk::Format::R16G16B16A16_UNORM, 0), (1, vk::Format::R16G16B16A16_UNORM, 4), (2, vk::Format::R8G8_SNORM, 10), (3, vk::Format::R8_SNORM, 12), (4, vk::Format::R8_UINT, 13)],
         };
-        let positions = VertexBuffer { stride, is_per_instance: false, attributes: &[(0, vk::Format::R16G16B16A16_UNORM, 0)] };
         let standing = PipelineDescription {
             name: "model tiles",
             shader: &shader,
@@ -266,13 +280,8 @@ impl Pipelines {
         };
         let rising = PipelineDescription { name: "model tiles rising", constants: &[("kModelTileClipsBelowGround", 1.0)], ..standing };
         let mut world = Pipeline::all(device, pass, &[standing, rising])?.into_iter();
-        let caster = Pipeline::new(
-            device,
-            caster_pass,
-            &PipelineDescription { name: "model tile casters", vertex: "modelTileShadowVertex", fragment: "", groups: &[&nothing, draws], buffers: &[positions], cull: Cull::None, stencil: None, color: Color::Kept, ..standing },
-        )?;
         let mut next = || world.next().expect("two pipelines");
-        Ok(Pipelines { standing: next(), rising: next(), caster })
+        Ok(Pipelines { standing: next(), rising: next() })
     }
 }
 
@@ -318,9 +327,6 @@ fn draw_mesh(pass: &mut Pass<'_>, mesh: &ModelTileMesh, runs: Option<&[Range<u32
         Some(runs) => runs.iter().for_each(|run| pass.draw_indexed(run.clone(), 0, record..record + 1)),
     }
 }
-
-/// A tile that casts into a window: its mesh, its record and the runs left of it.
-type CasterItem = (Arc<ModelTileMesh>, u32, Option<Runs>);
 
 /// A tile the frame draws: its mesh, its record, whether it is still coming
 /// up, and the runs left of it when some of its models are hidden.
@@ -423,7 +429,6 @@ pub struct ModelTilesSubsystem {
     lighting_group: Group,
     written: [u64; FRAMES],
     standing: SharedGroup,
-    casters: SharedCasters,
     /// Where the drawn tiles name their models.
     drawn_models: SharedDrawnModels,
     /// The map's buildings as the last frame stood them.
@@ -455,7 +460,6 @@ pub struct ModelTilesSubsystem {
     pending: HashSet<Tile>,
     records: Vec<u8>,
     items: Vec<Item>,
-    caster_items: [Vec<CasterItem>; 2],
     /// The ids of the models the app has hidden (`set_hidden_model_ids`).
     hidden: Arc<BTreeSet<String>>,
     /// What is left of the drawn tiles that hold a hidden model, kept while
@@ -466,18 +470,16 @@ pub struct ModelTilesSubsystem {
 }
 
 impl ModelTilesSubsystem {
-    /// `standing` is the frame the buildings are drawn by, and `casters`
-    /// where the tiles read what of the models casts into the light's
-    /// windows. `drawn_models` is where the drawn tiles name their models,
+    /// `standing` is the frame the buildings are drawn by. `drawn_models` is where the drawn tiles name their models,
     /// whose buildings the map's tiles leave out, and `standing_buildings`
     /// where those tiles say which buildings stand.
     /// `cache_dir` is the host's folder for what is kept on disk.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, standing: (GroupLayout, SharedGroup), casters: SharedCasters, drawn_models: SharedDrawnModels, standing_buildings: SharedStanding, settings: &ModelArchiveSettings, rise_seconds: f64, cache_dir: Option<PathBuf>, clears_disk: bool) -> Result<ModelTilesSubsystem, VulkanError> {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, standing: (GroupLayout, SharedGroup), drawn_models: SharedDrawnModels, standing_buildings: SharedStanding, settings: &ModelArchiveSettings, rise_seconds: f64, cache_dir: Option<PathBuf>, clears_disk: bool) -> Result<ModelTilesSubsystem, VulkanError> {
         let draws_layout = GroupLayout::new(device, "model tile draws", &[Binding::Storage])?;
         let material_layout = GroupLayout::new(device, "model tile textures", &[Binding::Image, Binding::Sampler])?;
         let lighting_layout = GroupLayout::new(device, "model tile lighting", &[Binding::Uniform])?;
-        let pipelines = Pipelines::new(device, pass, caster_pass, &standing.0, &draws_layout, &material_layout, &lighting_layout)?;
+        let pipelines = Pipelines::new(device, pass, &standing.0, &draws_layout, &material_layout, &lighting_layout)?;
         let lighting = Buffer::per_frame(device, "model tile lighting", vk::BufferUsageFlags::UNIFORM_BUFFER, LIGHTING_BYTES as u64)?;
         let lighting_group = Group::new(&lighting_layout, "model tile lighting", &[Resource::Buffer(&lighting)])?;
         let (draws, draws_group) = draws_of(device, &draws_layout, 32)?;
@@ -494,7 +496,6 @@ impl ModelTilesSubsystem {
             lighting_group,
             written: [0; FRAMES],
             standing: standing.1,
-            casters,
             drawn_models,
             standing_buildings,
             settings: settings.clone(),
@@ -518,7 +519,6 @@ impl ModelTilesSubsystem {
             pending: HashSet::new(),
             records: Vec::new(),
             items: Vec::new(),
-            caster_items: [Vec::new(), Vec::new()],
             hidden: Arc::default(),
             cuts: HashMap::new(),
             stats: ModelTileStats::default(),
@@ -584,7 +584,7 @@ impl ModelTilesSubsystem {
         self.store.as_ref().map_or(Some(Refreshed::Current), |(_, store)| store.refreshed())
     }
 
-    /// Leaves the models of `ids` out of the tiles, their shadows too, and
+    /// Leaves the models of `ids` out of the tiles, their buildings' shadows too, and
     /// draws every other: the set takes the place of the last one, and an
     /// empty one brings every model back. The ids are the ones the tiles
     /// carry, and they hold for every tile of every zoom, loaded or yet to
@@ -677,11 +677,9 @@ impl ModelTilesSubsystem {
     fn record(&mut self, context: &FrameContext) {
         self.records.clear();
         self.items.clear();
-        self.caster_items.iter_mut().for_each(Vec::clear);
         self.stats = ModelTileStats::default();
         let Some((_, store)) = &mut self.store else {
-            *self.casters.lock().expect("the model tiles' casters") = Default::default();
-            *self.drawn_models.lock().expect("the drawn models") = Arc::default();
+            *self.drawn_models.lock().expect("the drawn models") = DrawnModels::default();
             return;
         };
         let view = context.view;
@@ -764,9 +762,6 @@ impl ModelTilesSubsystem {
         self.stats = ModelTileStats { wanted: self.wanted_tiles.len(), pending: self.pending.len(), drawn: 0, resident_bytes: 0 };
         let depth_bias = settings.depth_bias_at(context.planning_zoom) as f32;
         let volume = Volume::new(&view.camera.projection_view);
-        let windows = context.shadows.map(|shadows| [Some(&shadows.near), shadows.far.as_ref()]).unwrap_or([None, None]);
-        let lights = windows.map(|window| window.map(|window| (window.light_projection_view, Volume::new(&window.light_projection_view))));
-        let mut contents = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
         // A drawn tile, in view or not, names its models. A tile not yet in names nothing, and the buildings stand.
         let mut drawn_models = BTreeSet::new();
         let mut named = HashSet::new();
@@ -807,17 +802,6 @@ impl ModelTilesSubsystem {
             if radius <= 0.0 {
                 continue;
             }
-            for (window, light) in lights.iter().enumerate() {
-                let Some((light_projection_view, light_volume)) = light else { continue };
-                if !light_volume.holds_sphere(center, radius) {
-                    continue;
-                }
-                let record = (self.records.len() / DRAW_BYTES) as u32;
-                push_record(&mut self.records, &matrix::multiply(light_projection_view, &model), 0.0);
-                self.caster_items[window].push((mesh.clone(), record, runs.clone()));
-                // What is left of a tile is another caster than the whole of it.
-                (mesh.tile, drawn_tile.wrap, depth.to_bits(), runs.as_deref()).hash(&mut contents[window]);
-            }
             if !volume.holds_sphere(center, radius) {
                 continue;
             }
@@ -830,14 +814,10 @@ impl ModelTilesSubsystem {
         self.stats.resident_bytes = store.resident_cost();
         // The frame's handles of the meshes go with it: a tile let go is freed.
         self.ready.clear();
-        let mut casters = self.casters.lock().expect("the model tiles' casters");
-        casters.casts = [!self.caster_items[0].is_empty(), !self.caster_items[1].is_empty()];
-        casters.contents = contents.map(|contents| contents.finish());
-        // The same ids are the same set: what reads it compares the handle first.
+        let hidden = self.hidden.intersection(&drawn_models).cloned().collect();
         let mut shared = self.drawn_models.lock().expect("the drawn models");
-        if **shared != drawn_models {
-            *shared = Arc::new(drawn_models);
-        }
+        share(&mut shared.drawn, drawn_models);
+        share(&mut shared.hidden, hidden);
     }
 
     fn encode_tiles(&self, pass: &mut Pass<'_>) {
@@ -861,17 +841,6 @@ impl ModelTilesSubsystem {
         }
     }
 
-    fn encode_casters(&self, pass: &mut Pass<'_>, window: usize) {
-        let items = &self.caster_items[window];
-        if items.is_empty() {
-            return;
-        }
-        pass.set_pipeline(&self.pipelines.caster);
-        pass.set_group(1, &self.draws_group);
-        for (mesh, record, runs) in items {
-            draw_mesh(pass, mesh, runs.as_deref(), *record);
-        }
-    }
 }
 
 impl RenderSubsystem for ModelTilesSubsystem {
@@ -880,7 +849,7 @@ impl RenderSubsystem for ModelTilesSubsystem {
     }
 
     fn layers(&self) -> &'static [RenderLayer] {
-        &[RenderLayer::ShadowCasters, RenderLayer::FarShadowCasters, RenderLayer::SceneModels]
+        &[RenderLayer::SceneModels]
     }
 
     fn update(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
@@ -909,11 +878,8 @@ impl RenderSubsystem for ModelTilesSubsystem {
     }
 
     fn encode(&self, layer: RenderLayer, pass: &mut Pass<'_>, _context: &FrameContext) {
-        match layer {
-            RenderLayer::SceneModels => self.encode_tiles(pass),
-            RenderLayer::ShadowCasters => self.encode_casters(pass, 0),
-            RenderLayer::FarShadowCasters => self.encode_casters(pass, 1),
-            _ => {}
+        if layer == RenderLayer::SceneModels {
+            self.encode_tiles(pass);
         }
     }
 }
