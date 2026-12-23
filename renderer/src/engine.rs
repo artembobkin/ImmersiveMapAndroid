@@ -69,6 +69,9 @@ use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
 use crate::model_tiles::lighting::ModelTileLightingUniform;
 use crate::model_tiles::{ModelTileStats, ModelTilesSubsystem};
+use crate::versioned_tiles::Tile as VersionedTile;
+use crate::versioned_tiles::local::LocalTiles;
+use crate::versioned_tiles::store::Refreshed;
 use crate::scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit, SceneModelsSubsystem};
 use crate::screen::{ProjectionBasis, ScreenProjection};
 use crate::coverage_grid::CoverageGridSubsystem;
@@ -412,6 +415,14 @@ pub struct MapEngine {
     app_darkness: Option<f64>,
     /// The ids of the models of the model tiles the app has hidden (`set_hidden_model_ids`).
     hidden_model_ids: Arc<std::collections::BTreeSet<String>>,
+    /// The tiles the app gives in place of the sources' (`set_local_tiles`).
+    local_model_tiles: LocalTiles,
+    local_building_tiles: LocalTiles,
+    /// The refreshes on their way: each by its ticket, with whether it waits for the models' tiles and for the buildings'.
+    tile_refreshes: Vec<(u64, bool, bool)>,
+    /// The refreshes that ended, until the host takes them (`take_tile_refreshes`).
+    tile_refreshes_ended: Vec<(u64, Refreshed)>,
+    last_refresh_ticket: u64,
     /// The style's base colours, `base_colors(style)`, read at each frame's zoom.
     base_colors: BaseColors,
     /// The frames' clock: since the engine was made, or the time a host fixed.
@@ -645,6 +656,8 @@ impl MapEngine {
             (made(coverage_grid), made(starfield), made(horizon), labels.map(made), flat_tiles)
         });
         let (coverage_grid, starfield, horizon, mut screen_labels, mut flat_tiles) = (coverage_grid?, starfield?, horizon?, screen_labels.transpose()?, flat_tiles?);
+        let local_building_tiles = LocalTiles::default();
+        flat_tiles.set_local_building_tiles(local_building_tiles.clone());
         // The grid's shader reads all four channels of the field: the system's glyphs have one.
         let tile_grid_atlas = label_atlases.as_ref().filter(|atlases| atlases.field.channels == 4).map(|atlases| atlases.text.clone());
         let mut surface_labels = None;
@@ -699,6 +712,11 @@ impl MapEngine {
             scene,
             app_darkness: None,
             hidden_model_ids: Arc::default(),
+            local_model_tiles: LocalTiles::default(),
+            local_building_tiles,
+            tile_refreshes: Vec::new(),
+            tile_refreshes_ended: Vec::new(),
+            last_refresh_ticket: 0,
             base_colors: base_colors(&settings.style),
             started: std::time::Instant::now(),
             fixed_time: None,
@@ -829,6 +847,82 @@ impl MapEngine {
     /// The ids of the models hidden (`set_hidden_model_ids`).
     pub fn hidden_model_ids(&self) -> &std::collections::BTreeSet<String> {
         &self.hidden_model_ids
+    }
+
+    /// Reads the model tiles again, for a server whose tiles may have
+    /// changed (the Swift engine's `ImmersiveMapModelTilesController.refresh`).
+    /// The tiles in view draw as they are until their new contents are on
+    /// the GPU, and give way to them between two frames, with no rise out
+    /// of the ground. Each is asked for by its ETag, so one that has not
+    /// changed is an HTTP 304 and is not loaded again. One the server has
+    /// no more goes. The tiles out of view are let go of and come back as
+    /// the server has them. Other request headers in the settings read the
+    /// tiles again in this way by themselves.
+    ///
+    /// Answers a ticket: `take_tile_refreshes` names it once every model
+    /// tile in view has its answer and a frame has drawn the new ones.
+    pub fn refresh_model_tiles(&mut self) -> u64 {
+        if let Some(tiles) = &mut self.model_tiles {
+            tiles.refresh();
+        }
+        self.await_tile_refresh(true, false)
+    }
+
+    /// Draws tiles of the app's own in place of the ones the sources have
+    /// at the same addresses: the model tiles' and the building tiles', of
+    /// the same formats, each with its bytes inflated, empty for a tile
+    /// with nothing in it. The tiles given take the place of all those
+    /// given before. An address no longer given is the source's again. What
+    /// is drawn at an address stays until its new tile is on the GPU, and
+    /// no other tile is asked for. The tiles stay through a change of the
+    /// settings and a refresh, and are not kept on disk.
+    ///
+    /// Answers a ticket as `refresh_model_tiles` does, `None` when the
+    /// tiles are the ones given before.
+    pub fn set_local_tiles(&mut self, models: impl IntoIterator<Item = (VersionedTile, Vec<u8>)>, buildings: impl IntoIterator<Item = (VersionedTile, Vec<u8>)>) -> Option<u64> {
+        let (models, buildings) = (self.local_model_tiles.set(models), self.local_building_tiles.set(buildings));
+        if models.is_empty() && buildings.is_empty() {
+            return None;
+        }
+        if let Some(tiles) = &mut self.model_tiles {
+            tiles.refresh_tiles(&models);
+        }
+        self.flat_tiles.refresh_building_tiles(&buildings);
+        Some(self.await_tile_refresh(!models.is_empty(), !buildings.is_empty()))
+    }
+
+    fn await_tile_refresh(&mut self, models: bool, buildings: bool) -> u64 {
+        self.last_refresh_ticket += 1;
+        self.tile_refreshes.push((self.last_refresh_ticket, models, buildings));
+        self.last_refresh_ticket
+    }
+
+    /// The refreshes that ended since the last call, each by its ticket:
+    /// `Current` when every tile in view is as its source has it, and
+    /// `Incomplete` when some could not be read and stay as they were.
+    pub fn take_tile_refreshes(&mut self) -> Vec<(u64, Refreshed)> {
+        std::mem::take(&mut self.tile_refreshes_ended)
+    }
+
+    /// Ends the refreshes whose tiles have their answers by the frame just drawn.
+    fn settle_tile_refreshes(&mut self) {
+        if self.tile_refreshes.is_empty() {
+            return;
+        }
+        let models = self.model_tiles.as_ref().map_or(Some(Refreshed::Current), ModelTilesSubsystem::refreshed);
+        let buildings = self.flat_tiles.building_tiles_refreshed();
+        let ended = &mut self.tile_refreshes_ended;
+        self.tile_refreshes.retain(|&(ticket, of_models, of_buildings)| {
+            let outcome = match (of_models.then_some(models), of_buildings.then_some(buildings)) {
+                (Some(models), Some(buildings)) => models.zip(buildings).map(|(models, buildings)| models.and(buildings)),
+                (Some(outcome), None) | (None, Some(outcome)) => outcome,
+                (None, None) => Some(Refreshed::Current),
+            };
+            outcome.is_none_or(|outcome| {
+                ended.push((ticket, outcome));
+                false
+            })
+        });
     }
 
     /// The darkness the frames draw by: the app's, or the style's while the app has set none.
@@ -1244,6 +1338,7 @@ impl MapEngine {
         match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.standing_bindings(), casters, self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
             Ok(mut made) => {
                 made.set_hidden_model_ids(self.hidden_model_ids.clone());
+                made.set_local_tiles(self.local_model_tiles.clone());
                 self.model_tiles = Some(made);
             }
             Err(error) => {
@@ -1394,6 +1489,8 @@ impl MapEngine {
             || self.scene_models.as_ref().is_some_and(SceneModelsSubsystem::is_loading)
             || self.model_tiles.as_ref().is_some_and(ModelTilesSubsystem::is_loading)
             || self.app_layers.as_ref().is_some_and(LayersSubsystem::is_loading)
+            // A refresh ends on a frame: one is drawn until it has.
+            || !self.tile_refreshes.is_empty()
     }
 
     /// How many tiles the map asked for that are not in yet.
@@ -2022,6 +2119,7 @@ impl MapEngine {
     /// Draws a frame and shows it.
     pub fn render(&mut self) -> Result<FrameStats, EngineError> {
         let (stats, is_shown) = self.draw_frame()?;
+        self.settle_tile_refreshes();
         if is_shown {
             return Ok(stats);
         }

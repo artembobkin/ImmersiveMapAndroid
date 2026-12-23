@@ -30,6 +30,7 @@ import android.view.TextureView
 import android.view.VelocityTracker
 import android.widget.FrameLayout
 import io.github.artembobkin.immersivemap.engine.DebugPanel
+import io.github.artembobkin.immersivemap.engine.EngineLocalTile
 import io.github.artembobkin.immersivemap.engine.AttributionBadge
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.CameraSnapshot
@@ -936,6 +937,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             render.post {
                 shownModelTiles = value
                 giveHiddenModels()
+                giveLocalTiles(null)
             }
             requestFrame()
         }
@@ -946,15 +948,61 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Whether the hidden models changed since the engine took them: many changes in a row are taken once. */
     private val hiddenModelsAwaited = AtomicBoolean(false)
 
-    /** The controller's hidden models changed, on any thread. */
-    private val hiddenModelsListener = ImmersiveMapModelTilesController.Listener {
-        if (hiddenModelsAwaited.compareAndSet(false, true)) {
+    /** The refreshes of the tiles on their way, each by the engine's ticket with what hears its end. Render thread only. */
+    private val tileRefreshes = HashMap<ULong, (ImmersiveMapModelTilesRefreshOutcome) -> Unit>()
+
+    /** The controller's word, on any thread. */
+    private val hiddenModelsListener = object : ImmersiveMapModelTilesController.Listener {
+        override fun hiddenModelsChanged() {
+            if (hiddenModelsAwaited.compareAndSet(false, true)) {
+                render.post {
+                    hiddenModelsAwaited.set(false)
+                    giveHiddenModels()
+                }
+                requestFrame()
+            }
+        }
+
+        override fun refresh(done: (ImmersiveMapModelTilesRefreshOutcome) -> Unit) {
             render.post {
-                hiddenModelsAwaited.set(false)
-                giveHiddenModels()
+                val engine = engine
+                if (engine == null) done(ImmersiveMapModelTilesRefreshOutcome.Incomplete)
+                else tileRefreshes[engine.refreshModelTiles()] = done
             }
             requestFrame()
         }
+
+        override fun localTilesChanged(done: (ImmersiveMapModelTilesRefreshOutcome) -> Unit) {
+            render.post { giveLocalTiles(done) }
+            requestFrame()
+        }
+    }
+
+    /** Gives the engine the tiles the app gave as they are now. `done` hears once they are drawn. Render thread. */
+    private fun giveLocalTiles(done: ((ImmersiveMapModelTilesRefreshOutcome) -> Unit)?) {
+        val engine = engine ?: return done?.invoke(ImmersiveMapModelTilesRefreshOutcome.Incomplete) ?: Unit
+        val (models, buildings) = shownModelTiles?.localTiles ?: (emptyList<ImmersiveMapLocalTile>() to emptyList())
+        val given = { tiles: List<ImmersiveMapLocalTile> -> tiles.map { EngineLocalTile(it.z, it.x, it.y, it.bytes) } }
+        val ticket = engine.setLocalTiles(given(models), given(buildings))
+        // The tiles given before: there is nothing to wait for.
+        if (ticket == null) done?.invoke(ImmersiveMapModelTilesRefreshOutcome.Current)
+        else tileRefreshes[ticket] = done ?: {}
+    }
+
+    /** Tells the refreshes the last frame ended. Render thread. */
+    private fun reportTileRefreshes(engine: ImmersiveMapEngine) {
+        if (tileRefreshes.isEmpty()) return
+        for (ended in engine.takeTileRefreshes()) {
+            val outcome = if (ended.isCurrent) ImmersiveMapModelTilesRefreshOutcome.Current else ImmersiveMapModelTilesRefreshOutcome.Incomplete
+            tileRefreshes.remove(ended.ticket)?.invoke(outcome)
+        }
+    }
+
+    /** The engine is gone with the refreshes it was asked for. Render thread. */
+    private fun endTileRefreshes() {
+        val waiting = tileRefreshes.values.toList()
+        tileRefreshes.clear()
+        waiting.forEach { it(ImmersiveMapModelTilesRefreshOutcome.Incomplete) }
     }
 
     /** Gives the engine the hidden models as they are now. Render thread. */
@@ -1018,6 +1066,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             reportCamera(engine)
             reportAnnotations(engine)
             reportTerrainSurroundings(engine)
+            reportTileRefreshes(engine)
             // A map with no models of the app's has no flight of one to hear the end of.
             shownModels?.let { models ->
                 val ends = engine.sceneModelFlightEnds()
@@ -1207,6 +1256,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         // The new style may state another darkness, and a new engine has none of the app's.
         giveDarkness()
         giveHiddenModels()
+        giveLocalTiles(null)
         val panel = engine.debugPanel()
         // Hidden controls hide the panel with them, and a hidden panel costs a frame nothing.
         reportsDebug = panel.isEnabled && !hidden
@@ -1323,6 +1373,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         engine?.let { pendingCamera = it.cameraPosition().toDoubleArray() }
         engine?.close()
         engine = null
+        endTileRefreshes()
     }
 
     override fun onAttachedToWindow() {

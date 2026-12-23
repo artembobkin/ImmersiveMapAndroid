@@ -19,6 +19,12 @@
 //! once in a session is not asked again in it, and with no network the copy
 //! on disk serves.
 //!
+//! A tile the layer holds already is asked for with the ETag it came with
+//! (`HeldTile`), and neither the disk nor an earlier answer of the session
+//! speaks for the source then: it is unchanged, or it comes anew. When the
+//! source may have changed (`refresh`), what is known of it is forgotten,
+//! and the disk stays.
+//!
 //! The disk keeps a tile inflated, as its source sent it. Nothing of how it
 //! is drawn is in it, so another style reads the same copy. The tiles of an
 //! archive are kept under the archive's URL and the ETag its host gives it.
@@ -75,9 +81,41 @@ pub enum Outcome {
     ZoomMissing,
 }
 
+/// A tile the layer holds, by the ETag it came with, `None` when the source sent none.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HeldTile {
+    pub etag: Option<String>,
+}
+
+/// The answer for a tile, with what the layer asks for it again by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// The tile's bytes, inflated, with the ETag they came with (the
+    /// archive's for a tile of an archive). `confirmed` is false for a copy
+    /// on disk the source could not be asked about.
+    Tile { bytes: Vec<u8>, etag: Option<String>, confirmed: bool },
+    /// The tile held is still the source's.
+    Unchanged,
+    Missing,
+    ZoomMissing,
+}
+
 /// What reads a tile's bytes: the source, or what a test gives.
 pub trait TileBytes: Send + Sync {
     fn tile(&self, tile: Tile) -> Result<Outcome, ArchiveError>;
+    /// The tile, from the disk or the network, the network alone for a
+    /// tile `held`: neither the disk nor an earlier answer of the session
+    /// speaks for the source then.
+    fn answer(&self, tile: Tile, _held: Option<&HeldTile>) -> Result<Answer, ArchiveError> {
+        Ok(match self.tile(tile)? {
+            Outcome::Tile(bytes) => Answer::Tile { bytes, etag: None, confirmed: true },
+            Outcome::Missing => Answer::Missing,
+            Outcome::ZoomMissing => Answer::ZoomMissing,
+        })
+    }
+    /// The source may have changed: what is known of it is forgotten, the
+    /// archive's directory and the tiles asked for, and the disk stays.
+    fn refresh(&self) {}
     /// Drops a kept tile whose bytes turned out not to be a tile.
     fn discard(&self, _tile: Tile) {}
 }
@@ -249,74 +287,100 @@ impl VersionedTileSource {
         Some(kept)
     }
 
-    fn read(&self, tile: Tile) -> Result<Outcome, ArchiveError> {
+    fn read(&self, tile: Tile, held: Option<&HeldTile>) -> Result<Answer, ArchiveError> {
         let archive = self.archive();
         // The archive's ETag first: it says which upload the tiles on disk
         // must be of. Without an answer (no network) the version remembered
-        // stands, and the disk serves what it has.
+        // stands, and the disk serves what it has. A tile held is not
+        // answered for without it.
         let opened = archive.open();
+        let etag = opened.is_ok().then(|| archive.version()).filter(|etag| !etag.is_empty());
         if opened.is_ok() {
             self.use_version(&archive.version());
         }
+        if held.is_some()
+            && let Err(error) = &opened
+        {
+            return Err(error.clone());
+        }
+        if let (Some(held), Some(etag)) = (held, &etag)
+            && held.etag.as_ref() == Some(etag)
+        {
+            return Ok(Answer::Unchanged);
+        }
         self.trims.call_once(|| self.trim());
-        if let Some(kept) = self.file(tile).as_deref().and_then(Self::kept) {
-            return Ok(Outcome::Tile(kept));
+        // With no ETag to tell the uploads apart, a tile held is read out of the archive again.
+        if (held.is_none() || etag.is_some())
+            && let Some(kept) = self.file(tile).as_deref().and_then(Self::kept)
+        {
+            return Ok(Answer::Tile { bytes: kept, confirmed: etag.is_some(), etag });
         }
         opened?;
         match archive.held(tile.z as u8, tile.x as u32, tile.y as u32, true)? {
-            Held::Tile(bytes) if bytes.is_empty() => Ok(Outcome::Missing),
+            Held::Tile(bytes) if bytes.is_empty() => Ok(Answer::Missing),
             Held::Tile(bytes) => {
                 self.keep(tile, &bytes);
-                Ok(Outcome::Tile(bytes))
+                Ok(Answer::Tile { bytes, etag, confirmed: true })
             }
-            Held::Missing | Held::Listed => Ok(Outcome::Missing),
-            Held::OutsideZooms => Ok(Outcome::ZoomMissing),
+            Held::Missing | Held::Listed => Ok(Answer::Missing),
+            Held::OutsideZooms => Ok(Answer::ZoomMissing),
         }
     }
 
     /// The tile from its address, or from the disk when the host says the
     /// copy there is its own, or cannot be asked.
-    fn read_addressed(&self, addresses: &TileAddresses, tile: Tile) -> Result<Outcome, ArchiveError> {
+    fn read_addressed(&self, addresses: &TileAddresses, tile: Tile, held: Option<&HeldTile>) -> Result<Answer, ArchiveError> {
         if !self.kind.zooms.contains(&tile.z) {
-            return Ok(Outcome::ZoomMissing);
+            return Ok(Answer::ZoomMissing);
         }
         self.trims.call_once(|| self.trim());
         let path = self.file(tile);
-        let kept = path.as_deref().and_then(Self::kept);
+        let etag_path = path.as_ref().map(|path| path.with_extension(ETAG_EXTENSION));
+        let kept = if held.is_some() { None } else { path.as_deref().and_then(Self::kept) };
+        let kept_etag = kept.as_ref().and(etag_path.as_ref()).and_then(|etag_path| std::fs::read_to_string(etag_path).ok()).filter(|etag| !etag.is_empty());
+        let kept_answer = |kept: Vec<u8>, confirmed: bool| Answer::Tile { bytes: kept, etag: kept_etag.clone(), confirmed };
         if let Some(kept) = &kept
             && self.confirmed.lock().expect("the confirmed tiles").contains(&tile)
         {
-            return Ok(Outcome::Tile(kept.clone()));
+            return Ok(kept_answer(kept.clone(), true));
         }
-        let etag_path = path.as_ref().map(|path| path.with_extension(ETAG_EXTENSION));
-        let etag = kept.as_ref().and(etag_path.as_ref()).and_then(|etag_path| std::fs::read_to_string(etag_path).ok()).filter(|etag| !etag.is_empty());
+        let etag = match held {
+            Some(held) => held.etag.clone(),
+            None => kept_etag.clone(),
+        };
         let answer = match addresses.conditional_tile(tile.z as u8, tile.x as u32, tile.y as u32, etag.as_deref()) {
             Ok(answer) => answer,
             // No network, or a host in trouble: the copy on disk serves until the host answers.
-            Err(error) => return kept.map(Outcome::Tile).ok_or(error),
+            Err(error) => return kept.map(|kept| kept_answer(kept, false)).ok_or(error),
         };
         self.confirmed.lock().expect("the confirmed tiles").insert(tile);
         match answer {
-            Conditional::NotModified => kept.map(Outcome::Tile).ok_or_else(|| ArchiveError::Refused { status: 304, retry_after: None, what: "a tile not on disk answered 304".to_owned() }),
+            // Asked with an ETag only for a tile held or on disk.
+            Conditional::NotModified => match kept {
+                Some(kept) => Ok(kept_answer(kept, true)),
+                None if held.is_some() => Ok(Answer::Unchanged),
+                None => Err(ArchiveError::Refused { status: 304, retry_after: None, what: "a tile not on disk answered 304".to_owned() }),
+            },
             Conditional::Tile(bytes, _) if bytes.is_empty() => {
                 self.discard(tile);
-                Ok(Outcome::Missing)
+                Ok(Answer::Missing)
             }
             Conditional::Tile(bytes, etag) => {
+                let etag = etag.filter(|etag| !etag.is_empty());
                 if let (Some(path), Some(etag_path)) = (&path, &etag_path) {
                     Self::write(path, &bytes);
-                    match etag.filter(|etag| !etag.is_empty()) {
+                    match &etag {
                         Some(etag) => Self::write(etag_path, etag.as_bytes()),
                         None => {
                             let _ = std::fs::remove_file(etag_path);
                         }
                     }
                 }
-                Ok(Outcome::Tile(bytes))
+                Ok(Answer::Tile { bytes, etag, confirmed: true })
             }
             Conditional::Missing => {
                 self.discard(tile);
-                Ok(Outcome::Missing)
+                Ok(Answer::Missing)
             }
         }
     }
@@ -324,16 +388,29 @@ impl VersionedTileSource {
 
 impl TileBytes for VersionedTileSource {
     fn tile(&self, tile: Tile) -> Result<Outcome, ArchiveError> {
+        Ok(match self.answer(tile, None)? {
+            Answer::Tile { bytes, .. } => Outcome::Tile(bytes),
+            Answer::Missing | Answer::Unchanged => Outcome::Missing,
+            Answer::ZoomMissing => Outcome::ZoomMissing,
+        })
+    }
+
+    fn answer(&self, tile: Tile, held: Option<&HeldTile>) -> Result<Answer, ArchiveError> {
         if let Some(addresses) = &self.addressed {
-            return self.read_addressed(addresses, tile);
+            return self.read_addressed(addresses, tile, held);
         }
-        self.read(tile).inspect_err(|error| {
+        self.read(tile, held).inspect_err(|error| {
             // An archive that is not what its header said may have been
             // replaced under its name: the next try reads it anew.
             if matches!(error, ArchiveError::Unreadable(_)) {
                 self.forget_archive();
             }
         })
+    }
+
+    fn refresh(&self) {
+        self.confirmed.lock().expect("the confirmed tiles").clear();
+        self.forget_archive();
     }
 
     fn discard(&self, tile: Tile) {
@@ -467,6 +544,36 @@ pub mod tests {
         // 204 is a tile with no models.
         host.set(None);
         assert_eq!(source.tile(Tile { z: 15, x: 1, y: 1 }).ok(), Some(Outcome::Missing));
+        let _ = std::fs::remove_dir_all(&cache);
+    }
+
+    #[test]
+    fn a_tile_held_is_asked_of_the_host_by_its_etag() {
+        let cache = cache_folder("held");
+        let host = Host::default();
+        host.set(Some((b"first", "\"t1\"")));
+        let source = host.source(&cache);
+        let first = Answer::Tile { bytes: b"first".to_vec(), etag: Some("\"t1\"".to_owned()), confirmed: true };
+        assert_eq!(source.answer(HELD, None).ok(), Some(first.clone()));
+        // Held, it is asked of the host again, answered for in the session or not.
+        let held = HeldTile { etag: Some("\"t1\"".to_owned()) };
+        assert_eq!(source.answer(HELD, Some(&held)).ok(), Some(Answer::Unchanged));
+        assert_eq!(host.etags(), [None, Some("\"t1\"".to_owned())]);
+        // Baked again, it comes anew.
+        host.set(Some((b"second", "\"t2\"")));
+        assert_eq!(source.answer(HELD, Some(&held)).ok(), Some(Answer::Tile { bytes: b"second".to_vec(), etag: Some("\"t2\"".to_owned()), confirmed: true }));
+        // After a refresh the copy on disk is asked about again, and is not confirmed when the host cannot be.
+        let asked = host.etags().len();
+        let _ = source.answer(HELD, None);
+        assert_eq!(host.etags().len(), asked, "answered for in the session");
+        source.refresh();
+        let _ = source.answer(HELD, None);
+        assert_eq!(host.etags().len(), asked + 1);
+        source.refresh();
+        host.unreachable.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(source.answer(HELD, None).ok(), Some(Answer::Tile { bytes: b"second".to_vec(), etag: Some("\"t2\"".to_owned()), confirmed: false }));
+        // With no host a tile held has no answer: the disk does not speak for it.
+        assert!(source.answer(HELD, Some(&held)).is_err());
         let _ = std::fs::remove_dir_all(&cache);
     }
 

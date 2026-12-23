@@ -1057,6 +1057,21 @@ impl FlatTilesSubsystem {
         self.building_tiles.set_settings(settings);
     }
 
+    /// The building tiles the app gives in place of the source's.
+    pub fn set_local_building_tiles(&mut self, local: crate::versioned_tiles::local::LocalTiles) {
+        self.building_tiles.set_local_tiles(local);
+    }
+
+    /// The building tiles at these addresses asked for again, alone.
+    pub fn refresh_building_tiles(&mut self, tiles: &[crate::versioned_tiles::Tile]) {
+        self.building_tiles.refresh_tiles(tiles);
+    }
+
+    /// How a refresh of the building tiles ends by the last frame (`BuildingTiles::refreshed`).
+    pub fn building_tiles_refreshed(&self) -> Option<crate::versioned_tiles::store::Refreshed> {
+        self.building_tiles.refreshed()
+    }
+
     /// Lets go of the building tiles the last frame did not want: the system is short of memory.
     pub fn trim_buildings(&mut self) {
         self.building_tiles.trim();

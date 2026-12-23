@@ -40,7 +40,8 @@ use super::archive::Archive;
 use super::buildings::{EXTRUDED_VERTEX_STRIDE, QUARTER_COUNT};
 use crate::settings::BuildingTilesSettings;
 use crate::versioned_tiles::source::{TileBytes, VersionedTileSource};
-use crate::versioned_tiles::store::{Fetched, Loaded, VersionedTileStore};
+use crate::versioned_tiles::local::LocalTiles;
+use crate::versioned_tiles::store::{Loaded, Refreshed, VersionedTileStore};
 use crate::versioned_tiles::{Kind, Tile};
 use crate::vulkan::{Buffer, Device, Group, GroupLayout, Resource};
 
@@ -134,7 +135,7 @@ impl BuildingTileMaker {
                 // The bytes may be a kept file cut short: without it the source is read again.
                 bytes.discard(tile);
                 log::warn!("building tile {}/{}/{} cannot be read ({error}). Its buildings are not drawn.", tile.z, tile.x, tile.y);
-                return Loaded::Empty;
+                return Loaded::Unreadable;
             }
         };
         match self.make(tile, prepared) {
@@ -171,6 +172,8 @@ pub struct BuildingTiles {
     source: Option<Arc<VersionedTileSource>>,
     /// `None` without a source.
     store: Option<VersionedTileStore<BuildingTile>>,
+    /// The building tiles the app gave the map (`MapEngine::set_local_tiles`).
+    local: LocalTiles,
     /// The squares the last frame drew, for what stands in for a tile on its way.
     shown: HashSet<Slot>,
     /// The squares the last frame wanted (`pyramid::squares`).
@@ -184,7 +187,7 @@ fn parser(style: &ProtomapsBasemapMapStyle) -> BuildingTileParser {
 
 impl BuildingTiles {
     pub fn new(maker: BuildingTileMaker, style: &ProtomapsBasemapMapStyle, settings: &BuildingTilesSettings, cache_dir: Option<PathBuf>, clears_disk: bool) -> BuildingTiles {
-        let mut tiles = BuildingTiles { maker, parser: parser(style), cache_dir, clears_disk, settings: settings.clone(), source: None, store: None, shown: HashSet::new(), wanted: Vec::new(), stats: BuildingTileStats::default() };
+        let mut tiles = BuildingTiles { maker, parser: parser(style), cache_dir, clears_disk, settings: settings.clone(), source: None, store: None, local: LocalTiles::default(), shown: HashSet::new(), wanted: Vec::new(), stats: BuildingTileStats::default() };
         tiles.remake_source();
         tiles
     }
@@ -199,6 +202,25 @@ impl BuildingTiles {
         } else if let Some(store) = &mut self.store {
             store.set_cost_limit(settings.memory_budget_in_bytes);
         }
+    }
+
+    /// The tiles the app gives in place of the source's, read by the loads from now on.
+    pub fn set_local_tiles(&mut self, local: LocalTiles) {
+        self.local = local;
+        self.remake_store();
+    }
+
+    /// The tiles at these addresses asked for again, alone: the app gave other ones for them, or took its own back.
+    pub fn refresh_tiles(&mut self, tiles: &[Tile]) {
+        if let Some(store) = &mut self.store {
+            store.refresh_tiles(tiles);
+        }
+    }
+
+    /// How a refresh ends by the last frame, `None` while a tile it wanted
+    /// has no answer. A map without a source of buildings has nothing to ask for.
+    pub fn refreshed(&self) -> Option<Refreshed> {
+        self.store.as_ref().map_or(Some(Refreshed::Current), VersionedTileStore::refreshed)
     }
 
     /// Makes the tiles in `style` from now on, each drawn in the last one until it is in.
@@ -219,8 +241,8 @@ impl BuildingTiles {
             self.shown.clear();
             return;
         };
-        let (maker, parser, fetched, read) = (self.maker.clone(), self.parser.clone(), source.clone(), source.clone());
-        let fetcher = Arc::new(move |tile| Fetched::from(fetched.as_ref(), tile, KIND, SOURCE_HINT));
+        let (maker, parser, fetched, read, local) = (self.maker.clone(), self.parser.clone(), source.clone(), source.clone(), self.local.clone());
+        let fetcher = Arc::new(move |tile, held: Option<&_>| local.fetch(fetched.as_ref(), tile, held, KIND, SOURCE_HINT));
         let store = VersionedTileStore::new(KIND, fetcher, Box::new(move |tile, data| maker.load(&parser, read.as_ref(), tile, data)), self.settings.memory_budget_in_bytes);
         self.store = Some(match previous {
             Some(previous) => store.following(previous),
@@ -308,6 +330,7 @@ mod tests {
     use tile_parse::tile::quarters;
 
     use super::*;
+    use crate::versioned_tiles::store::Fetched;
 
     fn slot(z: i32, x: i32, y: i32) -> Slot {
         Slot { tile: Tile { z, x, y }, wrap: 0 }
@@ -315,7 +338,7 @@ mod tests {
 
     /// A store whose tile is its zoom, with nothing in the tiles `is_empty` names and no answer for the ones `is_offline` does.
     fn store(is_empty: fn(Tile) -> bool, is_offline: fn(Tile) -> bool) -> VersionedTileStore<i32> {
-        let fetcher = Arc::new(move |tile| if is_offline(tile) { Fetched::Failed { retry_after: None } } else if is_empty(tile) { Fetched::Empty } else { Fetched::Tile(Vec::new()) });
+        let fetcher = Arc::new(move |tile, _: Option<&crate::versioned_tiles::source::HeldTile>| if is_offline(tile) { Fetched::Failed { retry_after: None } } else if is_empty(tile) { Fetched::Empty } else { Fetched::Tile(Vec::new()) });
         VersionedTileStore::new(KIND, fetcher, Box::new(|tile, _| Loaded::Mesh { mesh: tile.z, cost: 1 }), 1 << 20)
     }
 

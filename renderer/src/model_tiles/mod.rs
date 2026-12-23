@@ -66,7 +66,8 @@ use crate::tiles::buildings::{ExtrusionRise, STANDING_DEPTH, STANDING_STENCIL, S
 use crate::tiles::pipelines::{globe_shader, stencil};
 use crate::tiles::subsystem::{SharedCasters, SharedGroup};
 use crate::versioned_tiles::source::{Location, TileBytes, VersionedTileSource};
-use crate::versioned_tiles::store::{Fetched, Loaded, VersionedTileStore};
+use crate::versioned_tiles::local::LocalTiles;
+use crate::versioned_tiles::store::{Loaded, Refreshed, VersionedTileStore};
 use crate::versioned_tiles::{Kind, share_ground};
 use crate::vulkan::image::LevelTexels;
 use crate::vulkan::passes::{FramePass, Subpass};
@@ -216,7 +217,7 @@ impl Maker {
                 // The bytes may be a kept file cut short: without it the source is read again.
                 bytes.discard(tile);
                 log::warn!("model tile {}/{}/{} cannot be read ({why}). Its models are not drawn. Check that the model tiles were baked for this version of the engine.", tile.z, tile.x, tile.y);
-                Loaded::Empty
+                Loaded::Unreadable
             }
             Err(MakeError::Gpu(error)) => {
                 log::warn!("model tile {}/{}/{} was not put on the GPU: {error}", tile.z, tile.x, tile.y);
@@ -343,6 +344,15 @@ pub struct ModelTileStats {
     pub resident_bytes: u64,
 }
 
+/// The source of a subsystem that has no store yet.
+struct NoTiles;
+
+impl TileBytes for NoTiles {
+    fn tile(&self, _: Tile) -> Result<crate::versioned_tiles::source::Outcome, crate::tiles::archive::ArchiveError> {
+        Ok(crate::versioned_tiles::source::Outcome::ZoomMissing)
+    }
+}
+
 /// The source a store reads, and what it was made with: another of these is another store.
 #[derive(Debug, Clone, PartialEq)]
 struct StoreKey {
@@ -425,6 +435,10 @@ pub struct ModelTilesSubsystem {
     decodes_textures: bool,
     /// The tiles' store, `None` for a map whose settings name no source of models.
     store: Option<(StoreKey, VersionedTileStore<ModelTileMesh>)>,
+    /// What the store's threads read the tiles from: another in its place for other headers.
+    bytes: Arc<std::sync::RwLock<Arc<dyn TileBytes>>>,
+    /// The model tiles the app gave the map (`MapEngine::set_local_tiles`).
+    local: LocalTiles,
     rise: ExtrusionRise<Slot>,
     /// The tiles the last frame drew, which stay on screen while the tiles in their place load.
     shown: HashSet<Slot>,
@@ -489,6 +503,8 @@ impl ModelTilesSubsystem {
             clears_disk,
             decodes_textures: false,
             store: None,
+            bytes: Arc::new(std::sync::RwLock::new(Arc::new(NoTiles))),
+            local: LocalTiles::default(),
             rise: ExtrusionRise::new(),
             shown: HashSet::new(),
             wanted: Vec::new(),
@@ -511,16 +527,61 @@ impl ModelTilesSubsystem {
         Ok(subsystem)
     }
 
-    /// Takes new settings. Another source, other headers or another disk
-    /// quota is another store, and the tiles load again. The rest applies
-    /// to the open map.
+    /// Takes new settings. Another source or another disk quota is another
+    /// store, and the tiles load again. Other headers alone ask the same
+    /// source again, the tiles drawn staying meanwhile (`refresh`). The
+    /// rest applies to the open map.
     pub fn set_settings(&mut self, settings: &ModelArchiveSettings, rise_seconds: f64) {
         self.rise_seconds = rise_seconds;
         if self.settings == *settings {
             return;
         }
         self.settings = settings.clone();
+        if let (Some(key), Some((held, store))) = (StoreKey::of(&self.settings), &mut self.store)
+            && (&held.location, held.disk_bytes) == (&key.location, key.disk_bytes)
+            && held.headers != key.headers
+        {
+            let source = VersionedTileSource::new(KIND, &key.location, &key.headers, self.cache_dir.as_deref(), key.disk_bytes, false);
+            *self.bytes.write().expect("the tiles' source") = Arc::new(source);
+            *held = key;
+            store.set_cost_limit(self.settings.memory_budget_in_bytes);
+            store.refresh();
+            return;
+        }
         self.remake_store();
+    }
+
+    /// The tiles the app gives in place of the source's, read by the loads from now on.
+    pub fn set_local_tiles(&mut self, local: LocalTiles) {
+        self.local = local;
+        self.store = None;
+        self.remake_store();
+    }
+
+    /// Reads the tiles again, for a source whose tiles may have changed.
+    /// The ones in view draw as they are until their new contents are on
+    /// the GPU, and give way to them between two frames, with no rise out
+    /// of the ground. Each is asked for by its ETag. One the source has no
+    /// more goes, and the tiles out of view are let go of. `refreshed` says
+    /// when it is done.
+    pub fn refresh(&mut self) {
+        if let Some((_, store)) = &mut self.store {
+            self.bytes.read().expect("the tiles' source").refresh();
+            store.refresh();
+        }
+    }
+
+    /// The tiles at these addresses asked for again, alone: the app gave other ones for them, or took its own back.
+    pub fn refresh_tiles(&mut self, tiles: &[Tile]) {
+        if let Some((_, store)) = &mut self.store {
+            store.refresh_tiles(tiles);
+        }
+    }
+
+    /// How a refresh ends by the last frame, `None` while a tile it wanted
+    /// has no answer. A map without a source of models has nothing to ask for.
+    pub fn refreshed(&self) -> Option<Refreshed> {
+        self.store.as_ref().map_or(Some(Refreshed::Current), |(_, store)| store.refreshed())
     }
 
     /// Leaves the models of `ids` out of the tiles, their shadows too, and
@@ -561,8 +622,11 @@ impl ModelTilesSubsystem {
 
     fn set_bytes(&mut self, key: StoreKey, bytes: Arc<dyn TileBytes>) {
         let maker = Maker { device: self.device.clone(), material: self.material_layout.clone(), sampler: self.sampler.clone(), decodes: self.decodes_textures };
-        let fetched = bytes.clone();
-        let store = VersionedTileStore::new(KIND, Arc::new(move |tile| Fetched::from(fetched.as_ref(), tile, KIND, SOURCE_HINT)), Box::new(move |tile, data| maker.load(bytes.as_ref(), tile, data)), self.settings.memory_budget_in_bytes);
+        self.bytes = Arc::new(std::sync::RwLock::new(bytes));
+        let (fetched, read, local) = (self.bytes.clone(), self.bytes.clone(), self.local.clone());
+        let source = |bytes: &std::sync::RwLock<Arc<dyn TileBytes>>| bytes.read().expect("the tiles' source").clone();
+        let fetcher = move |tile, held: Option<&_>| local.fetch(source(&fetched).as_ref(), tile, held, KIND, SOURCE_HINT);
+        let store = VersionedTileStore::new(KIND, Arc::new(fetcher), Box::new(move |tile, data| maker.load(source(&read).as_ref(), tile, data)), self.settings.memory_budget_in_bytes);
         self.store = Some((key, store));
         self.forget_plan();
     }
@@ -693,7 +757,8 @@ impl ModelTilesSubsystem {
             let standing = self.standing_buildings.lock().expect("the standing buildings");
             let overlap = |a: &Slot, b: &Slot| a.wrap == b.wrap && share_ground(a.tile, b.tile);
             // Over standing buildings a tile takes the height of the ones that have stood the longest.
-            let standing_since = |tile: &Slot| standing.iter().filter(|standing| standing.square.wrap == tile.wrap && share_ground(standing.square.tile, tile.tile)).map(|standing| standing.since).reduce(f64::min);
+            // One a refresh filled is no tile coming into view: the source has had something here since.
+            let standing_since = |tile: &Slot| if store.is_newly_filled(tile.tile) { Some(f64::NEG_INFINITY) } else { standing.iter().filter(|standing| standing.square.wrap == tile.wrap && share_ground(standing.square.tile, tile.tile)).map(|standing| standing.since).reduce(f64::min) };
             self.rise.advance_over(&self.drawn, context.time_seconds, self.rise_seconds, overlap, standing_since);
         }
         self.stats = ModelTileStats { wanted: self.wanted_tiles.len(), pending: self.pending.len(), drawn: 0, resident_bytes: 0 };

@@ -534,6 +534,23 @@ pub struct DebugPanel {
     pub text_color: Vec<f32>,
 }
 
+/// A tile the app gives the map itself: its address, and its bytes inflated, empty for a tile with nothing in it.
+#[derive(uniffi::Record)]
+pub struct EngineLocalTile {
+    pub z: i32,
+    pub x: i32,
+    pub y: i32,
+    pub bytes: Vec<u8>,
+}
+
+/// A refresh of the tiles that ended, by the ticket it was begun with.
+#[derive(uniffi::Record, Clone, Copy)]
+pub struct EngineTileRefresh {
+    pub ticket: u64,
+    /// Whether every tile in view is as its source has it. Not when some could not be read and stay as they were.
+    pub is_current: bool,
+}
+
 /// What a frame drew, for the debug panel.
 #[derive(uniffi::Record, Clone, Copy)]
 pub struct FrameReport {
@@ -1279,6 +1296,28 @@ impl ImmersiveMapEngine {
     /// loaded (`MapEngine::set_hidden_model_ids`).
     pub fn set_hidden_model_ids(&self, ids: Vec<String>) {
         self.engine().set_hidden_model_ids(ids);
+    }
+
+    /// Reads the model tiles again, the ones in view drawn until their new
+    /// contents are in. The ticket `take_tile_refreshes` names once it is
+    /// done (`MapEngine::refresh_model_tiles`).
+    pub fn refresh_model_tiles(&self) -> u64 {
+        self.engine().refresh_model_tiles()
+    }
+
+    /// Draws tiles of the app's own in place of the sources' at the same
+    /// addresses, these in place of all given before. A ticket as
+    /// `refresh_model_tiles` gives, none when the tiles are the ones given
+    /// before (`MapEngine::set_local_tiles`).
+    pub fn set_local_tiles(&self, models: Vec<EngineLocalTile>, buildings: Vec<EngineLocalTile>) -> Option<u64> {
+        let tiles = |given: Vec<EngineLocalTile>| given.into_iter().map(|tile| (map_renderer::versioned_tiles::Tile { z: tile.z, x: tile.x, y: tile.y }, tile.bytes));
+        self.engine().set_local_tiles(tiles(models), tiles(buildings))
+    }
+
+    /// The refreshes that ended since the last call (`MapEngine::take_tile_refreshes`).
+    pub fn take_tile_refreshes(&self) -> Vec<EngineTileRefresh> {
+        let ended = self.engine().take_tile_refreshes();
+        ended.into_iter().map(|(ticket, outcome)| EngineTileRefresh { ticket, is_current: outcome == map_renderer::versioned_tiles::store::Refreshed::Current }).collect()
     }
 
     /// The darkness the style file states (`scene.modelLighting.darkness`).

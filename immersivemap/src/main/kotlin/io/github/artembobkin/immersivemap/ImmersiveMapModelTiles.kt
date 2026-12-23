@@ -3,6 +3,24 @@
 
 package io.github.artembobkin.immersivemap
 
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
+
+/**
+ * How a refresh of the model tiles ended
+ * ([ImmersiveMapModelTilesController.refresh]): [Current] when every model
+ * tile in view is as the server has it, and [Incomplete] when some could
+ * not be read and stay as they were.
+ */
+enum class ImmersiveMapModelTilesRefreshOutcome { Current, Incomplete }
+
+/**
+ * A tile the app gives the map itself
+ * ([ImmersiveMapModelTilesController.setLocalTiles]): its address, and its
+ * bytes decompressed, empty for a tile with nothing in it.
+ */
+class ImmersiveMapLocalTile(val z: Int, val x: Int, val y: Int, val bytes: ByteArray)
+
 /**
  * The app's handle on the 3D models of the model tiles, as the Swift
  * engine's `ImmersiveMapModelTilesController`. Given to the map as
@@ -27,16 +45,23 @@ package io.github.artembobkin.immersivemap
  * stays left out while the model's tile draws, so the app's own model can
  * stand there.
  *
- * The hidden models stay hidden through a change of the settings. A still
- * and a tour's video are drawn by renderers of their own with no
- * controller, and draw every model.
+ * The hidden models stay hidden through a change of the settings and a
+ * refresh of the tiles. A still and a tour's video are drawn by renderers
+ * of their own with no controller, and draw every model.
  *
- * The ids can be read and set from any thread.
+ * When the server's tiles may have changed, [refresh] reads them again
+ * with the ones drawn staying until the new ones are in, and
+ * [setLocalTiles] draws tiles the app put together itself before the
+ * server has them.
+ *
+ * Every member can be used from any thread.
  */
 class ImmersiveMapModelTilesController {
     private val lock = Any()
     private var hiddenIds: Set<String> = emptySet()
     private var listener: Listener? = null
+    private var localModels: List<ImmersiveMapLocalTile> = emptyList()
+    private var localBuildings: List<ImmersiveMapLocalTile> = emptyList()
 
     /** The ids of the models hidden ([setHiddenModelIds]). */
     val hiddenModelIds: Set<String>
@@ -57,11 +82,89 @@ class ImmersiveMapModelTilesController {
         listener?.hiddenModelsChanged()
     }
 
+    /**
+     * Reads the model tiles again, for a server whose tiles may have
+     * changed. The tiles in view draw as they are until their new contents
+     * are on the GPU, and give way to them between two frames, with no
+     * rise out of the ground. Each is asked for by its ETag, so one that
+     * has not changed is an HTTP 304 and is not loaded again. One the
+     * server has no more goes. The tiles out of view are let go of and
+     * come back as the server has them.
+     *
+     * Other headers for the requests are set as the source is, in the
+     * map's settings: a change of the headers alone reads the tiles again
+     * in this way by itself.
+     *
+     * Returns once every model tile in view has its answer and the new
+     * ones have been drawn: [ImmersiveMapModelTilesRefreshOutcome.Current],
+     * or `Incomplete` when a tile could not be read or the controller is
+     * given to no map. A tile that could not be read stays and is asked
+     * for again after a pause, or at once by another call. A map that
+     * draws no frames (off screen) keeps the call waiting for them.
+     *
+     * A model hidden by its id is hidden in the new tiles too, so showing
+     * it there and taking a stand-in away right after this returns is one
+     * frame of the map.
+     */
+    suspend fun refresh(): ImmersiveMapModelTilesRefreshOutcome = suspendCancellableCoroutine { continuation ->
+        val listener = synchronized(lock) { listener }
+        if (listener == null) continuation.resume(ImmersiveMapModelTilesRefreshOutcome.Incomplete)
+        else listener.refresh { continuation.resume(it) }
+    }
+
+    /**
+     * Draws tiles of the app's own in place of the ones the sources have
+     * at the same addresses: the model tiles' and the building tiles', of
+     * the same formats. For an app that puts a tile together itself and
+     * shows it before its server has it.
+     *
+     * The tiles given take the place of all those given before, and a
+     * layer left out has none. An address no longer given is the source's
+     * again. What is drawn at an address stays until its new tile is on
+     * the GPU, and no other tile is asked for. The tiles stay through a
+     * change of the settings and a refresh, and are not kept on disk. A
+     * map without a source of a layer draws none of that layer's.
+     *
+     * To go over to the server's own tiles without the old ones in
+     * between, have them read anew first:
+     *
+     *     modelTiles.setLocalTiles(models = listOf(ImmersiveMapLocalTile(16, x, y, bytes)))
+     *     // The server has the tile now.
+     *     modelTiles.refresh()
+     *     modelTiles.setLocalTiles()
+     *
+     * Returns as [refresh] does, once the tiles in view are drawn. With no
+     * map the tiles are kept for the map to come, and the answer is
+     * `Incomplete`.
+     */
+    suspend fun setLocalTiles(
+        models: List<ImmersiveMapLocalTile> = emptyList(),
+        buildings: List<ImmersiveMapLocalTile> = emptyList(),
+    ): ImmersiveMapModelTilesRefreshOutcome = suspendCancellableCoroutine { continuation ->
+        val listener = synchronized(lock) {
+            localModels = models.toList()
+            localBuildings = buildings.toList()
+            listener
+        }
+        if (listener == null) continuation.resume(ImmersiveMapModelTilesRefreshOutcome.Incomplete)
+        else listener.localTilesChanged { continuation.resume(it) }
+    }
+
     // The map view's side
 
-    /** The map that draws without the hidden models: told of every change, on the thread that made it. */
-    internal fun interface Listener {
+    /** The model tiles and the building tiles the app gave ([setLocalTiles]). */
+    internal val localTiles: Pair<List<ImmersiveMapLocalTile>, List<ImmersiveMapLocalTile>>
+        get() = synchronized(lock) { localModels to localBuildings }
+
+    /** The map that draws by the controller: told of every change, on the thread that made it. */
+    internal interface Listener {
         fun hiddenModelsChanged()
+
+        /** Reads the model tiles again, and tells how it ended, once. */
+        fun refresh(done: (ImmersiveMapModelTilesRefreshOutcome) -> Unit)
+
+        /** Takes the local tiles as they are now, and tells once they are drawn. */
+        fun localTilesChanged(done: (ImmersiveMapModelTilesRefreshOutcome) -> Unit)
     }
 
     internal fun attach(listener: Listener) = synchronized(lock) { this.listener = listener }

@@ -6,7 +6,9 @@
 //! and the buildings' (`tiles::building_tiles`). Where their bytes come from
 //! and how they are kept on disk is `source`, which tiles are loaded and
 //! which are let go is `store`. What a tile is made into is its layer's.
+//! The tiles the app gives in place of a source's are `local`.
 
+pub mod local;
 pub mod source;
 pub mod store;
 
