@@ -460,7 +460,7 @@ source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=defaed4845dcd6
 
 [[package]]
 name = "map-renderer"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "ash",
  "flate2",
