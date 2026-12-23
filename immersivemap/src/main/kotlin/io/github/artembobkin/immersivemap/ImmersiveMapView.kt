@@ -923,6 +923,46 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
     }
 
+    /**
+     * The models of the model tiles the app hides by their ids, none with
+     * null: the app sets them through the controller. Main thread.
+     */
+    var modelTiles: ImmersiveMapModelTilesController? = null
+        set(value) {
+            if (field === value) return
+            field?.detach(hiddenModelsListener)
+            field = value
+            value?.attach(hiddenModelsListener)
+            render.post {
+                shownModelTiles = value
+                giveHiddenModels()
+            }
+            requestFrame()
+        }
+
+    /** The controller whose hidden models the engine leaves out. Render thread only. */
+    private var shownModelTiles: ImmersiveMapModelTilesController? = null
+
+    /** Whether the hidden models changed since the engine took them: many changes in a row are taken once. */
+    private val hiddenModelsAwaited = AtomicBoolean(false)
+
+    /** The controller's hidden models changed, on any thread. */
+    private val hiddenModelsListener = ImmersiveMapModelTilesController.Listener {
+        if (hiddenModelsAwaited.compareAndSet(false, true)) {
+            render.post {
+                hiddenModelsAwaited.set(false)
+                giveHiddenModels()
+            }
+            requestFrame()
+        }
+    }
+
+    /** Gives the engine the hidden models as they are now. Render thread. */
+    private fun giveHiddenModels() {
+        val engine = engine ?: return
+        engine.setHiddenModelIds(shownModelTiles?.hiddenModelIds.orEmpty().toList())
+    }
+
     /** The controller whose darkness the engine draws by. Render thread only. */
     private var shownDarkness: ImmersiveMapDarknessController? = null
 
@@ -1166,6 +1206,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         gridRules = engine.tileGridSelection()
         // The new style may state another darkness, and a new engine has none of the app's.
         giveDarkness()
+        giveHiddenModels()
         val panel = engine.debugPanel()
         // Hidden controls hide the panel with them, and a hidden panel costs a frame nothing.
         reportsDebug = panel.isEnabled && !hidden
@@ -1308,6 +1349,10 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         darkness?.let { controller ->
             controller.attach(darknessListener)
             darknessListener.darknessChanged()
+        }
+        modelTiles?.let { controller ->
+            controller.attach(hiddenModelsListener)
+            hiddenModelsListener.hiddenModelsChanged()
         }
     }
 
@@ -1463,6 +1508,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         sceneModels?.detach(modelsChanged)
         tileGrid?.detach(gridListener)
         darkness?.detach(darknessListener)
+        modelTiles?.detach(hiddenModelsListener)
         unregisterTrim()
         inWindow = false
         // An engine kept for a window to come keeps the thread until its time is up.

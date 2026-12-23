@@ -167,7 +167,9 @@ data class ImmersiveMapRenderedFrame(
  * controller ([ImmersiveMapSceneModelsController]), and [onSceneModelTap]
  * is called for a tap on one. [darkness] is how dark it is for the
  * models of the model archive, from day to night, set by the app at any
- * time ([ImmersiveMapDarknessController]). [onTerrainSurroundingsChange] is called when
+ * time ([ImmersiveMapDarknessController]). [modelTiles] hides single
+ * models of the model tiles by their ids
+ * ([ImmersiveMapModelTilesController]). [onTerrainSurroundingsChange] is called when
  * the country around the point the camera looks at changes between
  * mountains and a plain, or in how mountainous it reads
  * ([ImmersiveMapView.onTerrainSurroundingsChange]).
@@ -213,6 +215,7 @@ fun ImmersiveMap(
     sceneModels: ImmersiveMapSceneModelsController? = null,
     onSceneModelTap: ((ImmersiveMapSceneModelTapEvent) -> Unit)? = null,
     darkness: ImmersiveMapDarknessController? = null,
+    modelTiles: ImmersiveMapModelTilesController? = null,
     onTerrainSurroundingsChange: ((ImmersiveMapTerrainSurroundings?) -> Unit)? = null,
     onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
@@ -259,6 +262,7 @@ fun ImmersiveMap(
                 view.onTerrainSurroundingsChange = onTerrainSurroundingsChange
                 view.sceneModels = sceneModels
                 view.darkness = darkness
+                view.modelTiles = modelTiles
                 view.cameraController = camera
                 view.selection = selection
                 view.tileGrid = tileGrid
@@ -279,6 +283,7 @@ fun ImmersiveMap(
                 view.pins = null
                 view.sceneModels = null
                 view.darkness = null
+                view.modelTiles = null
                 view.onSceneModelTap = null
                 view.onTerrainSurroundingsChange = null
                 view.annotations = null
@@ -324,10 +329,11 @@ fun ImmersiveMap(
     sceneModels: ImmersiveMapSceneModelsController? = null,
     onSceneModelTap: ((ImmersiveMapSceneModelTapEvent) -> Unit)? = null,
     darkness: ImmersiveMapDarknessController? = null,
+    modelTiles: ImmersiveMapModelTilesController? = null,
     onTerrainSurroundingsChange: ((ImmersiveMapTerrainSurroundings?) -> Unit)? = null,
     onFrameRendered: ((ImmersiveMapRenderedFrame) -> Unit)? = null,
     onFrame: ((tiles: Int) -> Unit)? = null,
 ) = ImmersiveMap(
     remember(styleFile) { ImmersiveMapSettings(styleFile) }, modifier, state, pins, onPinTap, camera, selection,
-    cameraPosition, cameraControls, cameraControlsMaximumPitch, annotations, tileGrid, tourVideoRecorder, layers, onLayerTap, sceneModels, onSceneModelTap, darkness, onTerrainSurroundingsChange, onFrameRendered, onFrame,
+    cameraPosition, cameraControls, cameraControlsMaximumPitch, annotations, tileGrid, tourVideoRecorder, layers, onLayerTap, sceneModels, onSceneModelTap, darkness, modelTiles, onTerrainSurroundingsChange, onFrameRendered, onFrame,
 )

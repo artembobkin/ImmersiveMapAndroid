@@ -25,6 +25,13 @@
 //! A tile coming up over standing buildings takes their height, so a model
 //! never rises out of the middle of one (`tiles::buildings::SharedStanding`).
 //!
+//! The models the app has hidden by their ids
+//! (`ModelTilesSubsystem::set_hidden_model_ids`) are left out of the
+//! picture and of the light's windows: a model is a range of its tile's
+//! indices, so the tile draws and casts the runs of the others, and nothing
+//! is loaded. The buildings of a tile's models stay left out for all of
+//! them, the hidden ones too, since the app stands a model of its own there.
+//!
 //! The shader is the core's `model-tile.wgsl`. A tile's textures are ASTC
 //! where the GPU samples it, and decoded as the tile loads elsewhere. The
 //! evening and the night are a uniform of the frame (`lighting`): a change
@@ -35,8 +42,9 @@ pub mod planner;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use ash::vk;
@@ -96,6 +104,12 @@ pub struct ModelTileMesh {
     pub position_matrix: Mat4,
     /// The ids of the tile's models, letter for letter as the buildings they stand in for name them.
     pub model_ids: BTreeSet<String>,
+    /// The tile's models in the order of the index buffer, each with its
+    /// range of it: what the frame leaves a hidden model out by. Empty when
+    /// the tile's table does not cut the index buffer into whole triangles
+    /// (the format does not promise it): the tile then draws whole, and
+    /// none of its models can be hidden.
+    pub models: Vec<(String, Range<u32>)>,
     vertices: Buffer,
     indices: Buffer,
     /// The array of the tile's textures and how it is read.
@@ -186,6 +200,7 @@ impl Maker {
             bounds_maximum: contents.bounds_maximum,
             position_matrix: contents.position_matrix().map(f64::from),
             model_ids: contents.models.iter().map(|model| model.id.clone()).collect(),
+            models: model_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_index, model.index_count)), contents.index_count),
             vertices: vertex_buffer,
             indices: index_buffer,
             material,
@@ -260,11 +275,59 @@ impl Pipelines {
     }
 }
 
-/// A tile the frame draws: its mesh, its record, and whether it is still coming up.
+/// The runs of a tile's indices left when some of its models are hidden.
+type Runs = Arc<[Range<u32>]>;
+
+/// The models as ranges of the index buffer, in its order, or none when one
+/// of them does not hold whole triangles inside the buffer.
+fn model_ranges<'a>(models: impl Iterator<Item = (&'a str, usize, usize)>, index_count: usize) -> Vec<(String, Range<u32>)> {
+    let mut ranges = Vec::new();
+    for (id, first, count) in models {
+        if first % 3 != 0 || count % 3 != 0 || first + count > index_count {
+            return Vec::new();
+        }
+        ranges.push((id.to_owned(), first as u32..(first + count) as u32));
+    }
+    ranges.sort_by_key(|(_, range)| range.start);
+    ranges
+}
+
+/// The runs of the models that are not in `hidden`, in the order of
+/// `models`, a model after another in one run.
+fn runs_without(models: &[(String, Range<u32>)], hidden: &BTreeSet<String>) -> Vec<Range<u32>> {
+    let mut runs: Vec<Range<u32>> = Vec::new();
+    for (id, range) in models {
+        if hidden.contains(id) || range.is_empty() {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(last) if last.end == range.start => last.end = range.end,
+            _ => runs.push(range.clone()),
+        }
+    }
+    runs
+}
+
+/// What the frame draws of a mesh: every index, or the runs left of it.
+fn draw_mesh(pass: &mut Pass<'_>, mesh: &ModelTileMesh, runs: Option<&[Range<u32>]>, record: u32) {
+    pass.set_vertex_buffer(0, &mesh.vertices, 0);
+    pass.set_index_buffer(&mesh.indices, 0, vk::IndexType::UINT32);
+    match runs {
+        None => pass.draw_indexed(0..mesh.index_count, 0, record..record + 1),
+        Some(runs) => runs.iter().for_each(|run| pass.draw_indexed(run.clone(), 0, record..record + 1)),
+    }
+}
+
+/// A tile that casts into a window: its mesh, its record and the runs left of it.
+type CasterItem = (Arc<ModelTileMesh>, u32, Option<Runs>);
+
+/// A tile the frame draws: its mesh, its record, whether it is still coming
+/// up, and the runs left of it when some of its models are hidden.
 struct Item {
     mesh: Arc<ModelTileMesh>,
     record: u32,
     is_rising: bool,
+    runs: Option<Runs>,
 }
 
 /// What a frame's model tiles came to, for the diagnostics and the tests.
@@ -378,7 +441,13 @@ pub struct ModelTilesSubsystem {
     pending: HashSet<Tile>,
     records: Vec<u8>,
     items: Vec<Item>,
-    caster_items: [Vec<(Arc<ModelTileMesh>, u32)>; 2],
+    caster_items: [Vec<CasterItem>; 2],
+    /// The ids of the models the app has hidden (`set_hidden_model_ids`).
+    hidden: Arc<BTreeSet<String>>,
+    /// What is left of the drawn tiles that hold a hidden model, kept while
+    /// the ids stay: `None` for a tile that holds none. A tile is known by
+    /// its mesh, which the entry keeps from being another's address.
+    cuts: HashMap<usize, (Weak<ModelTileMesh>, Option<Runs>)>,
     stats: ModelTileStats,
 }
 
@@ -434,6 +503,8 @@ impl ModelTilesSubsystem {
             records: Vec::new(),
             items: Vec::new(),
             caster_items: [Vec::new(), Vec::new()],
+            hidden: Arc::default(),
+            cuts: HashMap::new(),
             stats: ModelTileStats::default(),
         };
         subsystem.remake_store();
@@ -450,6 +521,18 @@ impl ModelTilesSubsystem {
         }
         self.settings = settings.clone();
         self.remake_store();
+    }
+
+    /// Leaves the models of `ids` out of the tiles, their shadows too, and
+    /// draws every other: the set takes the place of the last one, and an
+    /// empty one brings every model back. The ids are the ones the tiles
+    /// carry, and they hold for every tile of every zoom, loaded or yet to
+    /// load. It applies to the next frame and loads nothing.
+    pub fn set_hidden_model_ids(&mut self, ids: Arc<BTreeSet<String>>) {
+        if *self.hidden != *ids {
+            self.hidden = ids;
+            self.cuts.clear();
+        }
     }
 
     /// Decodes the tiles' textures as they load even where the GPU samples
@@ -622,10 +705,28 @@ impl ModelTilesSubsystem {
         // A drawn tile, in view or not, names its models. A tile not yet in names nothing, and the buildings stand.
         let mut drawn_models = BTreeSet::new();
         let mut named = HashSet::new();
+        // The cuts of the tiles this frame draws: the others' are let go of.
+        let mut known_cuts = std::mem::take(&mut self.cuts);
         for drawn_tile in &self.drawn {
             let Some(mesh) = self.ready.get(&drawn_tile.tile) else { continue };
             if named.insert(mesh.tile) {
                 drawn_models.extend(mesh.model_ids.iter().cloned());
+            }
+            // Without the models the app has hidden, and not at all when those are all it holds.
+            let runs = if self.hidden.is_empty() || mesh.models.is_empty() {
+                None
+            } else {
+                let key = Arc::as_ptr(mesh) as usize;
+                let (_, runs) = self.cuts.entry(key).or_insert_with(|| {
+                    known_cuts.remove(&key).filter(|(known, _)| known.as_ptr() == Arc::as_ptr(mesh)).unwrap_or_else(|| {
+                        let holds_hidden = mesh.model_ids.iter().any(|id| self.hidden.contains(id));
+                        (Arc::downgrade(mesh), holds_hidden.then(|| runs_without(&mesh.models, &self.hidden).into()))
+                    })
+                });
+                runs.clone()
+            };
+            if runs.as_ref().is_some_and(|runs| runs.is_empty()) {
+                continue;
             }
             let (placed, scale) = placement(&view.presentation.flat, mesh.tile, drawn_tile.wrap);
             // Coming up out of the ground whole: the tile is lowered by what
@@ -648,15 +749,16 @@ impl ModelTilesSubsystem {
                 }
                 let record = (self.records.len() / DRAW_BYTES) as u32;
                 push_record(&mut self.records, &matrix::multiply(light_projection_view, &model), 0.0);
-                self.caster_items[window].push((mesh.clone(), record));
-                (mesh.tile, drawn_tile.wrap, depth.to_bits()).hash(&mut contents[window]);
+                self.caster_items[window].push((mesh.clone(), record, runs.clone()));
+                // What is left of a tile is another caster than the whole of it.
+                (mesh.tile, drawn_tile.wrap, depth.to_bits(), runs.as_deref()).hash(&mut contents[window]);
             }
             if !volume.holds_sphere(center, radius) {
                 continue;
             }
             let record = (self.records.len() / DRAW_BYTES) as u32;
             push_record(&mut self.records, &model, depth_bias);
-            self.items.push(Item { mesh: mesh.clone(), record, is_rising: height_scale < 1.0 });
+            self.items.push(Item { mesh: mesh.clone(), record, is_rising: height_scale < 1.0, runs });
         }
         store.evict();
         self.stats.drawn = self.items.len();
@@ -689,9 +791,7 @@ impl ModelTilesSubsystem {
             pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
             for item in self.items.iter().filter(|item| item.is_rising == rising) {
                 pass.set_group(2, &item.mesh.material);
-                pass.set_vertex_buffer(0, &item.mesh.vertices, 0);
-                pass.set_index_buffer(&item.mesh.indices, 0, vk::IndexType::UINT32);
-                pass.draw_indexed(0..item.mesh.index_count, 0, item.record..item.record + 1);
+                draw_mesh(pass, &item.mesh, item.runs.as_deref(), item.record);
             }
         }
     }
@@ -703,10 +803,8 @@ impl ModelTilesSubsystem {
         }
         pass.set_pipeline(&self.pipelines.caster);
         pass.set_group(1, &self.draws_group);
-        for (mesh, record) in items {
-            pass.set_vertex_buffer(0, &mesh.vertices, 0);
-            pass.set_index_buffer(&mesh.indices, 0, vk::IndexType::UINT32);
-            pass.draw_indexed(0..mesh.index_count, 0, *record..*record + 1);
+        for (mesh, record, runs) in items {
+            draw_mesh(pass, mesh, runs.as_deref(), *record);
         }
     }
 }
@@ -758,6 +856,26 @@ impl RenderSubsystem for ModelTilesSubsystem {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hidden_model_leaves_the_runs_of_the_others() {
+        let models = model_ranges([("a", 0, 30), ("c", 60, 30), ("b", 30, 30), ("a", 90, 30)].into_iter(), 120);
+        assert_eq!(models.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "a"]);
+        let hidden = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<BTreeSet<_>>();
+        assert_eq!(runs_without(&models, &hidden(&[])), vec![0..120]);
+        assert_eq!(runs_without(&models, &hidden(&["b"])), [0..30, 60..120]);
+        // Every model of an id goes, and a tile of hidden models alone draws nothing.
+        assert_eq!(runs_without(&models, &hidden(&["a", "elsewhere"])), vec![30..90]);
+        assert!(runs_without(&models, &hidden(&["a", "b", "c"])).is_empty());
+    }
+
+    /// The format does not promise whole triangles: such a tile draws whole.
+    #[test]
+    fn a_table_that_cuts_a_triangle_or_leaves_the_buffer_gives_no_ranges() {
+        assert!(model_ranges([("a", 0, 31)].into_iter(), 90).is_empty());
+        assert!(model_ranges([("a", 1, 30)].into_iter(), 90).is_empty());
+        assert!(model_ranges([("a", 60, 60)].into_iter(), 90).is_empty());
+    }
 
     #[test]
     fn the_tiles_are_asked_for_at_the_zooms_of_the_pyramid() {

@@ -1274,6 +1274,13 @@ impl ImmersiveMapEngine {
         self.engine().set_darkness(darkness);
     }
 
+    /// Leaves the models of `ids` out of the model tiles, their shadows
+    /// too, and draws every other, from the next frame on: nothing is
+    /// loaded (`MapEngine::set_hidden_model_ids`).
+    pub fn set_hidden_model_ids(&self, ids: Vec<String>) {
+        self.engine().set_hidden_model_ids(ids);
+    }
+
     /// The darkness the style file states (`scene.modelLighting.darkness`).
     pub fn style_darkness(&self) -> f64 {
         self.engine().style_darkness()

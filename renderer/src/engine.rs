@@ -410,6 +410,8 @@ pub struct MapEngine {
     scene: SceneSettings,
     /// The darkness the app set over the style's, `None` while the style's holds (`set_darkness`).
     app_darkness: Option<f64>,
+    /// The ids of the models of the model tiles the app has hidden (`set_hidden_model_ids`).
+    hidden_model_ids: Arc<std::collections::BTreeSet<String>>,
     /// The style's base colours, `base_colors(style)`, read at each frame's zoom.
     base_colors: BaseColors,
     /// The frames' clock: since the engine was made, or the time a host fixed.
@@ -696,6 +698,7 @@ impl MapEngine {
             horizon,
             scene,
             app_darkness: None,
+            hidden_model_ids: Arc::default(),
             base_colors: base_colors(&settings.style),
             started: std::time::Instant::now(),
             fixed_time: None,
@@ -806,6 +809,26 @@ impl MapEngine {
             Some(held) => self.app_darkness = held,
             None => self.app_darkness = None,
         }
+    }
+
+    /// Leaves the models of `ids` out of the model tiles, their shadows too,
+    /// and draws every other: the set takes the place of the last one, and
+    /// an empty one brings every model back. The ids are the ones the model
+    /// tiles carry (`way/123`), and they hold for every tile of every zoom,
+    /// loaded or yet to load, and through a change of the settings. It
+    /// applies to the next frame and loads nothing. The building a hidden
+    /// model stands in for stays left out while the model's tile draws, so
+    /// the app can stand a model of its own there.
+    pub fn set_hidden_model_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.hidden_model_ids = Arc::new(ids.into_iter().collect());
+        if let Some(tiles) = &mut self.model_tiles {
+            tiles.set_hidden_model_ids(self.hidden_model_ids.clone());
+        }
+    }
+
+    /// The ids of the models hidden (`set_hidden_model_ids`).
+    pub fn hidden_model_ids(&self) -> &std::collections::BTreeSet<String> {
+        &self.hidden_model_ids
     }
 
     /// The darkness the frames draw by: the app's, or the style's while the app has set none.
@@ -1219,7 +1242,10 @@ impl MapEngine {
         let casters = self.flat_tiles.share_casters();
         let (cache_dir, clears) = self.model_cache.clone();
         match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.standing_bindings(), casters, self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
-            Ok(made) => self.model_tiles = Some(made),
+            Ok(mut made) => {
+                made.set_hidden_model_ids(self.hidden_model_ids.clone());
+                self.model_tiles = Some(made);
+            }
             Err(error) => {
                 log::error!("the model tiles were not made: {error}");
                 // Not tried again with every frame.
