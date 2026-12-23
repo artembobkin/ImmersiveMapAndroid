@@ -1771,7 +1771,9 @@ impl FlatTilesSubsystem {
             for value in values {
                 self.records.extend_from_slice(&value.to_le_bytes());
             }
-            self.building_draws.push(BuildingDraw { buildings: place, quarters, instance, stencil: stencil::reference(slot.tile.z) | stencil::SURFACE_MASK_BIT, lifts });
+            // A building lying flat raises a bit of its own, which the app's layers draw over.
+            let surface = if rise.is_some() { stencil::SURFACE_MASK_BIT } else { stencil::FLAT_SURFACE_BIT };
+            self.building_draws.push(BuildingDraw { buildings: place, quarters, instance, stencil: stencil::reference(slot.tile.z) | surface, lifts });
         }
         roofs.signature = signature.finish();
         self.stats.buildings = standing.len();

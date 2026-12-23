@@ -86,7 +86,7 @@ impl Pipelines {
             subpass: Subpass::World,
         };
         // Drawn where the pit's bit is what the reference says, the surface bit raised as the model lands.
-        let pit = StencilTest { compare: vk::CompareOp::EQUAL, pass: vk::StencilOp::REPLACE, read_mask: GROUND_HOLE_BIT, write_mask: stencil::SURFACE_MASK_BIT };
+        let pit = StencilTest { compare: vk::CompareOp::EQUAL, pass: vk::StencilOp::REPLACE, read_mask: GROUND_HOLE_BIT, write_mask: stencil::COVERED_MASK };
         let in_pit = PipelineDescription { name: "scene models in their pit", stencil: Some(pit), ..standing };
         let beside_pit = PipelineDescription { name: "scene models beside their pit", constants: &[("kSceneModelClipsBelowGround", 1.0)], stencil: Some(pit), ..standing };
         let footprint = PipelineDescription {

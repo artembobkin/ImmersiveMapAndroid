@@ -300,9 +300,11 @@ const EXTRUDED_VERTEX: VertexBuffer<'static> = VertexBuffer {
 };
 
 /// What stands on the ground: the scene depth, written, and the surface bit
-/// raised where it lands, so nothing lying on the ground paints over it.
+/// raised where it lands, so nothing lying on the ground paints over it, or
+/// the flat surface bit, as the draw's reference says. Both are written, so
+/// the nearest surface of a pixel is the one that marks it.
 pub(crate) const STANDING_DEPTH: DepthTest = DepthTest { compare: vk::CompareOp::LESS_OR_EQUAL, writes: true, bias: 0 };
-pub(crate) const STANDING_STENCIL: StencilTest = StencilTest { compare: vk::CompareOp::ALWAYS, pass: vk::StencilOp::REPLACE, read_mask: 0, write_mask: super::pipelines::stencil::SURFACE_MASK_BIT };
+pub(crate) const STANDING_STENCIL: StencilTest = StencilTest { compare: vk::CompareOp::ALWAYS, pass: vk::StencilOp::REPLACE, read_mask: 0, write_mask: super::pipelines::stencil::COVERED_MASK };
 
 /// The override constants of the buildings' variant, lifted onto the relief with `relief`.
 fn extruded_constants(relief: bool) -> [(&'static str, f64); 1] {

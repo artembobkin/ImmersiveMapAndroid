@@ -673,7 +673,7 @@ impl LayersSubsystem {
                     cull: Cull::Clockwise,
                     // Never against the ground's depth, or against it, so the ground nearer the camera hides the layer. Never written.
                     depth: DepthTest { compare: if behind_terrain { vk::CompareOp::LESS } else { vk::CompareOp::ALWAYS }, writes: false, bias: 0 },
-                    // Not where a building or a tree stands: the reference is zero.
+                    // Not where a building or a tree stands: the reference is zero. A building lying flat raises another bit, which is not tested: it is ground to a layer.
                     stencil: Some(StencilTest { compare: vk::CompareOp::EQUAL, pass: vk::StencilOp::KEEP, read_mask: stencil::SURFACE_MASK_BIT, write_mask: 0 }),
                     color: Color::Blended(Blend::OVER),
                     subpass: Subpass::World,

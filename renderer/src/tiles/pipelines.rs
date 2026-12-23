@@ -82,9 +82,15 @@ pub mod stencil {
     pub fn reference(source_zoom: i32) -> u32 {
         source_zoom.clamp(0, 16) as u32 + 1
     }
-    pub const PRIORITY_MASK: u32 = 0x3f;
+    pub const PRIORITY_MASK: u32 = 0x1f;
+    /// The buildings lying flat raise it in place of the surface mask bit:
+    /// the tiles' ground and roads do not paint over them, the layers of
+    /// the app's data do.
+    pub const FLAT_SURFACE_BIT: u32 = 0x20;
     /// The standing surfaces raise it as they draw: nothing lying on the ground paints over them.
     pub const SURFACE_MASK_BIT: u32 = 0x80;
+    /// Both bits, what a tile's ground and roads keep off: a building, whether it stands or lies flat.
+    pub const COVERED_MASK: u32 = SURFACE_MASK_BIT | FLAT_SURFACE_BIT;
 }
 
 /// The globe's tile classes (`SphereTileClass`).
@@ -188,7 +194,7 @@ impl FlatTileClass {
 
     /// The marks it keeps to: its source's, and what stands on the ground but for the opaque fills, which lie under it.
     pub(super) fn stencil(self) -> StencilTest {
-        let read_mask = if self == FlatTileClass::OpaqueFills { stencil::PRIORITY_MASK } else { stencil::PRIORITY_MASK | stencil::SURFACE_MASK_BIT };
+        let read_mask = if self == FlatTileClass::OpaqueFills { stencil::PRIORITY_MASK } else { stencil::PRIORITY_MASK | stencil::COVERED_MASK };
         StencilTest { compare: vk::CompareOp::EQUAL, pass: vk::StencilOp::KEEP, read_mask, write_mask: 0 }
     }
 }

@@ -355,8 +355,8 @@ impl HorizonSubsystem {
             name: "horizon ground",
             constants: &[("kHorizonGroundSide", 1.0)],
             depth: DepthTest { compare: vk::CompareOp::GREATER, writes: false, bias: 0 },
-            // Only painted ground: the stencil's surface bit unset.
-            stencil: Some(StencilTest { compare: vk::CompareOp::EQUAL, pass: vk::StencilOp::KEEP, read_mask: stencil::SURFACE_MASK_BIT, write_mask: 0 }),
+            // Only painted ground: no building's bit set, standing or lying flat.
+            stencil: Some(StencilTest { compare: vk::CompareOp::EQUAL, pass: vk::StencilOp::KEEP, read_mask: stencil::COVERED_MASK, write_mask: 0 }),
             ..sky
         };
         let (sky, ground) = (Pipeline::new(device, pass, &sky)?, Pipeline::new(device, pass, &ground)?);
