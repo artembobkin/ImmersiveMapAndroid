@@ -1083,8 +1083,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 val words = engine.visibleCredits()
                 main.post { onCredits?.invoke(words) }
             }
-            if (forcesFrames || animating) {
-                // A moving camera is drawn at every refresh of the screen.
+            if (forcesFrames || animating || touchDown) {
+                // A moving camera is drawn at every refresh of the screen, and so is the map under a finger.
                 requestFrame()
             } else if (engine.isFading()) {
                 // The labels' fades with the camera at rest are drawn at their own rate: fewer frames, less power.
@@ -1791,6 +1791,14 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Whether the touch under way stopped a glide: lifted in place it is no tap. The render thread's. */
     private var touchStoppedGlide = false
 
+    /**
+     * Whether a finger lies on the map. The frames come while it does, so the loop is already
+     * running at the screen's rate when a gesture moves the camera: a loop woken by the gesture
+     * itself shows the first frames of the movement late.
+     */
+    @Volatile
+    private var touchDown = false
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         // A touch takes the camera from its animation, where it is.
@@ -1805,6 +1813,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             velocity?.recycle()
             velocity = VelocityTracker.obtain()
             secondFingerSinceDown = false
+            touchDown = true
+            requestFrame()
         }
         if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) secondFingerSinceDown = true
         velocity?.addMovement(event)
@@ -1814,6 +1824,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         drag.onTouchEvent(event)
         turn(event)
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            touchDown = false
             endDrag(event.actionMasked == MotionEvent.ACTION_UP)
         }
         return true

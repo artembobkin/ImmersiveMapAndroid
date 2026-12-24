@@ -1651,7 +1651,7 @@ mod tests {
         assert_eq!(models.source, Some(Location::Addresses("https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile".to_owned())));
         assert!(models.request_headers.is_empty());
         assert_eq!((models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (134_217_728, 536_870_912));
-        assert_eq!((models.minimum_zoom, models.distance_zoom_drop), (13.0, 1.0));
+        assert_eq!((models.minimum_zoom, models.distance_zoom_drop), (13.0, 2.0));
         assert_eq!([13.0, 14.0, 17.0].map(|zoom| models.depth_bias_at(zoom)), [0.0; 3]);
         assert_eq!(MapSettings::night("en").model_archive, models);
     }
