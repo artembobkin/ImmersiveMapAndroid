@@ -10,7 +10,6 @@
 //! - `Fills`: the translucent fills, blended, tested only.
 //! - `Lines`: the ground's ribbons and the bridge overlay, blended, tested only, with the line fields.
 //! - `RoadOpaque` / `RoadBlended`: the road ribbons, the rank written under a strict test.
-//! - `RoadEdgeLines`: the roads' one-pixel edge lines, line primitives.
 //!
 //! The globe's classes (`tile-sphere-pipeline.ts`): one shader
 //! (tile-sphere.wgsl), each class on the resting sphere and through the
@@ -28,9 +27,7 @@
 //! vertex raised by the terrain bound at group 3, and the placement
 //! prepass on the raised grid (placement-relief.wgsl). Over the relief what
 //! lies on the ground keeps over it by a depth bias that scales with the
-//! slope, but for the opaque fills, which write the ground's depth, and the
-//! roads' edge lines, which are pulled toward the eye in the vertex stage
-//! instead (`kTileReliefLineDepthPull`).
+//! slope, but for the opaque fills, which write the ground's depth.
 
 use std::sync::Arc;
 
@@ -66,9 +63,6 @@ pub const OVERVIEW_FADE_BYTES: u64 = 64;
 pub const GROUND_FOG_BYTES: u64 = 80;
 pub const SHADOW_BYTES: u64 = 288;
 pub const GROUND_RELIEF_BYTES: u64 = 144;
-/// How far the relief's road edge lines are pulled toward the eye in place
-/// of a depth bias, a share of the clip w (`kTileReliefLineDepthPull`).
-pub const TILE_RELIEF_LINE_DEPTH_PULL: f64 = 2e-6;
 pub const TILE_DRAW_BYTES: u64 = 80;
 /// One colour of the frame's palette, a `vec4f`.
 pub const PALETTE_COLOR_BYTES: u64 = 16;
@@ -137,14 +131,13 @@ pub enum FlatTileClass {
     Lines,
     RoadOpaque,
     RoadBlended,
-    RoadEdgeLines,
 }
 
 impl FlatTileClass {
-    pub const ALL: [FlatTileClass; 6] = [FlatTileClass::OpaqueFills, FlatTileClass::Fills, FlatTileClass::Lines, FlatTileClass::RoadOpaque, FlatTileClass::RoadBlended, FlatTileClass::RoadEdgeLines];
+    pub const ALL: [FlatTileClass; 5] = [FlatTileClass::OpaqueFills, FlatTileClass::Fills, FlatTileClass::Lines, FlatTileClass::RoadOpaque, FlatTileClass::RoadBlended];
 
     fn is_road(self) -> bool {
-        matches!(self, FlatTileClass::RoadOpaque | FlatTileClass::RoadBlended | FlatTileClass::RoadEdgeLines)
+        matches!(self, FlatTileClass::RoadOpaque | FlatTileClass::RoadBlended)
     }
 
     fn is_blended(self) -> bool {
@@ -152,14 +145,13 @@ impl FlatTileClass {
     }
 
     /// The override constants of the class's variant (`kTile*`), on the relief with `relief`.
-    fn constants(self, relief: bool) -> [(&'static str, f64); 5] {
+    fn constants(self, relief: bool) -> [(&'static str, f64); 4] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             ("kTileLineFields", flag(!matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::Fills))),
             ("kTileRoadRibbons", flag(self.is_road())),
-            ("kTileRoadBlended", flag(matches!(self, FlatTileClass::RoadBlended | FlatTileClass::RoadEdgeLines))),
+            ("kTileRoadBlended", flag(self == FlatTileClass::RoadBlended)),
             ("kTileGroundRelief", flag(relief)),
-            ("kTileReliefLineDepthPull", if relief && self == FlatTileClass::RoadEdgeLines { TILE_RELIEF_LINE_DEPTH_PULL } else { 0.0 }),
         ]
     }
 
@@ -169,7 +161,7 @@ impl FlatTileClass {
     /// (the Swift `setDepthBias(-1, slopeScale: -1)`).
     pub(super) fn depth(self, relief: bool) -> DepthTest {
         let compare = if self == FlatTileClass::OpaqueFills { vk::CompareOp::LESS_OR_EQUAL } else { vk::CompareOp::LESS };
-        let biased = relief && !matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::RoadEdgeLines);
+        let biased = relief && self != FlatTileClass::OpaqueFills;
         DepthTest { compare, writes: matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::RoadOpaque | FlatTileClass::RoadBlended), bias: if biased { -1 } else { 0 } }
     }
 
@@ -183,8 +175,8 @@ impl FlatTileClass {
             fragment: if self.is_road() { "tileRoadFragment" } else { "tileFragment" },
             groups,
             buffers,
-            topology: if self == FlatTileClass::RoadEdgeLines { vk::PrimitiveTopology::LINE_LIST } else { vk::PrimitiveTopology::TRIANGLE_LIST },
-            cull: if self == FlatTileClass::RoadEdgeLines { Cull::None } else { Cull::Clockwise },
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            cull: Cull::Clockwise,
             depth: self.depth(relief),
             stencil: Some(self.stencil()),
             color: if self.is_blended() { Color::Blended(Blend::OVER) } else { Color::Replaced },

@@ -1064,19 +1064,25 @@ class ImmersiveMapSettings private constructor(
         "scene.shadows.tint" to tint?.json,
     )
 
-    /** The trees of the woods and the parks. */
+    /**
+     * The trees of the woods and the parks. A tree lower on screen than
+     * [spriteScreenHeight] of the view's height is drawn as a picture of its
+     * model, and 0 draws every tree as its model.
+     */
     fun trees(
         isEnabled: Boolean? = null,
         minimumZoom: Double? = null,
         fullDensityZoom: Double? = null,
         nearDetailZoom: Double? = null,
         maximumPerTile: Int? = null,
+        spriteScreenHeight: Double? = null,
     ) = changed(
         "scene.trees.isEnabled" to isEnabled?.json(),
         "scene.trees.minimumZoom" to minimumZoom?.json(),
         "scene.trees.fullDensityZoom" to fullDensityZoom?.json(),
         "scene.trees.nearDetailZoom" to nearDetailZoom?.json(),
         "scene.trees.maximumPerTile" to maximumPerTile?.coerceAtLeast(0)?.json(),
+        "scene.trees.spriteScreenHeight" to spriteScreenHeight?.coerceIn(0.0, 1.0)?.json(),
     )
 
     /**

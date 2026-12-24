@@ -24,9 +24,18 @@
 //! so a tile's trees under the roofs drawn over it are left out of the
 //! frame (`TreeClearance`).
 //!
-//! A tree's shadow is its model laid flat on the ground along the sun's
-//! rays, drawn into the ground's shadow mask after what the light's windows
-//! leave there, and only while the frame has shadows (`tree_shadow_pipeline`).
+//! A tree far from the camera draws as a quad with a picture of its model
+//! (`tree_sprite_pipeline`): a tree is its model while it stands at least
+//! `TreeSettings::sprite_screen_height` of the view's height on screen
+//! (`TreeDetail`), and a picture below it. The pictures are the core's
+//! (`map_frame::tree_pictures`), drawn the first time a kind stands in a
+//! frame (`TreeKindPictures`).
+//!
+//! A tree's shadow is a quad with the silhouette of its kind laid on the
+//! ground along the sun's rays, drawn into the ground's shadow mask after
+//! what the light's windows leave there, and only while the frame has
+//! shadows (`tree_shadow_pipeline`). The silhouette is drawn again when the
+//! sun moves.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -35,6 +44,8 @@ use ash::vk;
 use map_frame::buildings::roofs::{BuildingRoofCoverage, Source};
 use map_frame::buildings::trees::trees_off_buildings;
 use map_frame::planner::T;
+use map_frame::tree_detail::{self, TreeSide};
+use map_frame::tree_pictures::{self, TreeModelPictures, TreeShadowShape};
 use map_frame::trees::{TreeShare, TreeZones};
 pub use map_style::style::TreeKind;
 use map_style::style::TreePalette;
@@ -45,7 +56,8 @@ use super::loader::TileKey;
 use crate::vulkan::passes::{FramePass, Subpass};
 use crate::vulkan::pipeline::{Color, Cull, DepthTest, VertexBuffer};
 use crate::vulkan::shader::Shader;
-use crate::vulkan::{Buffer, Device, GroupLayout, Pipeline, PipelineDescription, VulkanError};
+use crate::vulkan::image::LevelTexels;
+use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, Pipeline, PipelineDescription, Resource, Sampler, VulkanError};
 
 /// The arena's 16-byte tree instance (`tile_parse::trees::TreeInstance`).
 pub const TREE_INSTANCE_STRIDE: u64 = 16;
@@ -54,6 +66,9 @@ pub const TREE_TILE_SLOT_BYTES: u64 = 256;
 /// A draw's uniform (trees.wgsl `TreeTile`): a matrix, the height scale and
 /// the share, and three colours.
 pub const TREE_TILE_BYTES: u64 = 128;
+/// A kind's uniform (trees.wgsl `TreeKind`): the pictures' shape, their
+/// views, and the shadow's axis and extent.
+pub const TREE_KIND_BYTES: u64 = 64;
 
 /// What the trees are drawn with, as the host ships it (`map_assets`): the
 /// model of each kind of tree, and the table of where each grows. A kind
@@ -258,14 +273,99 @@ pub fn tree_tile_bytes(ground: TreeGround, share: TreeShare, contents: &TreeMode
 pub struct TreeModelMesh {
     pub contents: TreeModelContents,
     pub buffer: Buffer,
+    /// The model's near level as the pictures are drawn from it, `None` for one that does not read.
+    pictured: Option<TreeModelPictures>,
+    /// The kind's pictures, made the first time it stands in a frame.
+    pictures: Option<TreeKindPictures>,
 }
 
 impl TreeModelMesh {
     pub fn new(device: &Arc<Device>, bytes: &[u8]) -> Result<TreeModelMesh, String> {
         let contents = TreeModelContents::read(bytes)?;
         let buffer = Buffer::with_contents(device, "tree model", vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER, bytes).map_err(|error| error.to_string())?;
-        Ok(TreeModelMesh { contents, buffer })
+        let near = contents.level(0);
+        let pictured = TreeModelPictures::new(bytes, near.vertex_offset, near.vertex_count, near.index_offset, near.index_count, contents.radius_metres, contents.height_metres);
+        Ok(TreeModelMesh { contents, buffer, pictured, pictures: None })
     }
+
+    /// The group a frame draws the kind's sprites and shadows with, `None`
+    /// while its pictures are not on the GPU yet (`TreeKindPictures::prepare`).
+    pub fn pictures(&self) -> Option<&Group> {
+        self.pictures.as_ref()?.group()
+    }
+}
+
+/// Where each level of each layer lies in a texture of the core's (`tree_pictures`).
+fn level_texels(width: u32, height: u32, layers: u32, channels: usize) -> Vec<LevelTexels> {
+    let mut levels = Vec::new();
+    let mut offset = 0;
+    for level in 0..tree_pictures::mip_level_count(width, height) {
+        let size = [(width >> level).max(1), (height >> level).max(1)];
+        for layer in 0..layers {
+            levels.push(LevelTexels { level, layer, offset, size });
+            offset += u64::from(size[0]) * u64::from(size[1]) * channels as u64;
+        }
+    }
+    levels
+}
+
+/// A kind's shadow on the GPU: the silhouette under a sun, and the group that reads it.
+struct KindShadow {
+    shape: TreeShadowShape,
+    group: Group,
+    /// The frame it was made in: the next one draws with it.
+    made_at: u64,
+}
+
+/// The pictures of one kind of tree on the GPU (trees.wgsl group 2): the
+/// sprite's views, made once, and the shadow's silhouette, made again when
+/// the sun moves. An image is drawn with from the frame after the one it
+/// was made in, so the shadow in use is the last one that is ready.
+pub struct TreeKindPictures {
+    normals: Image,
+    shading: Image,
+    shadow: Option<KindShadow>,
+    next_shadow: Option<KindShadow>,
+}
+
+impl TreeKindPictures {
+    fn new(device: &Arc<Device>, model: &TreeModelPictures) -> Result<TreeKindPictures, VulkanError> {
+        let pictures = model.sprite_pictures();
+        let (side, layers) = (tree_pictures::SIDE, tree_pictures::LAYER_COUNT);
+        let normals = Image::sampled_levels(device, "tree normals", vk::Format::R8G8B8A8_UNORM, (side, side), Some(layers), &pictures.normals, &level_texels(side, side, layers, tree_pictures::NORMALS_CHANNELS))?;
+        let shading = Image::sampled_levels(device, "tree shading", vk::Format::R8G8_UNORM, (side, side), Some(layers), &pictures.shading, &level_texels(side, side, layers, tree_pictures::SHADING_CHANNELS))?;
+        Ok(TreeKindPictures { normals, shading, shadow: None, next_shadow: None })
+    }
+
+    fn group(&self) -> Option<&Group> {
+        self.shadow.as_ref().map(|shadow| &shadow.group)
+    }
+
+    /// Takes up the shadow made in an earlier frame, and makes the one of
+    /// `light` where neither is of it.
+    fn prepare(&mut self, device: &Arc<Device>, model: &TreeModelPictures, layout: &GroupLayout, sampler: &Sampler, light: [f32; 3], frame_number: u64) -> Result<(), VulkanError> {
+        if self.next_shadow.as_ref().is_some_and(|next| frame_number > next.made_at) {
+            self.shadow = self.next_shadow.take();
+        }
+        let shape = model.shadow_shape(light);
+        if self.shadow.as_ref().is_some_and(|shadow| shadow.shape == shape) || self.next_shadow.as_ref().is_some_and(|next| next.shape == shape) {
+            return Ok(());
+        }
+        let (width, height) = (tree_pictures::SHADOW_WIDTH, tree_pictures::SHADOW_HEIGHT);
+        let picture = Image::sampled_levels(device, "tree shadow", vk::Format::R8_UNORM, (width, height), None, &model.shadow_picture(&shape), &level_texels(width, height, 1, tree_pictures::SHADOW_CHANNELS))?;
+        let uniform: [u8; TREE_KIND_BYTES as usize] = floats(model.uniform_floats(&shape));
+        let uniform = Buffer::with_contents(device, "tree kind", vk::BufferUsageFlags::UNIFORM_BUFFER, &uniform)?;
+        let group = Group::new(layout, "tree kind", &[Resource::Buffer(&uniform), Resource::Image(&self.normals), Resource::Image(&self.shading), Resource::Image(&picture), Resource::Sampler(sampler)])?;
+        self.next_shadow = Some(KindShadow { shape, group, made_at: frame_number });
+        Ok(())
+    }
+}
+
+/// The layout of a kind's pictures (trees.wgsl group 2): the kind's
+/// uniform, the sprite's normals and shading, the shadow's silhouette and
+/// their sampler.
+pub fn tree_kind_layout(device: &Arc<Device>) -> Result<GroupLayout, VulkanError> {
+    GroupLayout::new(device, "tree kind", &[Binding::Uniform, Binding::Image, Binding::Image, Binding::Image, Binding::Sampler])
 }
 
 /// The kinds' models on the GPU and where each kind grows.
@@ -298,6 +398,29 @@ impl TreeModels {
 
     pub fn mesh(&self, kind: TreeKind) -> Option<&TreeModelMesh> {
         self.meshes[kind as usize].as_ref()
+    }
+
+    /// Makes the pictures of `kind` where it has none, and its shadow under
+    /// `light`. A kind whose pictures fail keeps its models and lays no
+    /// shadow, and says so once.
+    pub fn prepare_pictures(&mut self, device: &Arc<Device>, kind: TreeKind, layout: &GroupLayout, sampler: &Sampler, light: [f32; 3], frame_number: u64) {
+        let Some(mesh) = self.meshes[kind as usize].as_mut() else { return };
+        let Some(model) = mesh.pictured.as_ref() else { return };
+        if mesh.pictures.is_none() {
+            match TreeKindPictures::new(device, model) {
+                Ok(pictures) => mesh.pictures = Some(pictures),
+                Err(error) => {
+                    log::warn!("the {kind:?} trees draw as models alone: {error}");
+                    mesh.pictured = None;
+                    return;
+                }
+            }
+        }
+        if let Some(pictures) = mesh.pictures.as_mut()
+            && let Err(error) = pictures.prepare(device, model, layout, sampler, light, frame_number)
+        {
+            log::warn!("the {kind:?} trees keep the shadow they had: {error}");
+        }
     }
 
     /// The kinds a tile's trees are of that have a model, with the share of the trees each takes.
@@ -367,6 +490,113 @@ impl TreeClearance {
     }
 }
 
+/// A tile's trees as a frame draws them by their detail: the buffer its
+/// instances are read from, and the runs of them drawn as models and as
+/// sprites. Half-open, in trees.
+#[derive(Clone)]
+pub struct TreeRuns {
+    pub buffer: Buffer,
+    pub byte_offset: u64,
+    pub models: Vec<(u32, u32)>,
+    pub sprites: Vec<(u32, u32)>,
+}
+
+/// What a tile's split was made of.
+#[derive(Clone, PartialEq)]
+struct SplitKey {
+    ranges: Vec<(u32, u32)>,
+    eye: [u32; 3],
+    ratio: u32,
+}
+
+struct Split {
+    /// The buffer the heights and the split were read from.
+    source: (vk::Buffer, u64, u32),
+    heights: (f32, f32),
+    key: Option<SplitKey>,
+    /// The near trees, then the far ones.
+    bytes: Vec<u8>,
+    near: u32,
+    /// The frames' copies of `bytes`, written in every frame that draws from them.
+    copy: Option<Buffer>,
+    is_drawn: bool,
+}
+
+/// Which of each drawn tile's trees are models and which are sprites (the
+/// Swift `TreeDetailSplit`, on `map_frame::tree_detail`): a tile whose
+/// trees all fall on one side draws from its own instances, any other from
+/// a copy with the near ones first, split again only when the eye has
+/// moved a step or the trees it draws have changed. A tile is told from
+/// another of its key by its place among the tiles that landed, and a copy
+/// of the world from another by its wrap.
+#[derive(Default)]
+pub struct TreeDetail {
+    splits: HashMap<(TileKey, u64, i32), Split>,
+}
+
+impl TreeDetail {
+    /// Before a frame's tiles: no split is drawn from yet.
+    pub fn begin(&mut self) {
+        for split in self.splits.values_mut() {
+            split.is_drawn = false;
+        }
+    }
+
+    /// The runs of `ranges` of `standing` by their detail, the eye in the tile's own units.
+    pub fn runs(&mut self, device: &Arc<Device>, key: (TileKey, u64, i32), standing: &StandingTrees, ranges: &[(u32, u32)], eye: [f32; 3], ratio: f32) -> TreeRuns {
+        let whole = |models: bool| TreeRuns { buffer: standing.buffer.clone(), byte_offset: standing.byte_offset, models: if models { ranges.to_vec() } else { Vec::new() }, sprites: if models { Vec::new() } else { ranges.to_vec() } };
+        if !(ratio > 0.0 && ratio.is_finite()) {
+            return whole(true);
+        }
+        let source = (standing.buffer.raw(), standing.byte_offset, standing.count);
+        let instances = || standing.buffer.bytes(standing.byte_offset, u64::from(standing.count) * TREE_INSTANCE_STRIDE);
+        let split = self.splits.entry(key).or_insert_with(|| Split { source, heights: tree_detail::heights(&instances()), key: None, bytes: Vec::new(), near: 0, copy: None, is_drawn: false });
+        if split.source != source {
+            split.source = source;
+            split.heights = tree_detail::heights(&instances());
+            split.key = None;
+        }
+        let eye = tree_detail::stepped_eye(eye);
+        match tree_detail::side(split.heights, eye, ratio) {
+            TreeSide::Near => return whole(true),
+            TreeSide::Far => return whole(false),
+            TreeSide::Both => {}
+        }
+        let split_key = SplitKey { ranges: ranges.to_vec(), eye: eye.map(f32::to_bits), ratio: ratio.to_bits() };
+        if split.key.as_ref() != Some(&split_key) {
+            (split.bytes, split.near) = tree_detail::split(&instances(), ranges, eye, ratio);
+            split.key = Some(split_key);
+        }
+        if split.copy.as_ref().is_none_or(|copy| copy.size() < split.bytes.len() as u64) {
+            match Buffer::per_frame(device, "trees by detail", vk::BufferUsageFlags::VERTEX_BUFFER, (split.bytes.len() as u64).next_power_of_two()) {
+                Ok(copy) => split.copy = Some(copy),
+                Err(error) => {
+                    log::warn!("the trees of {:?} all draw as models: {error}", key.0);
+                    return whole(true);
+                }
+            }
+        }
+        let Some(copy) = split.copy.clone() else { return whole(true) };
+        split.is_drawn = true;
+        let total = (split.bytes.len() as u64 / TREE_INSTANCE_STRIDE) as u32;
+        TreeRuns { buffer: copy, byte_offset: 0, models: if split.near > 0 { vec![(0, split.near)] } else { Vec::new() }, sprites: if split.near < total { vec![(split.near, total)] } else { Vec::new() } }
+    }
+
+    /// The splits this frame draws from, into the frame's copies.
+    pub fn write(&self, frame: &Frame) {
+        for split in self.splits.values().filter(|split| split.is_drawn) {
+            if let Some(copy) = &split.copy {
+                frame.write(copy, 0, &split.bytes);
+            }
+        }
+    }
+
+    /// Lets go of the splits of the tiles that are gone.
+    pub fn retain(&mut self, is_live: impl Fn(TileKey, u64) -> bool) {
+        self.splits.retain(|&(tile, landed, _), _| is_live(tile, landed));
+    }
+}
+
 /// The model's vertex, then the tile's tree instance.
 const VERTEX_BUFFERS: [VertexBuffer<'static>; 2] = [
     VertexBuffer { stride: TreeModelContents::VERTEX_STRIDE as u32, is_per_instance: false, attributes: &[(0, vk::Format::R32G32B32_SFLOAT, 0), (1, vk::Format::R8G8B8A8_SNORM, 12), (2, vk::Format::R8G8B8A8_UNORM, 16)] },
@@ -400,12 +630,42 @@ pub fn tree_pipeline(device: &Arc<Device>, pass: &FramePass, standing_frame: &Gr
     )
 }
 
-/// The trees' shadows, into the ground's shadow mask (`mask_pass`): the
-/// model itself laid flat along the sun's rays (`treeShadowVertex`), over
-/// the buffers the trees draw from. The darker of two shadows stays where
-/// they cross, so nothing darkens twice. A tree is no caster of the light's
-/// windows.
-pub fn tree_shadow_pipeline(device: &Arc<Device>, mask_pass: &FramePass, standing_frame: &GroupLayout, tile: &GroupLayout) -> Result<Pipeline, VulkanError> {
+/// A quad's draw: the tile's tree instances alone, four vertices a tree.
+const QUAD_BUFFERS: [VertexBuffer<'static>; 1] = [VertexBuffer { stride: TREE_INSTANCE_STRIDE as u32, is_per_instance: true, attributes: &[(3, vk::Format::R32G32_SFLOAT, 0), (4, vk::Format::R32_SFLOAT, 8), (5, vk::Format::R32_UINT, 12)] }];
+
+/// The far trees' pipeline: a quad a tree with the picture of its kind
+/// (`treeSpriteVertex`), over the groups the models read and the kind's
+/// pictures (`kind`), under the models' depth and stencil.
+pub fn tree_sprite_pipeline(device: &Arc<Device>, pass: &FramePass, standing_frame: &GroupLayout, tile: &GroupLayout, kind: &GroupLayout) -> Result<Pipeline, VulkanError> {
+    let shader = Shader::new("trees", &map_shaders::module("tile/shaders/trees.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
+    Pipeline::new(
+        device,
+        pass,
+        &PipelineDescription {
+            name: "tree sprites",
+            shader: &shader,
+            constants: &[],
+            vertex: "treeSpriteVertex",
+            fragment: "treeSpriteFragment",
+            groups: &[standing_frame, tile, kind],
+            buffers: &QUAD_BUFFERS,
+            topology: vk::PrimitiveTopology::TRIANGLE_STRIP,
+            // A quad faces the camera whichever way it is wound.
+            cull: Cull::None,
+            depth: STANDING_DEPTH,
+            stencil: Some(STANDING_STENCIL),
+            color: Color::Replaced,
+            subpass: Subpass::World,
+        },
+    )
+}
+
+/// The trees' shadows, into the ground's shadow mask (`mask_pass`): a quad
+/// a tree with the silhouette of its kind laid along the sun's rays
+/// (`treeShadowVertex`), over the tile's instances. The darker of two
+/// shadows stays where they cross, so nothing darkens twice. A tree is no
+/// caster of the light's windows.
+pub fn tree_shadow_pipeline(device: &Arc<Device>, mask_pass: &FramePass, standing_frame: &GroupLayout, tile: &GroupLayout, kind: &GroupLayout) -> Result<Pipeline, VulkanError> {
     let shader = Shader::new("trees", &map_shaders::module("tile/shaders/trees.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
     Pipeline::new(
         device,
@@ -416,9 +676,9 @@ pub fn tree_shadow_pipeline(device: &Arc<Device>, mask_pass: &FramePass, standin
             constants: &[],
             vertex: "treeShadowVertex",
             fragment: "treeShadowFragment",
-            groups: &[standing_frame, tile],
-            buffers: &VERTEX_BUFFERS,
-            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            groups: &[standing_frame, tile, kind],
+            buffers: &QUAD_BUFFERS,
+            topology: vk::PrimitiveTopology::TRIANGLE_STRIP,
             cull: Cull::None,
             // The pass has no depth.
             depth: DepthTest { compare: vk::CompareOp::ALWAYS, writes: false, bias: 0 },
@@ -514,6 +774,7 @@ mod tests {
         let module = naga::front::wgsl::parse_str(&source).expect("parses");
         let size = |name: &str| module.types.iter().find(|(_, ty)| ty.name.as_deref() == Some(name)).map(|(_, ty)| ty.inner.size(module.to_ctx()) as u64);
         assert_eq!(size("TreeTile"), Some(TREE_TILE_BYTES));
+        assert_eq!(size("TreeKind"), Some(TREE_KIND_BYTES));
         assert_eq!(size("TreeFrame"), Some(super::super::buildings::TREE_FRAME_BYTES));
     }
 

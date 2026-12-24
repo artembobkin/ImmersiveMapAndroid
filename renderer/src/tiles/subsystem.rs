@@ -16,7 +16,7 @@
 //!   zoom, coarse first, so the ground paints each slot from one source;
 //! - ground: every source's opaque fills, then the translucent fills;
 //! - roads: the ground's ribbons, the road buckets nearest band first
-//!   (opaque, then blended), the roads' edge lines, the bridge overlay.
+//!   (opaque, then blended), the bridge overlay.
 //!
 //! A change of style (`set_style`) keeps the map drawn, as the web's
 //! `rebuildTiles` does since `7efe78c`: the tiles on screen stay as stale
@@ -80,7 +80,7 @@ use super::building_tiles::{BuildingTile, BuildingTileMaker, BuildingTiles};
 use super::buildings::{self, BuildingLayouts, ExtrusionRise, FrameRoofs, SharedRoofs, SharedStanding, StandingBuildings};
 use super::hidden_buildings::{HiddenBuildingIndexBuffers, HiddenIndices};
 use super::tree_coverage::{self, TreeSource};
-use super::trees::{self, TreeClearance, TreeGround, TreeModels};
+use super::trees::{self, TreeClearance, TreeDetail, TreeGround, TreeModels};
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use map_style::style::{TreeKind, TreePalette};
 use super::pipelines::SphereTileClass;
@@ -130,9 +130,6 @@ mod depth_rank {
         layers.sort_by_key(|layer| std::cmp::Reverse(layer.2));
         layers
     }
-
-    /// The share of a road's alpha its edge lines draw with.
-    pub const ROAD_EDGE_LINE_ALPHA: f32 = 0.5;
 }
 
 /// The GPU bytes the resident tiles may hold before the least recently drawn go.
@@ -444,7 +441,9 @@ struct TreeDraw {
     slot: u32,
     buffer: Buffer,
     byte_offset: u64,
-    ranges: Vec<(u32, u32)>,
+    /// The runs drawn as the kind's model, and those drawn as its picture.
+    models: Vec<(u32, u32)>,
+    sprites: Vec<(u32, u32)>,
     stencil: u32,
 }
 
@@ -608,8 +607,14 @@ pub struct FlatTilesSubsystem {
     /// draws' uniform slots, their settings, the sun they are lit by and
     /// their own rise.
     tree_pipeline: Pipeline,
+    tree_sprite_pipeline: Pipeline,
     tree_shadow_pipeline: Pipeline,
     tree_tile_layout: GroupLayout,
+    /// The kinds' pictures: their layout and the sampler they are read with.
+    tree_kind_layout: GroupLayout,
+    tree_sampler: Sampler,
+    /// Which of each tile's trees are models and which are pictures.
+    tree_detail: TreeDetail,
     tree_models: TreeModels,
     tree_frame_buffer: Buffer,
     tree_tiles: Buffer,
@@ -878,16 +883,18 @@ impl FlatTilesSubsystem {
     /// the buildings of the tiles the settings name over them.
     pub fn new(device: &Arc<Device>, pass: &FramePass, shadows: &ShadowTargets, layouts: FlatTilesLayouts, loader: TileLoader, host: &TileSettings, settings: &crate::settings::MapSettings) -> Result<FlatTilesSubsystem, VulkanError> {
         let tree_tile_layout = GroupLayout::new(device, "tree tile", &[Binding::MovingUniform])?;
+        let tree_kind_layout = trees::tree_kind_layout(device)?;
         // Beside the tiles' own, as the engine makes its parts.
-        let (pipelines, building_pipeline, tree_pipeline, caster_pipeline, tree_shadow_pipeline) = std::thread::scope(|scope| {
-            let tree_shadow = scope.spawn(|| trees::tree_shadow_pipeline(device, shadows.mask_pass(), &layouts.buildings.standing_frame, &tree_tile_layout));
+        let (pipelines, building_pipeline, tree_pipeline, caster_pipeline, tree_shadow_pipeline, tree_sprite_pipeline) = std::thread::scope(|scope| {
+            let tree_shadow = scope.spawn(|| trees::tree_shadow_pipeline(device, shadows.mask_pass(), &layouts.buildings.standing_frame, &tree_tile_layout, &tree_kind_layout));
+            let tree_sprite = scope.spawn(|| trees::tree_sprite_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout, &tree_kind_layout));
             let building = scope.spawn(|| buildings::building_pipeline(device, pass, &layouts.buildings, &layouts.tiles.draws, false));
             let caster = scope.spawn(|| buildings::caster_pipeline(device, shadows.caster_pass(), &layouts.buildings, &layouts.tiles.draws, false));
             let tree = scope.spawn(|| trees::tree_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout));
             let tiles = FlatTilePipelines::new(device, pass, layouts.tiles.clone());
-            (tiles, building.join().expect("the buildings' pipeline"), tree.join().expect("the trees' pipeline"), caster.join().expect("the casters' pipeline"), tree_shadow.join().expect("the trees' shadows' pipeline"))
+            (tiles, building.join().expect("the buildings' pipeline"), tree.join().expect("the trees' pipeline"), caster.join().expect("the casters' pipeline"), tree_shadow.join().expect("the trees' shadows' pipeline"), tree_sprite.join().expect("the trees' sprites' pipeline"))
         });
-        let (pipelines, building_pipeline, tree_pipeline, caster_pipeline, tree_shadow_pipeline) = (pipelines?, building_pipeline?, tree_pipeline?, caster_pipeline?, tree_shadow_pipeline?);
+        let (pipelines, building_pipeline, tree_pipeline, caster_pipeline, tree_shadow_pipeline, tree_sprite_pipeline) = (pipelines?, building_pipeline?, tree_pipeline?, caster_pipeline?, tree_shadow_pipeline?, tree_sprite_pipeline?);
         let raster = RasterPipelines::new(device, pass, &pipelines.layouts, &settings.rasterization)?;
         let camera_buffer = frame_uniform(device, "tile camera", pipelines::CAMERA_BYTES)?;
         let overview_fade_buffer = frame_uniform(device, "tile overview fade", pipelines::OVERVIEW_FADE_BYTES)?;
@@ -998,8 +1005,13 @@ impl FlatTilesSubsystem {
             rise: ExtrusionRise::new(),
             building_draws: Vec::new(),
             tree_pipeline,
+            tree_sprite_pipeline,
             tree_shadow_pipeline,
             tree_tile_layout,
+            tree_kind_layout,
+            // A picture shrinks through its levels as its tree goes away.
+            tree_sampler: Sampler::of_levels(device, 1)?,
+            tree_detail: TreeDetail::default(),
             tree_models,
             tree_frame_buffer,
             tree_tiles,
@@ -1373,7 +1385,7 @@ impl FlatTilesSubsystem {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_layer(&mut self, context: &FrameContext, source: &Source, layer_ref: LayerRef, class: FlatTileClass, band_offset: f32, spans: &[(u32, u32)], alpha_scale: f32) {
+    fn draw_layer(&mut self, context: &FrameContext, source: &Source, layer_ref: LayerRef, class: FlatTileClass, band_offset: f32, spans: &[(u32, u32)]) {
         let Some(gpu) = self.resident.get(&key(source.tile)).and_then(|resident| resident.gpu.as_ref()) else {
             return;
         };
@@ -1388,7 +1400,7 @@ impl FlatTilesSubsystem {
         // The fills of a flattened ground take one depth: no rank step between their styles.
         let rank_step = if class == FlatTileClass::OpaqueFills && layer.is_flattened { 0.0 } else { depth_rank::LAYER_DEPTH_STEP };
         let (first_index, base_vertex) = (layer.first_index(), layer.base_vertex());
-        let instance = self.record(context, source.tile, source.wrap, band_offset, rank_step, alpha_scale);
+        let instance = self.record(context, source.tile, source.wrap, band_offset, rank_step, 1.0);
         for &(start, count) in spans {
             self.draws.push(Draw { class, tile: key(source.tile), layer: layer_ref, first_index: first_index + start, count, base_vertex, instance, stencil: source.stencil, relief: source.relief });
         }
@@ -1543,7 +1555,7 @@ impl FlatTilesSubsystem {
         for (class, filter) in [(FlatTileClass::OpaqueFills, &is_opaque_fill as &dyn Fn(&GroundStyleRun) -> bool), (FlatTileClass::Fills, &is_translucent_fill)] {
             for source in sources.iter().filter(|source| source.raster.is_none()) {
                 let spans = self.layer(source, LayerRef::Ground).map(|layer| visible_run_spans(layer, zoom, filter)).unwrap_or_default();
-                self.draw_layer(context, source, LayerRef::Ground, class, 0.0, &spans, 1.0);
+                self.draw_layer(context, source, LayerRef::Ground, class, 0.0, &spans);
             }
         }
         self.roads_start = self.draws.len();
@@ -1572,7 +1584,7 @@ impl FlatTilesSubsystem {
         let lined: Vec<&Source> = sources.iter().filter(|source| source.draws_lines).collect();
         for &source in &lined {
             let spans = self.layer(source, LayerRef::Ground).map(|layer| visible_run_spans(layer, zoom, is_lines)).unwrap_or_default();
-            self.draw_layer(context, source, LayerRef::Ground, FlatTileClass::Lines, depth_rank::CLASS_DEPTH_BAND, &spans, 1.0);
+            self.draw_layer(context, source, LayerRef::Ground, FlatTileClass::Lines, depth_rank::CLASS_DEPTH_BAND, &spans);
         }
 
         #[derive(Clone, Copy, PartialEq)]
@@ -1581,7 +1593,7 @@ impl FlatTilesSubsystem {
             Blended,
             Baked,
         }
-        let mut road_draws: Vec<(usize, LayerRef, usize, RoadPass, u32, u32)> = Vec::new();
+        let mut road_draws: Vec<(usize, LayerRef, usize, RoadPass, u32)> = Vec::new();
         for (structure, role, band) in depth_rank::layers_nearest_first() {
             let layer_ref = LayerRef::Road(structure * ROAD_ROLES + role);
             for (index, &source) in lined.iter().enumerate() {
@@ -1600,34 +1612,27 @@ impl FlatTilesSubsystem {
                         RoadLayerPass::Blended => RoadPass::Blended,
                     }
                 };
-                let edge_start = layer.edge_line_index_start.unwrap_or(layer.index_count).min(layer.index_count);
-                road_draws.push((index, layer_ref, band, pass, edge_start, layer.index_count));
+                road_draws.push((index, layer_ref, band, pass, layer.index_count));
             }
         }
         for opaque in [true, false] {
-            for &(index, layer_ref, band, pass, edge_start, count) in &road_draws {
+            for &(index, layer_ref, band, pass, count) in &road_draws {
                 if (pass == RoadPass::Opaque) != opaque {
                     continue;
                 }
                 let offset = depth_rank::depth_offset(band);
-                if pass == RoadPass::Baked {
-                    self.draw_layer(context, lined[index], layer_ref, FlatTileClass::Lines, offset, &[(0, count)], 1.0);
-                } else {
-                    let class = if pass == RoadPass::Opaque { FlatTileClass::RoadOpaque } else { FlatTileClass::RoadBlended };
-                    let spans: &[(u32, u32)] = if edge_start > 0 { &[(0, edge_start)] } else { &[] };
-                    self.draw_layer(context, lined[index], layer_ref, class, offset, spans, 1.0);
-                }
-            }
-        }
-        for &(index, layer_ref, band, pass, edge_start, count) in &road_draws {
-            if pass != RoadPass::Baked && edge_start < count {
-                self.draw_layer(context, lined[index], layer_ref, FlatTileClass::RoadEdgeLines, depth_rank::depth_offset(band), &[(edge_start, count - edge_start)], depth_rank::ROAD_EDGE_LINE_ALPHA);
+                let class = match pass {
+                    RoadPass::Baked => FlatTileClass::Lines,
+                    RoadPass::Opaque => FlatTileClass::RoadOpaque,
+                    RoadPass::Blended => FlatTileClass::RoadBlended,
+                };
+                self.draw_layer(context, lined[index], layer_ref, class, offset, &[(0, count)]);
             }
         }
         for &source in &lined {
             let count = self.layer(source, LayerRef::Bridge).map_or(0, |layer| layer.index_count);
             if count > 0 {
-                self.draw_layer(context, source, LayerRef::Bridge, FlatTileClass::Lines, depth_rank::depth_offset(depth_rank::BRIDGE_OVERLAY_BAND), &[(0, count)], 1.0);
+                self.draw_layer(context, source, LayerRef::Bridge, FlatTileClass::Lines, depth_rank::depth_offset(depth_rank::BRIDGE_OVERLAY_BAND), &[(0, count)]);
             }
         }
         Ok(())
@@ -1827,6 +1832,8 @@ impl FlatTilesSubsystem {
         }
         let resident = &self.resident;
         self.tree_clearance.retain(|tile, landed| resident.get(&tile).is_some_and(|held| held.landed == landed));
+        self.tree_detail.retain(|tile, landed| resident.get(&tile).is_some_and(|held| held.landed == landed));
+        self.tree_detail.begin();
         let settings = self.tree_settings;
         let zoom = context.planning_zoom;
         let is_raised = settings.is_enabled && !self.sphere && zoom >= settings.minimum_zoom;
@@ -1852,6 +1859,11 @@ impl FlatTilesSubsystem {
         let roofs = self.roofs.lock().expect("the roofs").clone();
         let flat = &context.view.presentation.flat;
         let ceiling = buildings::standing_ceiling(flat.render_map_size);
+        // How many times its distance from the eye a tree's height must be
+        // for the tree to stand the settings' share of the view's height.
+        let detail_ratio = map_frame::tree_detail::detail_ratio(settings.sprite_screen_height, 1.0 / (map_camera::RenderCamera::VERTICAL_FOV_RADIANS * 0.5).tan());
+        let eye = context.view.camera.eye;
+        let light = self.light.direction;
         for placement in planned {
             let Slot { tile, wrap } = placement.square;
             let rise = self.tree_rise.height_scale(&placement.square, context.time_seconds);
@@ -1872,13 +1884,21 @@ impl FlatTilesSubsystem {
                 continue;
             }
             let ground = TreeGround { origin: [ox, oy], size, rise };
-            let mut stands_any = false;
-            for (kind, share, model) in self.tree_models.stands(tile) {
-                stands_any = true;
+            // The eye in the tile's own space, where its trees are.
+            let unit = size / 4096.0;
+            let tile_eye = [((eye[0] - ox) / unit) as f32, ((eye[1] - oy) / unit) as f32, (eye[2] / unit) as f32];
+            let runs = self.tree_detail.runs(&self.device, (key(tile), landed, wrap), &standing, &ranges, tile_eye, detail_ratio);
+            let kinds: Vec<(TreeKind, map_frame::trees::TreeShare)> = self.tree_models.stands(tile).map(|(kind, share, _)| (kind, share)).collect();
+            let stands_any = !kinds.is_empty();
+            for (kind, share) in kinds {
+                self.tree_models.prepare_pictures(&self.device, kind, &self.tree_kind_layout, &self.tree_sampler, light, context.frame_number);
+                let Some(model) = self.tree_models.mesh(kind) else { continue };
                 let slot = self.tree_draws.len() as u32;
                 self.tree_slots.extend_from_slice(&trees::tree_tile_bytes(ground, share, &model.contents, &self.tree_palettes[kind as usize], zoom));
                 self.tree_slots.resize((slot as usize + 1) * trees::TREE_TILE_SLOT_BYTES as usize, 0);
-                self.tree_draws.push(TreeDraw { kind, slot, buffer: standing.buffer.clone(), byte_offset: standing.byte_offset, ranges: ranges.clone(), stencil: stencil::reference(tile.z) | stencil::SURFACE_MASK_BIT });
+                // A kind with no pictures yet draws its far trees as models too.
+                let (models, sprites) = if model.pictures().is_some() { (runs.models.clone(), runs.sprites.clone()) } else { (runs.models.iter().chain(&runs.sprites).copied().collect(), Vec::new()) };
+                self.tree_draws.push(TreeDraw { kind, slot, buffer: runs.buffer.clone(), byte_offset: runs.byte_offset, models, sprites, stencil: stencil::reference(tile.z) | stencil::SURFACE_MASK_BIT });
             }
             if stands_any {
                 self.stats.trees += ranges.iter().map(|(start, end)| (end - start) as usize).sum::<usize>();
@@ -1899,30 +1919,33 @@ impl FlatTilesSubsystem {
         }
         frame.write(&self.tree_tiles, 0, &self.tree_slots);
         frame.write(&self.tree_frame_buffer, 0, &trees::tree_frame_bytes(self.light.direction));
+        self.tree_detail.write(frame);
         Ok(())
     }
 
-    /// The trees into the world pass after the buildings.
+    /// The trees into the world pass after the buildings: the near ones as
+    /// their models, then the far ones as their pictures.
     fn encode_trees(&self, pass: &mut Pass<'_>) {
-        self.encode_tree_models(pass, &self.tree_pipeline, true);
+        self.encode_tree_models(pass);
+        self.encode_tree_quads(pass, &self.tree_sprite_pipeline, true);
     }
 
     /// The trees' shadows into the ground's mask, after its own triangle.
     /// The mask's pass is recorded in a frame with shadows alone.
     fn encode_tree_shadows(&self, pass: &mut Pass<'_>) {
-        self.encode_tree_models(pass, &self.tree_shadow_pipeline, false);
+        self.encode_tree_quads(pass, &self.tree_shadow_pipeline, false);
     }
 
     /// Each kind's model at the frame's level, instanced over each run of a
-    /// tile's trees, in the tile's stencil where the pass has one.
-    fn encode_tree_models(&self, pass: &mut Pass<'_>, pipeline: &Pipeline, has_stencil: bool) {
-        if self.tree_draws.is_empty() {
+    /// tile's near trees, in the tile's stencil.
+    fn encode_tree_models(&self, pass: &mut Pass<'_>) {
+        if self.tree_draws.iter().all(|draw| draw.models.is_empty()) {
             return;
         }
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(&self.tree_pipeline);
         pass.set_group(0, &self.standing_group);
         let mut bound = None;
-        for draw in &self.tree_draws {
+        for draw in self.tree_draws.iter().filter(|draw| !draw.models.is_empty()) {
             let Some(model) = self.tree_models.mesh(draw.kind) else { continue };
             let level = model.contents.level(self.tree_level);
             if bound != Some(draw.kind) {
@@ -1931,12 +1954,42 @@ impl FlatTilesSubsystem {
                 pass.set_index_buffer(&model.buffer, u64::from(level.index_offset), vk::IndexType::UINT16);
             }
             pass.set_group_at(1, &self.tree_tiles_group, draw.slot * trees::TREE_TILE_SLOT_BYTES as u32);
-            if has_stencil {
+            pass.set_stencil_reference(draw.stencil);
+            pass.set_vertex_buffer(1, &draw.buffer, draw.byte_offset);
+            for &(start, end) in &draw.models {
+                pass.draw_indexed(0..level.index_count, 0, start..end);
+            }
+        }
+    }
+
+    /// A quad a tree over the kind's pictures, in the tile's stencil where
+    /// the pass has one: the far trees' sprites (`for_sprites`), or the
+    /// shadows of them all.
+    fn encode_tree_quads(&self, pass: &mut Pass<'_>, pipeline: &Pipeline, for_sprites: bool) {
+        let mut is_bound = false;
+        let mut bound = None;
+        for draw in &self.tree_draws {
+            if for_sprites && draw.sprites.is_empty() {
+                continue;
+            }
+            let Some(pictures) = self.tree_models.mesh(draw.kind).and_then(|model| model.pictures()) else { continue };
+            if !is_bound {
+                is_bound = true;
+                pass.set_pipeline(pipeline);
+                pass.set_group(0, &self.standing_group);
+            }
+            if bound != Some(draw.kind) {
+                bound = Some(draw.kind);
+                pass.set_group(2, pictures);
+            }
+            pass.set_group_at(1, &self.tree_tiles_group, draw.slot * trees::TREE_TILE_SLOT_BYTES as u32);
+            if for_sprites {
                 pass.set_stencil_reference(draw.stencil);
             }
-            pass.set_vertex_buffer(1, &draw.buffer, draw.byte_offset);
-            for &(start, end) in &draw.ranges {
-                pass.draw_indexed(0..level.index_count, 0, start..end);
+            pass.set_vertex_buffer(0, &draw.buffer, draw.byte_offset);
+            let shadowed = if for_sprites { None } else { Some(&draw.models) };
+            for &(start, end) in shadowed.into_iter().flatten().chain(&draw.sprites) {
+                pass.draw(0..4, start..end);
             }
         }
     }
@@ -2708,7 +2761,6 @@ mod tests {
             runs: vec![run(0, 6, [0.0, 0.0], RUN_ALPHA_OPAQUE), run(6, 6, [0.0, 0.0], RUN_ALPHA_OPAQUE), run(12, 6, [16.0, 17.0], RUN_ALPHA_OPAQUE), run(18, 12, [0.0, 0.0], RUN_ALPHA_OPAQUE)],
             is_flattened: false,
             road_styles: Vec::new(),
-            edge_line_index_start: None,
         };
         assert_eq!(visible_run_spans(&layer, 14.0, |_| true), vec![(0, 12), (18, 12)]);
     }

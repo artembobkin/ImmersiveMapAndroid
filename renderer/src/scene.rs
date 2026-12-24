@@ -135,6 +135,10 @@ pub struct TreeSettings {
     pub full_density_zoom: f64,
     /// The camera zoom the model's near level is drawn from, its far one below.
     pub near_detail_zoom: f64,
+    /// The share of the view's height under which a tree is drawn as a
+    /// picture of its model, a quad for the model's hundreds of triangles.
+    /// 0 draws every tree as its model.
+    pub sprite_screen_height: f64,
     /// The most trees a tile stands: a change parses the tiles again.
     pub maximum_per_tile: i32,
 }

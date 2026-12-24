@@ -89,8 +89,6 @@ pub struct GpuGeometryLayer {
     pub runs: Vec<GroundStyleRun>,
     pub is_flattened: bool,
     pub road_styles: Vec<RoadStyleInfo>,
-    /// The road buckets only: the index the one-pixel edge lines start at.
-    pub edge_line_index_start: Option<u32>,
 }
 
 impl GpuGeometryLayer {
@@ -206,7 +204,6 @@ impl TileMaker {
         let label_runs = label_runs(&meta).map_err(ArenaMismatch)?;
         let usage = vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::STORAGE_BUFFER;
         let buffer = Buffer::with_contents(&self.device, "tile arena", usage, arena)?;
-        let mut road_index = 0;
         let mut layers: Vec<GpuGeometryLayer> = (0..GEOMETRY_LAYERS)
             .map(|layer| {
                 let [vertices, indices, styles, fades, lines] = std::array::from_fn(|i| meta.spans[layer * SPANS_PER_LAYER + i]);
@@ -216,10 +213,6 @@ impl TileMaker {
                 let table = |span: &ArenaSpan, minimum: usize| Resource::Span { buffer: &buffer, offset: span.byte_offset as u64, size: span.byte_count.max(minimum) as u64 };
                 let tables = [table(&styles, POLYGON_STYLE_BYTES), table(&fades, ZOOM_FADE_BYTES), table(&lines, LINE_STYLE_BYTES)];
                 let group = if empty { None } else { Some(Group::new(&self.styles, "tile styles", &tables)?) };
-                let edge_line_index_start = is_road.then(|| meta.road_edge_line_index_starts.get(road_index).map(|&start| start as u32)).flatten();
-                if is_road {
-                    road_index += 1;
-                }
                 Ok(GpuGeometryLayer {
                     vertex_offset: vertices.byte_offset as u64,
                     index_offset: indices.byte_offset as u64,
@@ -229,7 +222,6 @@ impl TileMaker {
                     runs: if is_ground { meta.ground_style_runs.clone() } else { Vec::new() },
                     is_flattened: is_ground && meta.ground_style_runs.iter().any(|run| run.flags & RUN_FLATTENED != 0),
                     road_styles: if is_road { read_road_styles(arena, &styles, &fades, &lines) } else { Vec::new() },
-                    edge_line_index_start,
                 })
             })
             .collect::<Result<_, VulkanError>>()?;
