@@ -31,6 +31,13 @@
 //! (`map_frame::tree_pictures`), drawn the first time a kind stands in a
 //! frame (`TreeKindPictures`).
 //!
+//! A kind's crown and bark are painted with its brush
+//! (`map_frame::tree_brush`), one channel with its levels, which the models
+//! sample (trees.wgsl group 2 of the models' pipeline) and the pictures have
+//! painted into them. A kind with no brush is its palette's gradient alone.
+//! The palm's fronds are flat and seen from both sides, so its models draw
+//! unculled (`tree_pipeline`).
+//!
 //! A tree's shadow is a quad with the silhouette of its kind laid on the
 //! ground along the sun's rays, drawn into the ground's shadow mask after
 //! what the light's windows leave there, and only while the frame has
@@ -44,6 +51,7 @@ use ash::vk;
 use map_frame::buildings::roofs::{BuildingRoofCoverage, Source};
 use map_frame::buildings::trees::trees_off_buildings;
 use map_frame::planner::T;
+use map_frame::tree_brush::TreeBrush;
 use map_frame::tree_detail::{self, TreeSide};
 use map_frame::tree_pictures::{self, TreeModelPictures, TreeShadowShape};
 use map_frame::trees::{TreeShare, TreeZones};
@@ -71,12 +79,13 @@ pub const TREE_TILE_BYTES: u64 = 128;
 pub const TREE_KIND_BYTES: u64 = 64;
 
 /// What the trees are drawn with, as the host ships it (`map_assets`): the
-/// model of each kind of tree, and the table of where each grows. A kind
-/// with no model is not drawn and the others are, and with no table every
-/// tree is a broadleaf one.
+/// model of each kind of tree with its brush, and the table of where each
+/// grows. A kind with no model is not drawn and the others are, one with no
+/// brush is not painted, and with no table every tree is a broadleaf one.
 #[derive(Clone, Default)]
 pub struct TreeAssets {
     models: [Option<Arc<[u8]>>; TreeKind::ALL.len()],
+    brushes: [Option<Arc<[u8]>>; TreeKind::ALL.len()],
     zones: Option<Arc<[u8]>>,
 }
 
@@ -84,7 +93,7 @@ pub struct TreeAssets {
 impl std::fmt::Debug for TreeAssets {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let size = |bytes: &Option<Arc<[u8]>>| bytes.as_ref().map(|bytes| bytes.len());
-        f.debug_struct("TreeAssets").field("model_bytes", &self.models.each_ref().map(size)).field("zone_bytes", &size(&self.zones)).finish()
+        f.debug_struct("TreeAssets").field("model_bytes", &self.models.each_ref().map(size)).field("brush_bytes", &self.brushes.each_ref().map(size)).field("zone_bytes", &size(&self.zones)).finish()
     }
 }
 
@@ -95,6 +104,14 @@ impl TreeAssets {
             assets.models[kind as usize] = Some(bytes);
         }
         assets
+    }
+
+    /// The kinds' brushes, each the KTX file `map_assets` ships.
+    pub fn with_brushes(mut self, brushes: impl IntoIterator<Item = (TreeKind, Arc<[u8]>)>) -> TreeAssets {
+        for (kind, bytes) in brushes {
+            self.brushes[kind as usize] = Some(bytes);
+        }
+        self
     }
 }
 
@@ -111,16 +128,18 @@ pub struct TreeModelLevel {
 /// the format's reference): the file is drawn from as it is, one buffer.
 ///
 /// The file is little-endian. A 24-byte header: the magic `IMTR`, the
-/// format version (1), the count of levels of detail, the model's height
+/// format version (2), the count of levels of detail, the model's height
 /// and its radius about the trunk in metres (two floats), and a reserved
 /// word. Then one 16-byte entry per level, the near level first: the byte
 /// offset and count of its vertices, the byte offset and count of its
 /// indices, every offset from the file's start and 256-byte aligned. A
 /// vertex is 20 bytes: the position in metres, z up, the trunk's foot at
-/// the origin (three floats), the unit normal as three signed bytes and a
-/// padding byte, and four bytes of shading (how far up its part the point
-/// lies, whether it is on the trunk, two reserved). The indices are
-/// 16-bit, wound counter-clockwise seen from outside.
+/// the origin (three floats), four signed bytes of the normal and four
+/// unsigned ones of shading. What they mean is the vertex's kind: a plain
+/// or a painted surface, a cap of the crown, a palm's frond or a thin
+/// branch (the core's `map-assets/trees/README.md` has the table, and
+/// trees.wgsl reads it). The indices are 16-bit, wound counter-clockwise
+/// seen from outside.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TreeModelContents {
     /// The levels of detail, the near one first.
@@ -131,7 +150,7 @@ pub struct TreeModelContents {
 
 impl TreeModelContents {
     pub const MAGIC: [u8; 4] = *b"IMTR";
-    pub const FORMAT_VERSION: u32 = 1;
+    pub const FORMAT_VERSION: u32 = 2;
     pub const HEADER_BYTES: usize = 24;
     pub const LEVEL_ENTRY_BYTES: usize = 16;
     pub const VERTEX_STRIDE: u64 = 20;
@@ -251,8 +270,9 @@ pub struct TreeGround {
 /// A draw's uniform (`TreeTile`): the tile's matrix, scaled to its size and
 /// moved to its origin, the height scale, the rise over the model's height
 /// (a tree's height is in tile units, the model's in metres), which of the
-/// tile's trees draw, and `palette`'s colours at `zoom`.
-pub fn tree_tile_bytes(ground: TreeGround, share: TreeShare, contents: &TreeModelContents, palette: &TreePalette, zoom: f64) -> [u8; TREE_TILE_BYTES as usize] {
+/// tile's trees draw, how far the camera looks straight down (`overhead`),
+/// and `palette`'s colours at `zoom`.
+pub fn tree_tile_bytes(ground: TreeGround, share: TreeShare, contents: &TreeModelContents, palette: &TreePalette, zoom: f64, overhead: f32) -> [u8; TREE_TILE_BYTES as usize] {
     let scale = (ground.size / 4096.0) as f32;
     let share = match share {
         TreeShare::All => 0,
@@ -262,7 +282,7 @@ pub fn tree_tile_bytes(ground: TreeGround, share: TreeShare, contents: &TreeMode
     let matrix = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, ground.origin[0] as f32, ground.origin[1] as f32, 0.0, 1.0];
     let mut values = [0.0f32; TREE_TILE_BYTES as usize / 4];
     values[..16].copy_from_slice(&matrix);
-    values[16..18].copy_from_slice(&[ground.rise as f32 / contents.height_metres, f32::from_bits(share)]);
+    values[16..19].copy_from_slice(&[ground.rise as f32 / contents.height_metres, f32::from_bits(share), overhead]);
     for (at, [r, g, b]) in [(20, crown), (24, shade), (28, trunk)] {
         values[at..at + 4].copy_from_slice(&[r, g, b, 1.0]);
     }
@@ -273,6 +293,10 @@ pub fn tree_tile_bytes(ground: TreeGround, share: TreeShare, contents: &TreeMode
 pub struct TreeModelMesh {
     pub contents: TreeModelContents,
     pub buffer: Buffer,
+    /// The kind's brush, one that paints nothing for a kind without its own.
+    brush: TreeBrush,
+    /// The brush as the models' pipeline reads it (trees.wgsl group 2, `tree_brush_layout`).
+    pub brush_group: Group,
     /// The model's near level as the pictures are drawn from it, `None` for one that does not read.
     pictured: Option<TreeModelPictures>,
     /// The kind's pictures, made the first time it stands in a frame.
@@ -280,12 +304,24 @@ pub struct TreeModelMesh {
 }
 
 impl TreeModelMesh {
-    pub fn new(device: &Arc<Device>, bytes: &[u8]) -> Result<TreeModelMesh, String> {
+    /// `brush` is the kind's KTX file, `None` for a kind that ships none.
+    pub fn new(device: &Arc<Device>, bytes: &[u8], brush: Option<&[u8]>, brush_layout: &GroupLayout, brush_sampler: &Sampler) -> Result<TreeModelMesh, String> {
         let contents = TreeModelContents::read(bytes)?;
         let buffer = Buffer::with_contents(device, "tree model", vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER, bytes).map_err(|error| error.to_string())?;
+        let brush = match brush.map(TreeBrush::read) {
+            Some(Some(brush)) => brush,
+            Some(None) => {
+                log::warn!("a tree's brush is not one this engine reads: its trees are not painted");
+                TreeBrush::plain()
+            }
+            None => TreeBrush::plain(),
+        };
+        let (width, height) = (brush.width(), brush.height());
+        let image = Image::sampled_levels(device, "tree brush", vk::Format::R8_UNORM, (width, height), None, &brush.texels(), &level_texels(width, height, 1, 1)).map_err(|error| error.to_string())?;
+        let brush_group = Group::new(brush_layout, "tree brush", &[Resource::Image(&image), Resource::Sampler(brush_sampler)]).map_err(|error| error.to_string())?;
         let near = contents.level(0);
         let pictured = TreeModelPictures::new(bytes, near.vertex_offset, near.vertex_count, near.index_offset, near.index_count, contents.radius_metres, contents.height_metres);
-        Ok(TreeModelMesh { contents, buffer, pictured, pictures: None })
+        Ok(TreeModelMesh { contents, buffer, brush, brush_group, pictured, pictures: None })
     }
 
     /// The group a frame draws the kind's sprites and shadows with, `None`
@@ -329,8 +365,8 @@ pub struct TreeKindPictures {
 }
 
 impl TreeKindPictures {
-    fn new(device: &Arc<Device>, model: &TreeModelPictures) -> Result<TreeKindPictures, VulkanError> {
-        let pictures = model.sprite_pictures();
+    fn new(device: &Arc<Device>, model: &TreeModelPictures, brush: &TreeBrush) -> Result<TreeKindPictures, VulkanError> {
+        let pictures = model.sprite_pictures(Some(brush));
         let (side, layers) = (tree_pictures::SIDE, tree_pictures::LAYER_COUNT);
         let normals = Image::sampled_levels(device, "tree normals", vk::Format::R8G8B8A8_UNORM, (side, side), Some(layers), &pictures.normals, &level_texels(side, side, layers, tree_pictures::NORMALS_CHANNELS))?;
         let shading = Image::sampled_levels(device, "tree shading", vk::Format::R8G8_UNORM, (side, side), Some(layers), &pictures.shading, &level_texels(side, side, layers, tree_pictures::SHADING_CHANNELS))?;
@@ -368,6 +404,13 @@ pub fn tree_kind_layout(device: &Arc<Device>) -> Result<GroupLayout, VulkanError
     GroupLayout::new(device, "tree kind", &[Binding::Uniform, Binding::Image, Binding::Image, Binding::Image, Binding::Sampler])
 }
 
+/// The layout of a kind's brush (trees.wgsl group 2 of the models'
+/// pipeline, which reads none of the kind's pictures): the brush and its
+/// sampler, which repeats it.
+pub fn tree_brush_layout(device: &Arc<Device>) -> Result<GroupLayout, VulkanError> {
+    GroupLayout::new(device, "tree brush", &[Binding::Image, Binding::Sampler])
+}
+
 /// The kinds' models on the GPU and where each kind grows.
 pub struct TreeModels {
     /// By the kind's place in `TreeKind::ALL`, `None` for one the host ships no model of, or one that does not read.
@@ -376,10 +419,10 @@ pub struct TreeModels {
 }
 
 impl TreeModels {
-    pub fn new(device: &Arc<Device>, assets: &TreeAssets) -> TreeModels {
+    pub fn new(device: &Arc<Device>, assets: &TreeAssets, brush_layout: &GroupLayout, brush_sampler: &Sampler) -> TreeModels {
         let meshes = TreeKind::ALL.map(|kind| {
             let bytes = assets.models[kind as usize].as_ref()?;
-            TreeModelMesh::new(device, bytes).map_err(|why| log::warn!("no {kind:?} trees: their model is malformed: {why}")).ok()
+            TreeModelMesh::new(device, bytes, assets.brushes[kind as usize].as_deref(), brush_layout, brush_sampler).map_err(|why| log::warn!("no {kind:?} trees: their model is malformed: {why}")).ok()
         });
         let zones = assets.zones.as_ref().and_then(|bytes| {
             let zones = TreeZones::read(bytes);
@@ -407,7 +450,7 @@ impl TreeModels {
         let Some(mesh) = self.meshes[kind as usize].as_mut() else { return };
         let Some(model) = mesh.pictured.as_ref() else { return };
         if mesh.pictures.is_none() {
-            match TreeKindPictures::new(device, model) {
+            match TreeKindPictures::new(device, model, &mesh.brush) {
                 Ok(pictures) => mesh.pictures = Some(pictures),
                 Err(error) => {
                     log::warn!("the {kind:?} trees draw as models alone: {error}");
@@ -606,7 +649,15 @@ const VERTEX_BUFFERS: [VertexBuffer<'static>; 2] = [
 /// The trees' pipeline (`StandingPipelines`, the trees' half), over the
 /// standing frame the buildings read (`standing_frame`) and the draw's own
 /// uniform (`tile`).
-pub fn tree_pipeline(device: &Arc<Device>, pass: &FramePass, standing_frame: &GroupLayout, tile: &GroupLayout) -> Result<Pipeline, VulkanError> {
+/// Whether a kind's model is seen from both sides: a palm's frond changes
+/// winding between its outline from the side and the one from above.
+pub fn is_two_sided(kind: TreeKind) -> bool {
+    kind == TreeKind::Palm
+}
+
+/// The models' pipeline, culled for the closed models and not
+/// (`two_sided`) for a kind whose model is flat (`is_two_sided`).
+pub fn tree_pipeline(device: &Arc<Device>, pass: &FramePass, standing_frame: &GroupLayout, tile: &GroupLayout, brush: &GroupLayout, two_sided: bool) -> Result<Pipeline, VulkanError> {
     let shader = Shader::new("trees", &map_shaders::module("tile/shaders/trees.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
     Pipeline::new(
         device,
@@ -617,11 +668,11 @@ pub fn tree_pipeline(device: &Arc<Device>, pass: &FramePass, standing_frame: &Gr
             constants: &[],
             vertex: "treeVertex",
             fragment: "treeFragment",
-            groups: &[standing_frame, tile],
+            groups: &[standing_frame, tile, brush],
             buffers: &VERTEX_BUFFERS,
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
             // The model's triangles are wound counter-clockwise seen from outside.
-            cull: Cull::Clockwise,
+            cull: if two_sided { Cull::None } else { Cull::Clockwise },
             depth: STANDING_DEPTH,
             stencil: Some(STANDING_STENCIL),
             color: Color::Replaced,
@@ -696,7 +747,14 @@ mod tests {
 
     #[test]
     fn the_shipped_models_read() {
-        for model in [map_assets::TREE_MODEL, map_assets::PALM_TREE_MODEL, map_assets::CONIFER_TREE_MODEL, map_assets::UMBRELLA_PINE_TREE_MODEL, map_assets::ACACIA_TREE_MODEL] {
+        for (model, brush) in [
+            (map_assets::TREE_MODEL, map_assets::TREE_BRUSH),
+            (map_assets::PALM_TREE_MODEL, map_assets::PALM_TREE_BRUSH),
+            (map_assets::CONIFER_TREE_MODEL, map_assets::CONIFER_TREE_BRUSH),
+            (map_assets::UMBRELLA_PINE_TREE_MODEL, map_assets::UMBRELLA_PINE_TREE_BRUSH),
+            (map_assets::ACACIA_TREE_MODEL, map_assets::ACACIA_TREE_BRUSH),
+        ] {
+            assert!(TreeBrush::read(brush.bytes).is_some(), "{} reads", brush.name);
             let contents = TreeModelContents::read(model.bytes).expect("a shipped tree model");
             assert!(contents.levels.len() >= 2, "a near and a far level");
             assert!(contents.height_metres > 1.0 && contents.radius_metres > 0.5);
@@ -720,7 +778,7 @@ mod tests {
     fn model(levels: &[TreeModelLevel], len: usize) -> Vec<u8> {
         let mut bytes = vec![0u8; len];
         bytes[..4].copy_from_slice(b"IMTR");
-        bytes[4..8].copy_from_slice(&1u32.to_le_bytes());
+        bytes[4..8].copy_from_slice(&TreeModelContents::FORMAT_VERSION.to_le_bytes());
         bytes[8..12].copy_from_slice(&(levels.len() as u32).to_le_bytes());
         bytes[12..16].copy_from_slice(&10.0f32.to_le_bytes());
         bytes[16..20].copy_from_slice(&3.0f32.to_le_bytes());
@@ -743,8 +801,8 @@ mod tests {
         wrong[0] = b'X';
         assert!(TreeModelContents::read(&wrong).unwrap_err().contains("magic"));
         let mut version = good.clone();
-        version[4] = 2;
-        assert!(TreeModelContents::read(&version).unwrap_err().contains("version 2"));
+        version[4] = 1;
+        assert!(TreeModelContents::read(&version).unwrap_err().contains("version 1"));
         // Geometry past the end, an offset off the block, an index past the vertices.
         assert!(TreeModelContents::read(&model(&[TreeModelLevel { index_offset: 1024, ..level }], 1024)).unwrap_err().contains("outside"));
         assert!(TreeModelContents::read(&model(&[TreeModelLevel { vertex_offset: 260, ..level }], 1024)).unwrap_err().contains("outside"));
@@ -796,11 +854,11 @@ mod tests {
         let ground = TreeGround { origin: [3.0, 4.0], size: 8192.0, rise: 0.5 };
         for (kind, share, word) in [(TreeKind::Palm, TreeShare::Side(0), 1), (TreeKind::Broadleaf, TreeShare::Side(1), 2), (TreeKind::Conifer, TreeShare::All, 0)] {
             let palette = &palettes[kind as usize];
-            let bytes = tree_tile_bytes(ground, share, &contents, palette, 15.0);
+            let bytes = tree_tile_bytes(ground, share, &contents, palette, 15.0, 0.25);
             let word_at = |index: usize| u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
             let float = |index: usize| f32::from_bits(word_at(index));
             assert_eq!([float(0), float(5), float(10), float(12), float(13), float(15)], [2.0, 2.0, 2.0, 3.0, 4.0, 1.0]);
-            assert_eq!((float(at("heightScale")), word_at(at("share"))), (0.05, word));
+            assert_eq!((float(at("heightScale")), word_at(at("share")), float(at("overhead"))), (0.05, word, 0.25));
             for (name, color) in [("crownColor", &palette.crown_color), ("crownShadeColor", &palette.crown_shade_color), ("trunkColor", &palette.trunk_color)] {
                 assert_eq!([0, 1, 2].map(|i| float(at(name) + i)), color.value(15.0));
             }

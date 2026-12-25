@@ -105,7 +105,7 @@ val writeEngineAssets = tasks.register<Exec>("writeEngineAssets") {
     inputs.file(engineDirectory.file("Cargo.lock"))
     inputs.file(engineDirectory.file("engine-assets.rs"))
     outputs.files(
-        listOf("overview.pmtiles", "atlas.webp", "atlas.json", "atlas_thin.webp", "atlas_thin.json", "poi_sprites.webp", "poi_sprites.json", "tree_broadleaf.immtree", "tree_palm.immtree", "tree_conifer.immtree", "tree_umbrella_pine.immtree", "tree_acacia.immtree", "tree_zones.imtz", "day.imstyle", "night.imstyle")
+        listOf("overview.pmtiles", "atlas.webp", "atlas.json", "atlas_thin.webp", "atlas_thin.json", "poi_sprites.webp", "poi_sprites.json", "tree_broadleaf.immtree", "tree_palm.immtree", "tree_conifer.immtree", "tree_umbrella_pine.immtree", "tree_acacia.immtree", "tree_broadleaf_brush.ktx", "tree_palm_brush.ktx", "tree_conifer_brush.ktx", "tree_umbrella_pine_brush.ktx", "tree_acacia_brush.ktx", "tree_zones.imtz", "day.imstyle", "night.imstyle")
             .map { name -> engineAssets.map { it.file("immersivemap/$name") } },
     )
     environment("PATH", cargoPath)

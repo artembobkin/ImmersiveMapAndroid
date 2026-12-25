@@ -1941,10 +1941,11 @@ fn a_globe_that_unrolls_late_draws_its_far_rings_from_pictures_too() {
     assert!(different < 1080 * 1920 / 50, "{different}");
 }
 
-/// Every kind's model and the table of where each grows, as a host ships them.
+/// Every kind's model with its brush and the table of where each grows, as a host ships them.
 fn tree_assets() -> TreeAssets {
     let models = [(TreeKind::Broadleaf, map_assets::TREE_MODEL), (TreeKind::Palm, map_assets::PALM_TREE_MODEL), (TreeKind::Conifer, map_assets::CONIFER_TREE_MODEL), (TreeKind::UmbrellaPine, map_assets::UMBRELLA_PINE_TREE_MODEL), (TreeKind::Acacia, map_assets::ACACIA_TREE_MODEL)];
-    TreeAssets::new(models.map(|(kind, model)| (kind, Arc::from(model.bytes))), Some(Arc::from(map_assets::TREE_ZONES.bytes)))
+    let brushes = [(TreeKind::Broadleaf, map_assets::TREE_BRUSH), (TreeKind::Palm, map_assets::PALM_TREE_BRUSH), (TreeKind::Conifer, map_assets::CONIFER_TREE_BRUSH), (TreeKind::UmbrellaPine, map_assets::UMBRELLA_PINE_TREE_BRUSH), (TreeKind::Acacia, map_assets::ACACIA_TREE_BRUSH)];
+    TreeAssets::new(models.map(|(kind, model)| (kind, Arc::from(model.bytes))), Some(Arc::from(map_assets::TREE_ZONES.bytes))).with_brushes(brushes.map(|(kind, brush)| (kind, Arc::from(brush.bytes))))
 }
 
 #[test]
@@ -2990,7 +2991,7 @@ fn compact_model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8
             let faces: [([usize; 4], [f32; 3]); 5] = [([0, 1, 5, 4], [0.0, -1.0, 0.0]), ([1, 2, 6, 5], [1.0, 0.0, 0.0]), ([2, 3, 7, 6], [0.0, 1.0, 0.0]), ([3, 0, 4, 7], [-1.0, 0.0, 0.0]), ([4, 5, 6, 7], [0.0, 0.0, 1.0])];
             // The light the texture of version 6 names by its alpha.
             let light = if alpha >= 240 { CompactTile::UNLIT } else { alpha / 10 };
-            let vertices = faces.iter().flat_map(|(face, normal)| face.map(|corner| CompactVertex { position: corners[corner], normal: *normal, colour: 1, shade: 255, light })).collect();
+            let vertices = faces.iter().flat_map(|(face, normal)| face.map(|corner| CompactVertex { position: corners[corner], normal: *normal, colour: 1, shade: 255, light, wall: [0, 0], window: 0, glass: [0; 3] })).collect();
             let indices = (0..5).flat_map(|face| [0, 1, 2, 0, 2, 3].map(|corner| face * 4 + corner)).collect();
             CompactModel { id: format!("box {at}"), latitude: 0.0, longitude: 0.0, altitude_meters: 0.0, replaced_buildings: Vec::new(), colours: vec![[0; 3], [red, green, blue]], vertices, indices }.piece().expect("a model's piece")
         })

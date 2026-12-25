@@ -11,13 +11,17 @@ import java.io.IOException
 /**
  * What the trees of the woods and the parks are drawn with, read from the
  * library's assets once per process (the core's `map-assets`): the model of
- * each kind of tree and the table of where each grows.
+ * each kind of tree with the brush its crown is painted with, and the table
+ * of where each grows.
  */
 internal object TreeModels {
     @Volatile
     private var assets: EngineTreeAssets? = null
 
-    /** The files, null for one the app was packaged without (logged once): the trees of that kind are then not drawn. */
+    /**
+     * The files, null for one the app was packaged without (logged once): the trees of a kind with no model are not
+     * drawn, and those of a kind with no brush are not painted.
+     */
     fun read(context: Context): EngineTreeAssets = assets ?: synchronized(this) {
         assets ?: EngineTreeAssets(
             broadleaf = file(context, "tree_broadleaf.immtree"),
@@ -25,6 +29,11 @@ internal object TreeModels {
             conifer = file(context, "tree_conifer.immtree"),
             umbrellaPine = file(context, "tree_umbrella_pine.immtree"),
             acacia = file(context, "tree_acacia.immtree"),
+            broadleafBrush = file(context, "tree_broadleaf_brush.ktx"),
+            palmBrush = file(context, "tree_palm_brush.ktx"),
+            coniferBrush = file(context, "tree_conifer_brush.ktx"),
+            umbrellaPineBrush = file(context, "tree_umbrella_pine_brush.ktx"),
+            acaciaBrush = file(context, "tree_acacia_brush.ktx"),
             zones = file(context, "tree_zones.imtz"),
         ).also { assets = it }
     }
@@ -32,7 +41,7 @@ internal object TreeModels {
     private fun file(context: Context, name: String): ByteArray? = try {
         context.assets.open("immersivemap/$name").use { it.readBytes() }
     } catch (error: IOException) {
-        Log.w("ImmersiveMap", "no $name in the assets: its trees are not drawn", error)
+        Log.w("ImmersiveMap", "no $name in the assets: its trees are not drawn, or not painted for a brush", error)
         null
     }
 }

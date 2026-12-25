@@ -740,9 +740,11 @@ pub fn style_file_space_is_transparent(style_file: Vec<u8>) -> bool {
 
 /// What the trees are drawn with, the library's assets from the core's
 /// `map-assets`: a model for each kind of tree (`tree_palm.immtree` and the
-/// others), and the table of where each grows (`tree_zones.imtz`). A kind
-/// with no model is not drawn and the others are, and with no table every
-/// tree is a broadleaf one.
+/// others) with the brush its crown is painted with
+/// (`tree_palm_brush.ktx`), and the table of where each grows
+/// (`tree_zones.imtz`). A kind with no model is not drawn and the others
+/// are, one with no brush is not painted, and with no table every tree is a
+/// broadleaf one.
 #[derive(uniffi::Record)]
 pub struct EngineTreeAssets {
     pub broadleaf: Option<Vec<u8>>,
@@ -750,13 +752,19 @@ pub struct EngineTreeAssets {
     pub conifer: Option<Vec<u8>>,
     pub umbrella_pine: Option<Vec<u8>>,
     pub acacia: Option<Vec<u8>>,
+    pub broadleaf_brush: Option<Vec<u8>>,
+    pub palm_brush: Option<Vec<u8>>,
+    pub conifer_brush: Option<Vec<u8>>,
+    pub umbrella_pine_brush: Option<Vec<u8>>,
+    pub acacia_brush: Option<Vec<u8>>,
     pub zones: Option<Vec<u8>>,
 }
 
 impl EngineTreeAssets {
     fn into_assets(self) -> TreeAssets {
         let models = [(TreeKind::Broadleaf, self.broadleaf), (TreeKind::Palm, self.palm), (TreeKind::Conifer, self.conifer), (TreeKind::UmbrellaPine, self.umbrella_pine), (TreeKind::Acacia, self.acacia)];
-        TreeAssets::new(models.into_iter().filter_map(|(kind, model)| Some((kind, Arc::from(model?)))), self.zones.map(Arc::from))
+        let brushes = [(TreeKind::Broadleaf, self.broadleaf_brush), (TreeKind::Palm, self.palm_brush), (TreeKind::Conifer, self.conifer_brush), (TreeKind::UmbrellaPine, self.umbrella_pine_brush), (TreeKind::Acacia, self.acacia_brush)];
+        TreeAssets::new(models.into_iter().filter_map(|(kind, model)| Some((kind, Arc::from(model?)))), self.zones.map(Arc::from)).with_brushes(brushes.into_iter().filter_map(|(kind, brush)| Some((kind, Arc::from(brush?)))))
     }
 }
 

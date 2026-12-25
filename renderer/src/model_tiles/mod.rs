@@ -343,13 +343,15 @@ impl Pipelines {
             subpass: Subpass::World,
         };
         let rising = PipelineDescription { name: "model tiles rising", constants: &[("kModelTileClipsBelowGround", 1.0)], ..standing };
-        // The 12 bytes of a vertex of version 7: the position in three of
+        // The 20 bytes of a vertex of version 7: the position in three of
         // four shorts, the normal in the fourth's place as two bytes on the
-        // octahedron, the colour and the light.
+        // octahedron, the colour and the light, then the windows the shader
+        // draws on a wall: where on the wall the vertex stands as two
+        // shorts, the window and its glass.
         let compact = VertexBuffer {
             stride: CompactTile::VERTEX_STRIDE as u32,
             is_per_instance: false,
-            attributes: &[(0, vk::Format::R16G16B16A16_UNORM, 0), (1, vk::Format::R8G8_SNORM, CompactTile::NORMAL_OFFSET as u32), (2, vk::Format::R8G8B8A8_UNORM, CompactTile::COLOUR_OFFSET as u32)],
+            attributes: &[(0, vk::Format::R16G16B16A16_UNORM, 0), (1, vk::Format::R8G8_SNORM, CompactTile::NORMAL_OFFSET as u32), (2, vk::Format::R8G8B8A8_UNORM, CompactTile::COLOUR_OFFSET as u32), (3, vk::Format::R16G16_UINT, CompactTile::WALL_OFFSET as u32), (4, vk::Format::R8G8B8A8_UINT, CompactTile::WINDOW_OFFSET as u32)],
         };
         let compact_standing = PipelineDescription { name: "compact model tiles", vertex: "compactModelTileVertex", fragment: "compactModelTileFragment", groups: &[standing_frame, draws, nothing, lighting], buffers: &[compact], ..standing };
         let compact_rising = PipelineDescription { name: "compact model tiles rising", constants: rising.constants, ..compact_standing };
@@ -1002,7 +1004,7 @@ mod tests {
         for name in ["modelTileVertex", "modelTileFragment", "compactModelTileVertex", "compactModelTileFragment"] {
             assert!(module.entry_points.iter().any(|entry| entry.name == name), "{name}");
         }
-        assert_eq!((CompactTile::VERTEX_STRIDE, CompactTile::NORMAL_OFFSET, CompactTile::COLOUR_OFFSET, CompactTile::LIGHT_OFFSET), (12, 6, 8, 11));
+        assert_eq!((CompactTile::VERTEX_STRIDE, CompactTile::NORMAL_OFFSET, CompactTile::COLOUR_OFFSET, CompactTile::LIGHT_OFFSET, CompactTile::WALL_OFFSET, CompactTile::WINDOW_OFFSET), (20, 6, 8, 11, 12, 16));
         assert_eq!(usize::from(CompactTile::LIGHT_COUNT), crate::scene::ModelLightingSettings::MAXIMUM_LIGHT_COUNT);
     }
 

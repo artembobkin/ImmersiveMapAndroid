@@ -607,6 +607,8 @@ pub struct FlatTilesSubsystem {
     /// draws' uniform slots, their settings, the sun they are lit by and
     /// their own rise.
     tree_pipeline: Pipeline,
+    /// The models of a kind seen from both sides (`trees::is_two_sided`).
+    tree_two_sided_pipeline: Pipeline,
     tree_sprite_pipeline: Pipeline,
     tree_shadow_pipeline: Pipeline,
     tree_tile_layout: GroupLayout,
@@ -884,17 +886,19 @@ impl FlatTilesSubsystem {
     pub fn new(device: &Arc<Device>, pass: &FramePass, shadows: &ShadowTargets, layouts: FlatTilesLayouts, loader: TileLoader, host: &TileSettings, settings: &crate::settings::MapSettings) -> Result<FlatTilesSubsystem, VulkanError> {
         let tree_tile_layout = GroupLayout::new(device, "tree tile", &[Binding::MovingUniform])?;
         let tree_kind_layout = trees::tree_kind_layout(device)?;
+        let tree_brush_layout = trees::tree_brush_layout(device)?;
         // Beside the tiles' own, as the engine makes its parts.
-        let (pipelines, building_pipeline, tree_pipeline, caster_pipeline, tree_shadow_pipeline, tree_sprite_pipeline) = std::thread::scope(|scope| {
+        let (pipelines, building_pipeline, tree_pipeline, tree_two_sided_pipeline, caster_pipeline, tree_shadow_pipeline, tree_sprite_pipeline) = std::thread::scope(|scope| {
             let tree_shadow = scope.spawn(|| trees::tree_shadow_pipeline(device, shadows.mask_pass(), &layouts.buildings.standing_frame, &tree_tile_layout, &tree_kind_layout));
             let tree_sprite = scope.spawn(|| trees::tree_sprite_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout, &tree_kind_layout));
             let building = scope.spawn(|| buildings::building_pipeline(device, pass, &layouts.buildings, &layouts.tiles.draws, false));
             let caster = scope.spawn(|| buildings::caster_pipeline(device, shadows.caster_pass(), &layouts.buildings, &layouts.tiles.draws, false));
-            let tree = scope.spawn(|| trees::tree_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout));
+            let tree = scope.spawn(|| trees::tree_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout, &tree_brush_layout, false));
+            let tree_two_sided = scope.spawn(|| trees::tree_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout, &tree_brush_layout, true));
             let tiles = FlatTilePipelines::new(device, pass, layouts.tiles.clone());
-            (tiles, building.join().expect("the buildings' pipeline"), tree.join().expect("the trees' pipeline"), caster.join().expect("the casters' pipeline"), tree_shadow.join().expect("the trees' shadows' pipeline"), tree_sprite.join().expect("the trees' sprites' pipeline"))
+            (tiles, building.join().expect("the buildings' pipeline"), tree.join().expect("the trees' pipeline"), tree_two_sided.join().expect("the palms' pipeline"), caster.join().expect("the casters' pipeline"), tree_shadow.join().expect("the trees' shadows' pipeline"), tree_sprite.join().expect("the trees' sprites' pipeline"))
         });
-        let (pipelines, building_pipeline, tree_pipeline, caster_pipeline, tree_shadow_pipeline, tree_sprite_pipeline) = (pipelines?, building_pipeline?, tree_pipeline?, caster_pipeline?, tree_shadow_pipeline?, tree_sprite_pipeline?);
+        let (pipelines, building_pipeline, tree_pipeline, tree_two_sided_pipeline, caster_pipeline, tree_shadow_pipeline, tree_sprite_pipeline) = (pipelines?, building_pipeline?, tree_pipeline?, tree_two_sided_pipeline?, caster_pipeline?, tree_shadow_pipeline?, tree_sprite_pipeline?);
         let raster = RasterPipelines::new(device, pass, &pipelines.layouts, &settings.rasterization)?;
         let camera_buffer = frame_uniform(device, "tile camera", pipelines::CAMERA_BYTES)?;
         let overview_fade_buffer = frame_uniform(device, "tile overview fade", pipelines::OVERVIEW_FADE_BYTES)?;
@@ -922,7 +926,7 @@ impl FlatTilesSubsystem {
         let no_lifts = Buffer::with_contents(device, "no building lifts", vk::BufferUsageFlags::STORAGE_BUFFER, &[0; 4])?;
         let no_lift = zero_uniform(device, "no building lift", buildings::BUILDING_LIFT_UNIFORM_BYTES)?;
         let empty_lifts = Group::new(&layouts.buildings.lifts, "no building lifts", &[Resource::Buffer(&no_lifts), Resource::Buffer(&no_lift)])?;
-        let tree_models = TreeModels::new(device, &host.trees);
+        let tree_models = TreeModels::new(device, &host.trees, &tree_brush_layout, &Sampler::repeating(device)?);
         let maker = BuildingTileMaker { device: device.clone(), styles: layouts.buildings.styles.clone() };
         let building_tiles = BuildingTiles::new(maker, &settings.style, &settings.building_tiles, host.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch);
         let (tree_tiles, tree_tiles_group) = tree_tiles(device, &tree_tile_layout, 16)?;
@@ -1005,6 +1009,7 @@ impl FlatTilesSubsystem {
             rise: ExtrusionRise::new(),
             building_draws: Vec::new(),
             tree_pipeline,
+            tree_two_sided_pipeline,
             tree_sprite_pipeline,
             tree_shadow_pipeline,
             tree_tile_layout,
@@ -1864,6 +1869,14 @@ impl FlatTilesSubsystem {
         let detail_ratio = map_frame::tree_detail::detail_ratio(settings.sprite_screen_height, 1.0 / (map_camera::RenderCamera::VERTICAL_FOV_RADIANS * 0.5).tan());
         let eye = context.view.camera.eye;
         let light = self.light.direction;
+        // The clip's w falls by the cosine of the pitch a unit of height:
+        // the correction of a view straight down has faded out by the time
+        // the vertical through the camera reaches the view's edge.
+        let overhead = {
+            let edge = (map_camera::RenderCamera::VERTICAL_FOV_RADIANS * 0.5).cos() as f32;
+            let share = ((-context.projection_view[11] - edge) / (1.0 - edge)).clamp(0.0, 1.0);
+            share * share * (3.0 - 2.0 * share)
+        };
         for placement in planned {
             let Slot { tile, wrap } = placement.square;
             let rise = self.tree_rise.height_scale(&placement.square, context.time_seconds);
@@ -1894,7 +1907,7 @@ impl FlatTilesSubsystem {
                 self.tree_models.prepare_pictures(&self.device, kind, &self.tree_kind_layout, &self.tree_sampler, light, context.frame_number);
                 let Some(model) = self.tree_models.mesh(kind) else { continue };
                 let slot = self.tree_draws.len() as u32;
-                self.tree_slots.extend_from_slice(&trees::tree_tile_bytes(ground, share, &model.contents, &self.tree_palettes[kind as usize], zoom));
+                self.tree_slots.extend_from_slice(&trees::tree_tile_bytes(ground, share, &model.contents, &self.tree_palettes[kind as usize], zoom, overhead));
                 self.tree_slots.resize((slot as usize + 1) * trees::TREE_TILE_SLOT_BYTES as usize, 0);
                 // A kind with no pictures yet draws its far trees as models too.
                 let (models, sprites) = if model.pictures().is_some() { (runs.models.clone(), runs.sprites.clone()) } else { (runs.models.iter().chain(&runs.sprites).copied().collect(), Vec::new()) };
@@ -1942,14 +1955,20 @@ impl FlatTilesSubsystem {
         if self.tree_draws.iter().all(|draw| draw.models.is_empty()) {
             return;
         }
-        pass.set_pipeline(&self.tree_pipeline);
-        pass.set_group(0, &self.standing_group);
         let mut bound = None;
+        let mut two_sided = None;
         for draw in self.tree_draws.iter().filter(|draw| !draw.models.is_empty()) {
             let Some(model) = self.tree_models.mesh(draw.kind) else { continue };
             let level = model.contents.level(self.tree_level);
             if bound != Some(draw.kind) {
                 bound = Some(draw.kind);
+                // The draws are sorted by kind: the pipeline changes with the palm alone.
+                if two_sided != Some(trees::is_two_sided(draw.kind)) {
+                    two_sided = Some(trees::is_two_sided(draw.kind));
+                    pass.set_pipeline(if trees::is_two_sided(draw.kind) { &self.tree_two_sided_pipeline } else { &self.tree_pipeline });
+                    pass.set_group(0, &self.standing_group);
+                }
+                pass.set_group(2, &model.brush_group);
                 pass.set_vertex_buffer(0, &model.buffer, u64::from(level.vertex_offset));
                 pass.set_index_buffer(&model.buffer, u64::from(level.index_offset), vk::IndexType::UINT16);
             }
