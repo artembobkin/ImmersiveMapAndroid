@@ -2243,8 +2243,8 @@ fn the_bright_parts_of_a_frame_glow() {
     keep_frame(&after, 1080, 1920, "bloom");
     // Light is added and none taken: no channel of a pixel is darker than it was drawn, and many are brighter.
     let pixels = || drawn.as_chunks::<4>().0.iter().zip(after.as_chunks::<4>().0);
-    let darker = pixels().filter(|(before, after)| (0..3).any(|i| after[i] + 2 < before[i])).count();
-    let brighter = pixels().filter(|(before, after)| (0..3).any(|i| after[i] > before[i] + 2)).count();
+    let darker = pixels().filter(|(before, after)| (0..3).any(|i| u16::from(after[i]) + 2 < u16::from(before[i]))).count();
+    let brighter = pixels().filter(|(before, after)| (0..3).any(|i| u16::from(after[i]) > u16::from(before[i]) + 2)).count();
     assert_eq!(darker, 0, "the glow adds light alone");
     assert!(brighter > 1080 * 1920 / 100, "the frame glows: {brighter} pixels are brighter");
     // With FXAA the one last pass does both.
