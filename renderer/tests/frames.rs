@@ -3241,11 +3241,13 @@ fn the_models_follow_the_darkness() {
         assert!(!engine.is_loading(), "nor by its frame");
         let evening = engine.read_pixels().expect("offscreen");
         keep_frame(&evening, 1080, 1920, "model-tiles-evening");
-        let (windows, signs, walls) = (count(&evening, warm), count(&evening, sign), count(&evening, [136, 41, 35]));
-        eprintln!("evening pixels: {windows} of the windows, {signs} of the sign, {walls} of the wall");
+        // A wall takes its light by how it is turned: the face toward the sun and the face away from it.
+        let (lit_walls, shaded_walls) = (count(&evening, [143, 43, 37]), count(&evening, [101, 30, 26]));
+        let (windows, signs, walls) = (count(&evening, warm), count(&evening, sign), lit_walls.min(shaded_walls));
+        eprintln!("evening pixels: {windows} of the windows, {signs} of the sign, {lit_walls} and {shaded_walls} of the wall's two faces");
         assert!(windows > 1_000, "the whole box burns in its light's colour: {windows}");
         assert!(signs > 1_000, "and the sign in its own: {signs}");
-        assert!(walls > 100, "the wall takes its share of the night's tint: {walls}");
+        assert!(walls > 100, "each face of the wall takes its share of the night's tint: {lit_walls} and {shaded_walls}");
     }
 
     // The app's darkness holds through a change of the style, until it is given back.
@@ -3308,7 +3310,7 @@ fn the_compact_model_tiles_draw_as_the_textured_ones() {
         let stats = frame_with_models(&mut engine);
         assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (1, 0), "{stats:?}");
         if version == "compact" {
-            assert_eq!(stats.model_tiles.resident_bytes, 3 * (20 * 12 + 30 * 2), "20 vertices of 12 bytes and 30 indices of 2 a box: {stats:?}");
+            assert_eq!(stats.model_tiles.resident_bytes, 3 * (20 * 20 + 30 * 2), "20 vertices of 20 bytes and 30 indices of 2 a box: {stats:?}");
         }
         keep(&mut engine, "day");
         engine.set_darkness(Some(0.4));
