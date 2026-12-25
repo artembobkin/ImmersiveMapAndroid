@@ -10,11 +10,11 @@
 //! so it runs and is tested on the machine it is written on too. A host
 //! hands the engine its window and its gestures.
 
+pub mod bloom;
 pub mod camera_follow;
 pub mod camera_motion;
 pub mod engine;
 pub mod frame;
-pub mod fxaa;
 pub mod globe;
 pub mod ground_fog;
 pub mod ground_scale;
@@ -23,6 +23,7 @@ pub mod labels;
 pub mod layers;
 pub mod output;
 pub mod pins;
+pub mod post_processing;
 pub mod model_tiles;
 pub mod relief;
 pub mod render_layer;

@@ -232,7 +232,7 @@ impl FramePass {
     }
 
     /// The pass that ends a frame drawn into a picture of the engine's own
-    /// (`fxaa`): it reads that picture and writes every pixel of the
+    /// (`post_processing`): it reads that picture and writes every pixel of the
     /// screen's, of `format`, which it leaves in `left_in`. It has no depth.
     pub fn last(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout) -> Result<FramePass, VulkanError> {
         use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
@@ -256,6 +256,34 @@ impl FramePass {
         ];
         // Safety: the description lives through the call.
         let raw = unsafe { device.raw().create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }.map_err(VulkanError::at("the last pass"))?;
+        Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color: format, world_samples: vk::SampleCountFlags::TYPE_1, has_color: true })))
+    }
+
+    /// A pass between the frame's and the last (`bloom`): it reads the
+    /// picture the pass before it drew and writes every texel of one image
+    /// of `format`, which the pass after it reads. It is one half
+    /// (`Subpass::World`) with no depth, and what the image held is not kept.
+    pub fn filter(device: &Arc<Device>, name: &str, format: vk::Format) -> Result<FramePass, VulkanError> {
+        use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+        let attachments = [vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(Layout::UNDEFINED)
+            .final_layout(Layout::SHADER_READ_ONLY_OPTIMAL)];
+        let references = [vk::AttachmentReference { attachment: 0, layout: Layout::COLOR_ATTACHMENT_OPTIMAL }];
+        let subpasses = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&references)];
+        let (stage, written) = (Stage::COLOR_ATTACHMENT_OUTPUT, Access::COLOR_ATTACHMENT_WRITE);
+        // The pass before wrote what this one reads, and the frame before read the image this one writes. The pass after reads it.
+        let dependencies = [
+            vk::SubpassDependency::default().src_subpass(vk::SUBPASS_EXTERNAL).dst_subpass(0).src_stage_mask(Stage::FRAGMENT_SHADER | stage).src_access_mask(Access::SHADER_READ | written).dst_stage_mask(Stage::FRAGMENT_SHADER | stage).dst_access_mask(Access::SHADER_READ | written),
+            vk::SubpassDependency::default().src_subpass(0).dst_subpass(vk::SUBPASS_EXTERNAL).src_stage_mask(stage).src_access_mask(written).dst_stage_mask(Stage::FRAGMENT_SHADER).dst_access_mask(Access::SHADER_READ),
+        ];
+        // Safety: the description lives through the call.
+        let raw = unsafe { device.raw().create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }.map_err(VulkanError::at(name))?;
         Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color: format, world_samples: vk::SampleCountFlags::TYPE_1, has_color: true })))
     }
 

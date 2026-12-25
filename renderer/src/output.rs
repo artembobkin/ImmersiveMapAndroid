@@ -11,7 +11,7 @@ use std::sync::Arc;
 use ash::vk;
 
 use crate::frame::{self, FrameContext, Picture, RenderSubsystem};
-use crate::fxaa::Fxaa;
+use crate::post_processing::{PostEffects, PostProcessing};
 use crate::render_layer::RenderPassAvailability;
 use crate::shadow_pass::ShadowTargets;
 use crate::vulkan::passes::{FramePass, Targets};
@@ -73,15 +73,15 @@ pub struct Output {
     ring: Ring,
     pass: FramePass,
     targets: Targets,
-    /// The last pass of a frame smoothed after it is drawn, and the picture the frame is drawn into for it.
-    fxaa: Option<Fxaa>,
+    /// The last pass of a frame that is smoothed or made to glow after it is drawn, and the picture the frame is drawn into for it.
+    post: Option<PostProcessing>,
     target: Target,
     /// The pictures' format and the layout a frame leaves one in, and whether the world's edges are smooth.
     format: vk::Format,
     left_in: vk::ImageLayout,
     smooth: bool,
-    /// Whether the frames are smoothed after they are drawn, as last asked: what a window to come is set up by.
-    wants_fxaa: bool,
+    /// What is done to the frames after they are drawn, as last asked: what a window to come is set up by.
+    wants: PostEffects,
 }
 
 impl Output {
@@ -90,48 +90,57 @@ impl Output {
     /// # Safety
     /// `window` is a live native window, and the caller keeps it longer than the output.
     #[cfg(target_os = "android")]
-    pub unsafe fn window(device: &Arc<Device>, window: *mut vk::ANativeWindow, width: u32, height: u32, smooth: bool, fxaa: bool) -> Result<Output, VulkanError> {
+    pub unsafe fn window(device: &Arc<Device>, window: *mut vk::ANativeWindow, width: u32, height: u32, smooth: bool, effects: PostEffects) -> Result<Output, VulkanError> {
         // Safety: the caller's word.
         let swapchain = unsafe { Swapchain::new(device, window, width, height)? };
-        Output::new(device, swapchain.format(), vk::ImageLayout::PRESENT_SRC_KHR, smooth, fxaa, Target::Window(Box::new(swapchain)))
+        Output::new(device, swapchain.format(), vk::ImageLayout::PRESENT_SRC_KHR, smooth, effects, Target::Window(Box::new(swapchain)))
     }
 
     /// Draws the map `width` by `height` into a picture, turned in it by `turn`, read back with `read_pixels`.
-    pub fn picture(device: &Arc<Device>, width: u32, height: u32, turn: Turn, smooth: bool, fxaa: bool) -> Result<Output, VulkanError> {
+    pub fn picture(device: &Arc<Device>, width: u32, height: u32, turn: Turn, smooth: bool, effects: PostEffects) -> Result<Output, VulkanError> {
         let (width, height) = turn.size((width, height));
         let image = Image::picture(device, PICTURE_FORMAT, width, height)?;
-        Output::new(device, PICTURE_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, smooth, fxaa, Target::Picture(image, turn))
+        Output::new(device, PICTURE_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, smooth, effects, Target::Picture(image, turn))
     }
 
-    fn new(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, fxaa: bool, target: Target) -> Result<Output, VulkanError> {
-        let (pass, targets, fxaa) = Output::passes(device, format, left_in, smooth, fxaa, &target)?;
-        let wants_fxaa = fxaa.is_some();
-        Ok(Output { device: device.clone(), ring: Ring::new(device)?, pass, targets, fxaa, target, format, left_in, smooth, wants_fxaa })
+    fn new(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, effects: PostEffects, target: Target) -> Result<Output, VulkanError> {
+        let (pass, targets, post) = Output::passes(device, format, left_in, smooth, &effects, &target)?;
+        Ok(Output { device: device.clone(), ring: Ring::new(device)?, pass, targets, post, target, format, left_in, smooth, wants: effects })
     }
 
     /// The frame's pass and what it draws into: the target's pictures, or
-    /// with `fxaa` a picture of the engine's own, which the last pass then
-    /// carries onto them. The two passes of the frame differ in nothing a
+    /// with any of `effects` a picture of the engine's own, which the last
+    /// pass then carries onto them. The two passes of the frame differ in nothing a
     /// pipeline is built by, so the pipelines of the one draw in the other.
-    fn passes(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, fxaa: bool, target: &Target) -> Result<(FramePass, Targets, Option<Fxaa>), VulkanError> {
-        if !fxaa {
+    fn passes(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, effects: &PostEffects, target: &Target) -> Result<(FramePass, Targets, Option<PostProcessing>), VulkanError> {
+        if !effects.any() {
             let pass = FramePass::new(device, format, left_in, smooth)?;
             let targets = Targets::new(device, &pass, target.size(), target.turn(), &target.views())?;
             return Ok((pass, targets, None));
         }
-        let fxaa = Fxaa::new(device, format, left_in, target.size(), &target.views())?;
+        let post = PostProcessing::new(device, format, left_in, target.size(), &target.views(), effects)?;
         let pass = FramePass::new(device, format, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, smooth)?;
-        let targets = Targets::new(device, &pass, target.size(), target.turn(), &[fxaa.scene().view()])?;
-        Ok((pass, targets, Some(fxaa)))
+        let targets = Targets::new(device, &pass, target.size(), target.turn(), &[post.scene().view()])?;
+        Ok((pass, targets, Some(post)))
     }
 
-    /// Smooths the frames to come after they are drawn (`fxaa`), or no longer does.
-    pub fn set_fxaa(&mut self, fxaa: bool) -> Result<(), VulkanError> {
-        self.wants_fxaa = fxaa;
-        if fxaa == self.fxaa.is_some() || self.is_parked() {
+    /// Does `effects` to the frames to come after they are drawn
+    /// (`post_processing`): smooths them, makes them glow, or neither. The
+    /// passes are made again only when another of the effects is on or off,
+    /// not for the glow's values.
+    pub fn set_post_effects(&mut self, effects: PostEffects) -> Result<(), VulkanError> {
+        let built = effects.is_built_as(&self.wants);
+        self.wants = effects;
+        if self.is_parked() {
             return Ok(());
         }
-        (self.pass, self.targets, self.fxaa) = Output::passes(&self.device, self.format, self.left_in, self.smooth, fxaa, &self.target)?;
+        if built && effects.any() == self.post.is_some() {
+            if let (Some(post), Some(values)) = (&mut self.post, effects.bloom) {
+                post.set_bloom_values(values);
+            }
+            return Ok(());
+        }
+        (self.pass, self.targets, self.post) = Output::passes(&self.device, self.format, self.left_in, self.smooth, &effects, &self.target)?;
         Ok(())
     }
 
@@ -174,7 +183,7 @@ impl Output {
             return Ok(false);
         }
         self.target = Target::Window(Box::new(swapchain));
-        (self.pass, self.targets, self.fxaa) = Output::passes(&self.device, self.format, self.left_in, self.smooth, self.wants_fxaa, &self.target)?;
+        (self.pass, self.targets, self.post) = Output::passes(&self.device, self.format, self.left_in, self.smooth, &self.wants, &self.target)?;
         Ok(true)
     }
 
@@ -211,10 +220,10 @@ impl Output {
             }
         }
         let views = self.target.views();
-        let pictures = match &mut self.fxaa {
-            Some(fxaa) => {
-                fxaa.resize(&self.device, self.format, self.target.size(), &views)?;
-                vec![fxaa.scene().view()]
+        let pictures = match &mut self.post {
+            Some(post) => {
+                post.resize(&self.device, self.format, self.target.size(), &views)?;
+                vec![post.scene().view()]
             }
             None => views,
         };
@@ -247,11 +256,11 @@ impl Output {
             self.ring.submit(frame, None)?;
             return Ok(false);
         };
-        // A frame smoothed after it is drawn goes into the one picture of the engine's own.
-        let picture = Picture { pass: &self.pass, targets: &self.targets, index: if self.fxaa.is_some() { 0 } else { index }, clear_color, shadows };
+        // A frame smoothed or made to glow after it is drawn goes into the one picture of the engine's own.
+        let picture = Picture { pass: &self.pass, targets: &self.targets, index: if self.post.is_some() { 0 } else { index }, clear_color, shadows };
         frame::draw(&self.device, &frame, &picture, &layers, context, subsystems);
-        if let Some(fxaa) = &self.fxaa {
-            fxaa.draw(&self.device, &frame, index);
+        if let Some(post) = &self.post {
+            post.draw(&self.device, &frame, index);
         }
         match &self.target {
             #[cfg(target_os = "android")]

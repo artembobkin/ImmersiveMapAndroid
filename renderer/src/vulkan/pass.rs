@@ -53,6 +53,14 @@ impl<'a> Pass<'a> {
         Pass::record(device, frame, pass, targets.framebuffer(layer), (targets.width, targets.height), Turn::None, &[value, value])
     }
 
+    /// Begins a pass of the glow's (`FramePass::filter`) into the image of
+    /// `targets`. What it reads lies turned as its image does, so it turns nothing.
+    pub fn begin_filter(device: &'a Device, frame: &Frame, pass: &FramePass, targets: &SideTargets) -> Pass<'a> {
+        // Never read: the pass clears nothing.
+        let value = vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } };
+        Pass::record(device, frame, pass, targets.framebuffer(0), (targets.width, targets.height), Turn::None, &[value])
+    }
+
     /// Begins the last pass (`FramePass::last`) onto a picture of
     /// `targets`. What it reads lies turned as the picture does, so it turns nothing.
     pub fn begin_last(device: &'a Device, frame: &Frame, pass: &FramePass, targets: &LastTargets, picture: usize) -> Pass<'a> {

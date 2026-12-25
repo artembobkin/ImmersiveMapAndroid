@@ -609,7 +609,7 @@ impl MapEngine {
     pub unsafe fn with_window(window: *mut std::ffi::c_void, width: u32, height: u32, pixels_per_point: f64, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let device = open_device(tiles)?;
         // Safety: the caller's word.
-        let output = unsafe { Output::window(&device, window.cast(), width.max(1), height.max(1), settings.smooths_edges(), settings.fxaa_enabled)? };
+        let output = unsafe { Output::window(&device, window.cast(), width.max(1), height.max(1), settings.smooths_edges(), settings.post_effects())? };
         MapEngine::new(device, output, pixels_per_point, tiles, settings)
     }
 
@@ -622,14 +622,14 @@ impl MapEngine {
     /// point: a still of the map, its labels and pins at a screen's sizes.
     pub fn offscreen_scaled(width: u32, height: u32, pixels_per_point: f64, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let device = open_device(tiles)?;
-        let output = Output::picture(&device, width.max(1), height.max(1), Turn::None, settings.smooths_edges(), settings.fxaa_enabled)?;
+        let output = Output::picture(&device, width.max(1), height.max(1), Turn::None, settings.smooths_edges(), settings.post_effects())?;
         MapEngine::new(device, output, pixels_per_point, tiles, settings)
     }
 
     /// The same, with the map turned by `turn` in the picture, as a window's is for a phone held sideways.
     pub fn offscreen_turned(width: u32, height: u32, turn: Turn, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let device = open_device(tiles)?;
-        let output = Output::picture(&device, width.max(1), height.max(1), turn, settings.smooths_edges(), settings.fxaa_enabled)?;
+        let output = Output::picture(&device, width.max(1), height.max(1), turn, settings.smooths_edges(), settings.post_effects())?;
         MapEngine::new(device, output, 1.0, tiles, settings)
     }
 
@@ -1039,8 +1039,8 @@ impl MapEngine {
         if let Err(error) = self.flat_tiles.set_ground_relief(self.output.pass(), settings) {
             log::error!("the ground relief was not changed: {error}");
         }
-        if let Err(error) = self.output.set_fxaa(settings.fxaa_enabled) {
-            log::error!("the frame's smoothing was not changed: {error}");
+        if let Err(error) = self.output.set_post_effects(settings.post_effects()) {
+            log::error!("the frame's post-processing was not changed: {error}");
         }
         self.attribution = self.credit_sources.resolved_attribution(settings);
         self.attribution_settings = settings.attribution.clone();

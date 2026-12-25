@@ -146,6 +146,7 @@ class MainActivity : ComponentActivity() {
             var smooth by remember { mutableStateOf(false) }
             var clearSpace by remember { mutableStateOf(false) }
             var fxaa by remember { mutableStateOf(false) }
+            var bloom by remember { mutableStateOf(false) }
             var notices by remember { mutableStateOf(false) }
             var controls by remember { mutableStateOf(false) }
             var sheet by remember { mutableStateOf(false) }
@@ -254,8 +255,8 @@ class MainActivity : ComponentActivity() {
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF2B1055), Color(0xFFD76D77))))) {
                 // The map is drawn by a style file, the day's or the night's the library ships,
                 // with what the buttons set over it.
-                val settings = remember(debug, night, smooth, clearSpace, fxaa, relief, archive) {
-                    ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).debugPanel(debug).msaa(smooth).fxaa(fxaa).transparentSpace(clearSpace)
+                val settings = remember(debug, night, smooth, clearSpace, fxaa, bloom, relief, archive) {
+                    ImmersiveMapSettings(if (night) ImmersiveMapStyleFile.night else ImmersiveMapStyleFile.day).debugPanel(debug).msaa(smooth).fxaa(fxaa).bloom(bloom).transparentSpace(clearSpace)
                         .groundRelief(isEnabled = relief)
                         // The grid, when it is on, is the tiles of one zoom.
                         .tileGridSettings(zoomRange = 14..14)
@@ -422,6 +423,7 @@ class MainActivity : ComponentActivity() {
                     }) { Text(if (!relief) "Terrain" else surroundings?.let { "No terrain (${it.kind.name.lowercase()})" } ?: "No terrain") }
                     FilledTonalButton(onClick = { clearSpace = !clearSpace }) { Text(if (clearSpace) "Space" else "Clear space") }
                     FilledTonalButton(onClick = { fxaa = !fxaa }) { Text(if (fxaa) "No FXAA" else "FXAA") }
+                    FilledTonalButton(onClick = { bloom = !bloom }) { Text(if (bloom) "No bloom" else "Bloom") }
                     FilledTonalButton(onClick = { notices = true }) { Text("Notices") }
                 }
                 if (notices) Notices(onClose = { notices = false })

@@ -2227,6 +2227,43 @@ fn a_frame_is_smoothed_after_it_is_drawn() {
 }
 
 #[test]
+fn the_bright_parts_of_a_frame_glow() {
+    let position = |engine: &mut MapEngine| engine.set_camera_position(55.752, 37.618, 15.9, 0.4, 1.0).expect("the city");
+    let Some(mut plain) = engine() else { return };
+    position(&mut plain);
+    frame_with_tiles(&mut plain);
+    let drawn = plain.read_pixels().expect("offscreen");
+    // A low threshold, so the day's pale ground glows too and the test needs no night.
+    let glowing = MapSettings { bloom_enabled: true, bloom_threshold: 0.3, bloom_intensity: 1.0, ..day() };
+    let Some(mut lit) = engine_drawing(&tile_settings(), &glowing) else { return };
+    position(&mut lit);
+    frame_with_tiles(&mut lit);
+    validated_frame(&mut lit);
+    let after = lit.read_pixels().expect("offscreen");
+    keep_frame(&after, 1080, 1920, "bloom");
+    // Light is added and none taken: no channel of a pixel is darker than it was drawn, and many are brighter.
+    let pixels = || drawn.as_chunks::<4>().0.iter().zip(after.as_chunks::<4>().0);
+    let darker = pixels().filter(|(before, after)| (0..3).any(|i| after[i] + 2 < before[i])).count();
+    let brighter = pixels().filter(|(before, after)| (0..3).any(|i| after[i] > before[i] + 2)).count();
+    assert_eq!(darker, 0, "the glow adds light alone");
+    assert!(brighter > 1080 * 1920 / 100, "the frame glows: {brighter} pixels are brighter");
+    // With FXAA the one last pass does both.
+    lit.set_settings(&MapSettings { fxaa_enabled: true, ..glowing.clone() });
+    validated_frame(&mut lit);
+    // The switch is taken by a running engine, both ways, and a glow of no intensity is not drawn.
+    plain.set_settings(&glowing);
+    validated_frame(&mut plain);
+    let differing = |a: &[u8], b: &[u8]| a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 2)).count();
+    assert_eq!(differing(&plain.read_pixels().expect("offscreen"), &after), 0, "glowing as the engine made so");
+    plain.set_settings(&MapSettings { bloom_intensity: 0.0, ..glowing.clone() });
+    validated_frame(&mut plain);
+    assert_eq!(differing(&plain.read_pixels().expect("offscreen"), &drawn), 0, "no glow is added at no intensity");
+    plain.set_settings(&day());
+    validated_frame(&mut plain);
+    assert_eq!(differing(&plain.read_pixels().expect("offscreen"), &drawn), 0, "and as drawn again");
+}
+
+#[test]
 fn the_deepest_tiles_ground_is_one_layer() {
     // In the street, among the tileset's deepest tiles.
     let position = |engine: &mut MapEngine| engine.set_camera_position(55.752, 37.618, 17.0, 0.0, 0.6).expect("the street");

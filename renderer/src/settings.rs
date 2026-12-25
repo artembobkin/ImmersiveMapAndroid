@@ -406,6 +406,14 @@ pub struct MapSettings {
     pub multisample_count: u32,
     /// Whether the finished frame is smoothed along its edges (`postProcessing.fxaaEnabled`, `fxaa`).
     pub fxaa_enabled: bool,
+    /// Whether the bright parts of the finished frame glow (`postProcessing.bloomEnabled`, `bloom`).
+    pub bloom_enabled: bool,
+    /// The glow's values, read while it is on: the brightness a pixel glows
+    /// from, how much of the glow is added and how far it spreads
+    /// (`postProcessing.bloomThreshold`, `bloomIntensity`, `bloomScatter`).
+    pub bloom_threshold: f64,
+    pub bloom_intensity: f64,
+    pub bloom_scatter: f64,
     /// How far past the ground the camera sees the far rings' pictures
     /// reach, as a share of it (`tiles.coverage.rasterBandMarginShare`).
     pub raster_band_margin_share: f64,
@@ -724,6 +732,10 @@ struct AttributionCreditRepr {
 struct PostProcessingRepr {
     fxaa_enabled: bool,
     multisample_count: u32,
+    bloom_enabled: bool,
+    bloom_threshold: f64,
+    bloom_intensity: f64,
+    bloom_scatter: f64,
 }
 
 #[derive(Deserialize)]
@@ -999,6 +1011,14 @@ impl MapSettings {
         self.multisample_count > 1
     }
 
+    /// What is done to a finished frame (`fxaa_enabled`, `bloom_enabled`
+    /// with the glow's values). A glow of no intensity adds nothing, so it
+    /// is not done.
+    pub fn post_effects(&self) -> crate::post_processing::PostEffects {
+        let bloom = crate::bloom::BloomValues { threshold: self.bloom_threshold as f32, scatter: self.bloom_scatter as f32, intensity: self.bloom_intensity as f32 };
+        crate::post_processing::PostEffects { fxaa: self.fxaa_enabled, bloom: (self.bloom_enabled && self.bloom_intensity > 0.0).then_some(bloom) }
+    }
+
     pub fn from_style_file(bytes: &[u8], system_language: &str) -> Result<MapSettings, SettingsError> {
         let file = map_style_file::read(bytes).map_err(SettingsError::File)?;
         let settings = map_style_file::to_engine_json(&file.settings);
@@ -1147,6 +1167,10 @@ impl MapSettings {
             },
             multisample_count: repr.post_processing.multisample_count,
             fxaa_enabled: repr.post_processing.fxaa_enabled,
+            bloom_enabled: repr.post_processing.bloom_enabled,
+            bloom_threshold: repr.post_processing.bloom_threshold,
+            bloom_intensity: repr.post_processing.bloom_intensity,
+            bloom_scatter: repr.post_processing.bloom_scatter,
             raster_band_margin_share: repr.tiles.coverage.raster_band_margin_share,
             rasterization: repr.tiles.rasterization,
             tile_loading: TileLoadingSettings {
@@ -1368,6 +1392,10 @@ mod tests {
         let rgba = r#"{"3":[0.1,0.2,0.3,1]}"#;
         let paths: &[(&str, &str)] = &[
             ("postProcessing.fxaaEnabled", "true"),
+            ("postProcessing.bloomEnabled", "true"),
+            ("postProcessing.bloomThreshold", "0.5"),
+            ("postProcessing.bloomIntensity", "1.5"),
+            ("postProcessing.bloomScatter", "0.25"),
             ("tileGrid.zoomRange", "[3,18]"),
             ("tileGrid.minimumTileScreenPoints", "32"),
             ("tileGrid.labelMinimumTileScreenPoints", "64"),
@@ -1570,6 +1598,7 @@ mod tests {
         assert_eq!(settings.render_loop, RenderLoopSettings { force_continuous_rendering: true, interaction_frames_per_second: 90, label_fade_frames_per_second: 20 });
         assert!(!settings.labels.is_prepared);
         assert!(settings.fxaa_enabled);
+        assert_eq!((settings.bloom_enabled, settings.bloom_threshold, settings.bloom_intensity, settings.bloom_scatter), (true, 0.5, 1.5, 0.25));
         assert_eq!(settings.overview.source, OverviewSource::Url("https://example.org/overview.pmtiles".to_owned()));
         assert_eq!(settings.ground_flattening, GroundFlatteningSettings { is_enabled: true, from_tile_zoom: Some(14), grid: 32, grid_by_tile_zoom: [(12, 128), (13, 64)].into() });
         let badge = &settings.attribution;

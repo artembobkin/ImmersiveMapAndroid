@@ -1404,6 +1404,24 @@ class ImmersiveMapSettings private constructor(
      */
     fun fxaa(isEnabled: Boolean = true) = changed("postProcessing.fxaaEnabled" to isEnabled.json())
 
+    /**
+     * A glow around the bright parts of the frame: lit windows, lamps,
+     * illuminated spires. Off in the engine's style files. [threshold] is
+     * how bright a pixel must be to glow (0 to 1), [intensity] how much of
+     * the glow is added, [scatter] how far it spreads (0 a tight halo, 1
+     * the widest haze), and null leaves one as it is. The frame is read
+     * with its labels and pins in it, so a bright label glows too. It
+     * costs five passes over small pictures, one more over every pixel and
+     * a picture of the map's size to draw the frame into first, the last
+     * two shared with [fxaa] when both are on.
+     */
+    fun bloom(isEnabled: Boolean = true, threshold: Float? = null, intensity: Float? = null, scatter: Float? = null) = changed(
+        "postProcessing.bloomEnabled" to isEnabled.json(),
+        "postProcessing.bloomThreshold" to threshold?.json(),
+        "postProcessing.bloomIntensity" to intensity?.json(),
+        "postProcessing.bloomScatter" to scatter?.json(),
+    )
+
     /** Both smoothings at once: [fxaa], and the samples a pixel of the world is drawn with, 1 or 4 ([msaa]). Null leaves one as it is. */
     fun postProcessingSettings(fxaaEnabled: Boolean? = null, multisampleCount: Int? = null) = changed(
         "postProcessing.fxaaEnabled" to fxaaEnabled?.json(),

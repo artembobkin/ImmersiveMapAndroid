@@ -279,7 +279,13 @@ impl Image {
         }
     }
 
-    /// The frame as its own pass draws it, read by the pass that carries it onto the screen's picture (`fxaa`).
+    /// A picture of the glow's (`bloom`): one pass draws it whole, and the next reads it.
+    pub fn filtered(device: &Arc<Device>, format: vk::Format, width: u32, height: u32) -> Result<Image, VulkanError> {
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
+        Image::new(device, "a picture of the glow", format, width, height, usage, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])
+    }
+
+    /// The frame as its own pass draws it, read by the pass that carries it onto the screen's picture (`post_processing`).
     pub fn scene(device: &Arc<Device>, format: vk::Format, width: u32, height: u32) -> Result<Image, VulkanError> {
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
         Image::new(device, "the frame before the last pass", format, width, height, usage, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])
