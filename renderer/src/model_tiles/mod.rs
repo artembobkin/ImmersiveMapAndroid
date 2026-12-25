@@ -8,7 +8,9 @@
 //! the GPU, and draws each in the scene models' layer. A tile's models are one mesh in the tile's space with one
 //! array of textures, so a tile is one draw under the matrix the map's own
 //! buildings of that tile take, and the models lie on the flat map as the
-//! buildings do. Like the buildings, they draw on the flat map only, from
+//! buildings do. A tile of version 7 of the format (`CompactTile`) has no
+//! texture: its colours are in its vertices, and its 16-bit indices count from
+//! their model's first vertex, so it is a draw a model, by pipelines of its own. Like the buildings, they draw on the flat map only, from
 //! the settings' zoom on, each tile coming up out of the ground.
 //!
 //! Which tiles those are is the map's own answer: the rings the map draws
@@ -34,7 +36,7 @@
 //! them, the hidden ones too, since the app stands a model of its own there.
 //! Those of a hidden model cast nothing either (`DrawnModels::hidden`).
 //!
-//! The shader is the core's `model-tile.wgsl`. A tile's textures are ASTC
+//! The shader is the core's `model-tile.wgsl`. The textures of a tile of version 6 are ASTC
 //! where the GPU samples it, and decoded as the tile loads elsewhere. The
 //! evening and the night are a uniform of the frame (`lighting`): a change
 //! of the darkness loads nothing.
@@ -54,7 +56,7 @@ use map_camera::SurfaceMode;
 use map_frame::planner::Slot;
 use map_frame::pyramid::Distance;
 use map_geo::matrix::{self, Mat4};
-use model_tile::ModelTileContents;
+use model_tile::{CompactTile, ModelTileContents, ModelTileFormatError};
 
 use lighting::LIGHTING_BYTES;
 use planner::{Tile, TileState};
@@ -109,12 +111,14 @@ pub const DRAW_BYTES: usize = 80;
 
 const SHADER: &str = "scene-models/shaders/model-tile.wgsl";
 
-/// A model tile on the GPU: one vertex buffer, one index buffer and one
-/// array of textures for every model of the tile.
+/// A model tile on the GPU: one vertex buffer, one index buffer and, for a
+/// tile of version 6 of the format, one array of textures for every model of the tile.
 pub struct ModelTileMesh {
     pub tile: Tile,
-    /// Every index of the tile: what one draw of it takes.
+    /// Every index of the tile.
     pub index_count: u32,
+    /// What a draw of the whole tile takes: one run of a tile of version 6, a run a model of version 7.
+    whole: Runs,
     /// The bounds of the whole tile, in tile space.
     pub bounds_minimum: [f32; 3],
     pub bounds_maximum: [f32; 3],
@@ -123,15 +127,26 @@ pub struct ModelTileMesh {
     /// The ids of the tile's models, letter for letter as the buildings they stand in for name them.
     pub model_ids: BTreeSet<String>,
     /// The tile's models in the order of the index buffer, each with its
-    /// range of it: what the frame leaves a hidden model out by. Empty when
+    /// run of it: what the frame leaves a hidden model out by. Empty when
     /// the tile's table does not cut the index buffer into whole triangles
     /// (the format does not promise it): the tile then draws whole, and
     /// none of its models can be hidden.
-    pub models: Vec<(String, Range<u32>)>,
+    pub models: Vec<(String, Run)>,
     vertices: Buffer,
     indices: Buffer,
-    /// The array of the tile's textures and how it is read.
-    material: Group,
+    /// The array of the tile's textures and how it is read, `None` for a tile of version 7, which has its colours in its vertices.
+    material: Option<Group>,
+}
+
+impl ModelTileMesh {
+    /// Whether the tile is of version 7 of the format: which vertices, indices and pipelines it draws with.
+    pub fn is_compact(&self) -> bool {
+        self.material.is_none()
+    }
+
+    fn index_type(&self) -> vk::IndexType {
+        if self.is_compact() { vk::IndexType::UINT16 } else { vk::IndexType::UINT32 }
+    }
 }
 
 /// The format of ASTC blocks of an edge, `None` for an edge the engine has no format for.
@@ -177,18 +192,63 @@ enum MakeError {
     Gpu(VulkanError),
 }
 
+impl From<ModelTileFormatError> for MakeError {
+    fn from(error: ModelTileFormatError) -> MakeError {
+        MakeError::Unreadable(error.to_string())
+    }
+}
+
+/// Refuses a tile whose bytes say they are another's.
+fn check_place(tile: Tile, (zoom, x, y): (u32, u32, u32)) -> Result<(), MakeError> {
+    if (i64::from(zoom), i64::from(x), i64::from(y)) != (i64::from(tile.z), i64::from(tile.x), i64::from(tile.y)) {
+        return Err(MakeError::Unreadable(format!("the tile says it is {zoom}/{x}/{y}")));
+    }
+    Ok(())
+}
+
 impl Maker {
+    /// The mesh of a tile's bytes, of either version of the format, and the bytes it holds on the GPU.
     fn mesh(&self, tile: Tile, bytes: &[u8]) -> Result<(ModelTileMesh, u64), MakeError> {
-        let unreadable = |error: model_tile::ModelTileFormatError| MakeError::Unreadable(error.to_string());
-        let contents = ModelTileContents::decode(bytes).map_err(unreadable)?;
-        if (contents.zoom as i32, contents.x as i32, contents.y as i32) != (tile.z, tile.x, tile.y) {
-            return Err(MakeError::Unreadable(format!("the tile says it is {}/{}/{}", contents.zoom, contents.x, contents.y)));
+        if model_tile::format_version(bytes) == Some(CompactTile::VERSION) { self.compact_mesh(tile, bytes) } else { self.textured_mesh(tile, bytes) }
+    }
+
+    /// A tile of version 7: its vertices and indices decoded into what the GPU draws, and no texture.
+    fn compact_mesh(&self, tile: Tile, bytes: &[u8]) -> Result<(ModelTileMesh, u64), MakeError> {
+        let contents = CompactTile::decode(bytes)?;
+        check_place(tile, (contents.zoom, contents.x, contents.y))?;
+        if contents.vertices.is_empty() || contents.indices.is_empty() {
+            return Err(MakeError::Unreadable("a tile with no geometry".to_owned()));
         }
+        let indices: Vec<u8> = contents.indices.iter().flat_map(|index| index.to_ne_bytes()).collect();
+        let name = format!("model tile {}/{}/{}", tile.z, tile.x, tile.y);
+        let vertex_buffer = Buffer::with_contents(&self.device, &name, vk::BufferUsageFlags::VERTEX_BUFFER, &contents.vertices).map_err(MakeError::Gpu)?;
+        let index_buffer = Buffer::with_contents(&self.device, &name, vk::BufferUsageFlags::INDEX_BUFFER, &indices).map_err(MakeError::Gpu)?;
+        let models = model_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_index, model.index_count, model.first_vertex)), contents.indices.len());
+        let mesh = ModelTileMesh {
+            tile,
+            index_count: contents.indices.len() as u32,
+            whole: runs_without(&models, &BTreeSet::new()).into(),
+            bounds_minimum: contents.bounds_minimum,
+            bounds_maximum: contents.bounds_maximum,
+            position_matrix: contents.position_matrix().map(f64::from),
+            model_ids: contents.models.iter().map(|model| model.id.clone()).collect(),
+            models,
+            vertices: vertex_buffer,
+            indices: index_buffer,
+            material: None,
+        };
+        Ok((mesh, (contents.vertices.len() + indices.len()) as u64))
+    }
+
+    /// A tile of version 6: its blocks as they are stored, and its textures.
+    fn textured_mesh(&self, tile: Tile, bytes: &[u8]) -> Result<(ModelTileMesh, u64), MakeError> {
+        let contents = ModelTileContents::decode(bytes)?;
+        check_place(tile, (contents.zoom, contents.x, contents.y))?;
         let (vertices, indices, blocks) = (&bytes[contents.vertex_range.clone()], &bytes[contents.index_range.clone()], &bytes[contents.texture_range.clone()]);
         if vertices.is_empty() || indices.is_empty() {
             return Err(MakeError::Unreadable("a tile with no geometry".to_owned()));
         }
-        contents.check_geometry(vertices, indices).map_err(unreadable)?;
+        contents.check_geometry(vertices, indices)?;
         let texture = &contents.texture;
         let Some(format) = astc_format(texture.block_edge) else {
             return Err(MakeError::Unreadable(format!("no format for ASTC {0}x{0}", texture.block_edge)));
@@ -204,7 +264,7 @@ impl Maker {
             let levels = texture_levels(texture, |level| texture.layer_byte_count(level));
             (Image::sampled_levels(&self.device, &name, format, size, layers, blocks, &levels).map_err(MakeError::Gpu)?, blocks.len())
         } else {
-            let pixels = model_tile::astc::decode_rgba8(texture, blocks).map_err(unreadable)?;
+            let pixels = model_tile::astc::decode_rgba8(texture, blocks)?;
             let levels = texture_levels(texture, |level| model_tile::astc::rgba8_layer_byte_count(texture, level));
             (Image::sampled_levels(&self.device, &name, vk::Format::R8G8B8A8_UNORM, size, layers, &pixels, &levels).map_err(MakeError::Gpu)?, pixels.len())
         };
@@ -214,14 +274,15 @@ impl Maker {
         let mesh = ModelTileMesh {
             tile,
             index_count: contents.index_count as u32,
+            whole: [Run { indices: 0..contents.index_count as u32, first_vertex: 0 }].into(),
             bounds_minimum: contents.bounds_minimum,
             bounds_maximum: contents.bounds_maximum,
             position_matrix: contents.position_matrix().map(f64::from),
             model_ids: contents.models.iter().map(|model| model.id.clone()).collect(),
-            models: model_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_index, model.index_count)), contents.index_count),
+            models: model_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_index, model.index_count, 0)), contents.index_count),
             vertices: vertex_buffer,
             indices: index_buffer,
-            material,
+            material: Some(material),
         };
         Ok((mesh, (vertices.len() + indices.len() + texture_bytes) as u64))
     }
@@ -248,10 +309,13 @@ struct Pipelines {
     standing: Pipeline,
     /// A tile coming up out of the ground: what is still below it is not drawn.
     rising: Pipeline,
+    /// The same two for the tiles of version 7 of the format.
+    compact_standing: Pipeline,
+    compact_rising: Pipeline,
 }
 
 impl Pipelines {
-    fn new(device: &Arc<Device>, pass: &FramePass, standing_frame: &GroupLayout, draws: &GroupLayout, material: &GroupLayout, lighting: &GroupLayout) -> Result<Pipelines, VulkanError> {
+    fn new(device: &Arc<Device>, pass: &FramePass, standing_frame: &GroupLayout, draws: &GroupLayout, material: &GroupLayout, lighting: &GroupLayout, nothing: &GroupLayout) -> Result<Pipelines, VulkanError> {
         let shader = Shader::new("model tiles", &globe_shader(SHADER, device.capabilities.clip_distances))?;
         let stride = ModelTileContents::VERTEX_STRIDE as u32;
         // The 16 bytes of a vertex, as the shader reads them: the position
@@ -279,62 +343,80 @@ impl Pipelines {
             subpass: Subpass::World,
         };
         let rising = PipelineDescription { name: "model tiles rising", constants: &[("kModelTileClipsBelowGround", 1.0)], ..standing };
-        let mut world = Pipeline::all(device, pass, &[standing, rising])?.into_iter();
-        let mut next = || world.next().expect("two pipelines");
-        Ok(Pipelines { standing: next(), rising: next() })
+        // The 12 bytes of a vertex of version 7: the position in three of
+        // four shorts, the normal in the fourth's place as two bytes on the
+        // octahedron, the colour and the light.
+        let compact = VertexBuffer {
+            stride: CompactTile::VERTEX_STRIDE as u32,
+            is_per_instance: false,
+            attributes: &[(0, vk::Format::R16G16B16A16_UNORM, 0), (1, vk::Format::R8G8_SNORM, CompactTile::NORMAL_OFFSET as u32), (2, vk::Format::R8G8B8A8_UNORM, CompactTile::COLOUR_OFFSET as u32)],
+        };
+        let compact_standing = PipelineDescription { name: "compact model tiles", vertex: "compactModelTileVertex", fragment: "compactModelTileFragment", groups: &[standing_frame, draws, nothing, lighting], buffers: &[compact], ..standing };
+        let compact_rising = PipelineDescription { name: "compact model tiles rising", constants: rising.constants, ..compact_standing };
+        let mut world = Pipeline::all(device, pass, &[standing, rising, compact_standing, compact_rising])?.into_iter();
+        let mut next = || world.next().expect("four pipelines");
+        Ok(Pipelines { standing: next(), rising: next(), compact_standing: next(), compact_rising: next() })
     }
 }
 
-/// The runs of a tile's indices left when some of its models are hidden.
-type Runs = Arc<[Range<u32>]>;
+/// A run of a tile's indices, one draw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub indices: Range<u32>,
+    /// The vertex the indices count from: a model's first in a tile of version 7, 0 in one of version 6.
+    pub first_vertex: u32,
+}
 
-/// The models as ranges of the index buffer, in its order, or none when one
-/// of them does not hold whole triangles inside the buffer.
-fn model_ranges<'a>(models: impl Iterator<Item = (&'a str, usize, usize)>, index_count: usize) -> Vec<(String, Range<u32>)> {
+/// What a frame draws of a tile: all of it, or what is left when some of its models are hidden.
+type Runs = Arc<[Run]>;
+
+/// The models as runs of the index buffer, in its order, or none when one
+/// of them does not hold whole triangles inside the buffer. A model is given
+/// by its id, its first index, its index count and the vertex its indices count from.
+fn model_ranges<'a>(models: impl Iterator<Item = (&'a str, usize, usize, usize)>, index_count: usize) -> Vec<(String, Run)> {
     let mut ranges = Vec::new();
-    for (id, first, count) in models {
+    for (id, first, count, first_vertex) in models {
         if first % 3 != 0 || count % 3 != 0 || first + count > index_count {
             return Vec::new();
         }
-        ranges.push((id.to_owned(), first as u32..(first + count) as u32));
+        ranges.push((id.to_owned(), Run { indices: first as u32..(first + count) as u32, first_vertex: first_vertex as u32 }));
     }
-    ranges.sort_by_key(|(_, range)| range.start);
+    ranges.sort_by_key(|(_, run)| run.indices.start);
     ranges
 }
 
 /// The runs of the models that are not in `hidden`, in the order of
-/// `models`, a model after another in one run.
-fn runs_without(models: &[(String, Range<u32>)], hidden: &BTreeSet<String>) -> Vec<Range<u32>> {
-    let mut runs: Vec<Range<u32>> = Vec::new();
-    for (id, range) in models {
-        if hidden.contains(id) || range.is_empty() {
+/// `models`, a model after another in one run when their indices count from one vertex.
+fn runs_without(models: &[(String, Run)], hidden: &BTreeSet<String>) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for (id, run) in models {
+        if hidden.contains(id) || run.indices.is_empty() {
             continue;
         }
         match runs.last_mut() {
-            Some(last) if last.end == range.start => last.end = range.end,
-            _ => runs.push(range.clone()),
+            Some(last) if last.indices.end == run.indices.start && last.first_vertex == run.first_vertex => last.indices.end = run.indices.end,
+            _ => runs.push(run.clone()),
         }
     }
     runs
 }
 
-/// What the frame draws of a mesh: every index, or the runs left of it.
-fn draw_mesh(pass: &mut Pass<'_>, mesh: &ModelTileMesh, runs: Option<&[Range<u32>]>, record: u32) {
+/// What the frame draws of a mesh, a call a run.
+fn draw_mesh(pass: &mut Pass<'_>, mesh: &ModelTileMesh, runs: &[Run], record: u32) {
     pass.set_vertex_buffer(0, &mesh.vertices, 0);
-    pass.set_index_buffer(&mesh.indices, 0, vk::IndexType::UINT32);
-    match runs {
-        None => pass.draw_indexed(0..mesh.index_count, 0, record..record + 1),
-        Some(runs) => runs.iter().for_each(|run| pass.draw_indexed(run.clone(), 0, record..record + 1)),
+    pass.set_index_buffer(&mesh.indices, 0, mesh.index_type());
+    for run in runs {
+        pass.draw_indexed(run.indices.clone(), run.first_vertex as i32, record..record + 1);
     }
 }
 
 /// A tile the frame draws: its mesh, its record, whether it is still coming
-/// up, and the runs left of it when some of its models are hidden.
+/// up, and its runs, fewer than the whole tile's when some of its models are hidden.
 struct Item {
     mesh: Arc<ModelTileMesh>,
     record: u32,
     is_rising: bool,
-    runs: Option<Runs>,
+    runs: Runs,
 }
 
 /// What a frame's model tiles came to, for the diagnostics and the tests.
@@ -420,6 +502,8 @@ pub struct ModelTilesSubsystem {
     device: Arc<Device>,
     pipelines: Pipelines,
     material_layout: GroupLayout,
+    /// In the textures' place for a tile that has none.
+    nothing: Group,
     sampler: Sampler,
     draws_layout: GroupLayout,
     draws: Buffer,
@@ -479,7 +563,9 @@ impl ModelTilesSubsystem {
         let draws_layout = GroupLayout::new(device, "model tile draws", &[Binding::Storage])?;
         let material_layout = GroupLayout::new(device, "model tile textures", &[Binding::Image, Binding::Sampler])?;
         let lighting_layout = GroupLayout::new(device, "model tile lighting", &[Binding::Uniform])?;
-        let pipelines = Pipelines::new(device, pass, &standing.0, &draws_layout, &material_layout, &lighting_layout)?;
+        let nothing_layout = GroupLayout::new(device, "nothing", &[])?;
+        let nothing = Group::new(&nothing_layout, "nothing", &[])?;
+        let pipelines = Pipelines::new(device, pass, &standing.0, &draws_layout, &material_layout, &lighting_layout, &nothing_layout)?;
         let lighting = Buffer::per_frame(device, "model tile lighting", vk::BufferUsageFlags::UNIFORM_BUFFER, LIGHTING_BYTES as u64)?;
         let lighting_group = Group::new(&lighting_layout, "model tile lighting", &[Resource::Buffer(&lighting)])?;
         let (draws, draws_group) = draws_of(device, &draws_layout, 32)?;
@@ -487,6 +573,7 @@ impl ModelTilesSubsystem {
             device: device.clone(),
             pipelines,
             material_layout,
+            nothing,
             // A facade is seen at a slant more often than head on.
             sampler: Sampler::of_levels(device, 4)?,
             draws_layout,
@@ -785,7 +872,8 @@ impl ModelTilesSubsystem {
                 });
                 runs.clone()
             };
-            if runs.as_ref().is_some_and(|runs| runs.is_empty()) {
+            let runs = runs.unwrap_or_else(|| mesh.whole.clone());
+            if runs.is_empty() {
                 continue;
             }
             let (placed, scale) = placement(&view.presentation.flat, mesh.tile, drawn_tile.wrap);
@@ -825,8 +913,10 @@ impl ModelTilesSubsystem {
             return;
         }
         let standing = self.standing.lock().expect("the standing frame");
-        for (pipeline, rising) in [(&self.pipelines.standing, false), (&self.pipelines.rising, true)] {
-            if !self.items.iter().any(|item| item.is_rising == rising) {
+        let pipelines = &self.pipelines;
+        for (pipeline, compact, rising) in [(&pipelines.standing, false, false), (&pipelines.compact_standing, true, false), (&pipelines.rising, false, true), (&pipelines.compact_rising, true, true)] {
+            let mut items = self.items.iter().filter(|item| item.is_rising == rising && item.mesh.is_compact() == compact).peekable();
+            if items.peek().is_none() {
                 continue;
             }
             pass.set_pipeline(pipeline);
@@ -834,9 +924,9 @@ impl ModelTilesSubsystem {
             pass.set_group(1, &self.draws_group);
             pass.set_group(3, &self.lighting_group);
             pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
-            for item in self.items.iter().filter(|item| item.is_rising == rising) {
-                pass.set_group(2, &item.mesh.material);
-                draw_mesh(pass, &item.mesh, item.runs.as_deref(), item.record);
+            for item in items {
+                pass.set_group(2, item.mesh.material.as_ref().unwrap_or(&self.nothing));
+                draw_mesh(pass, &item.mesh, &item.runs, item.record);
             }
         }
     }
@@ -890,22 +980,38 @@ mod tests {
 
     #[test]
     fn a_hidden_model_leaves_the_runs_of_the_others() {
-        let models = model_ranges([("a", 0, 30), ("c", 60, 30), ("b", 30, 30), ("a", 90, 30)].into_iter(), 120);
+        let models = model_ranges([("a", 0, 30, 0), ("c", 60, 30, 0), ("b", 30, 30, 0), ("a", 90, 30, 0)].into_iter(), 120);
         assert_eq!(models.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "a"]);
         let hidden = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<BTreeSet<_>>();
-        assert_eq!(runs_without(&models, &hidden(&[])), vec![0..120]);
-        assert_eq!(runs_without(&models, &hidden(&["b"])), [0..30, 60..120]);
+        let run = |indices: Range<u32>, first_vertex| Run { indices, first_vertex };
+        assert_eq!(runs_without(&models, &hidden(&[])), [run(0..120, 0)]);
+        assert_eq!(runs_without(&models, &hidden(&["b"])), [run(0..30, 0), run(60..120, 0)]);
         // Every model of an id goes, and a tile of hidden models alone draws nothing.
-        assert_eq!(runs_without(&models, &hidden(&["a", "elsewhere"])), vec![30..90]);
+        assert_eq!(runs_without(&models, &hidden(&["a", "elsewhere"])), [run(30..90, 0)]);
         assert!(runs_without(&models, &hidden(&["a", "b", "c"])).is_empty());
+        // The models of version 7 count from a vertex each, so each is a run, one with no triangle none.
+        let compact = model_ranges([("a", 0, 30, 0), ("b", 30, 0, 20), ("c", 30, 30, 24)].into_iter(), 60);
+        assert_eq!(runs_without(&compact, &hidden(&[])), [run(0..30, 0), run(30..60, 24)]);
+        assert_eq!(runs_without(&compact, &hidden(&["a"])), [run(30..60, 24)]);
+    }
+
+    /// Each version of the format has its entry points, and the vertex and the lights of version 7 are the ones they read.
+    #[test]
+    fn the_shader_has_the_entry_points_of_both_versions() {
+        let module = naga::front::wgsl::parse_str(&globe_shader(SHADER, false)).expect("the shader parses");
+        for name in ["modelTileVertex", "modelTileFragment", "compactModelTileVertex", "compactModelTileFragment"] {
+            assert!(module.entry_points.iter().any(|entry| entry.name == name), "{name}");
+        }
+        assert_eq!((CompactTile::VERTEX_STRIDE, CompactTile::NORMAL_OFFSET, CompactTile::COLOUR_OFFSET, CompactTile::LIGHT_OFFSET), (12, 6, 8, 11));
+        assert_eq!(usize::from(CompactTile::LIGHT_COUNT), crate::scene::ModelLightingSettings::MAXIMUM_LIGHT_COUNT);
     }
 
     /// The format does not promise whole triangles: such a tile draws whole.
     #[test]
     fn a_table_that_cuts_a_triangle_or_leaves_the_buffer_gives_no_ranges() {
-        assert!(model_ranges([("a", 0, 31)].into_iter(), 90).is_empty());
-        assert!(model_ranges([("a", 1, 30)].into_iter(), 90).is_empty());
-        assert!(model_ranges([("a", 60, 60)].into_iter(), 90).is_empty());
+        assert!(model_ranges([("a", 0, 31, 0)].into_iter(), 90).is_empty());
+        assert!(model_ranges([("a", 1, 30, 0)].into_iter(), 90).is_empty());
+        assert!(model_ranges([("a", 60, 60, 0)].into_iter(), 90).is_empty());
     }
 
     #[test]

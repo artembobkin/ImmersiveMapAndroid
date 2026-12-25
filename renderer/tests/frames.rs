@@ -2979,6 +2979,25 @@ fn model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])]) 
     ModelTile { zoom, x, y, models, bounds_minimum: minimum, bounds_maximum: maximum, vertices, indices, texture }.serialized()
 }
 
+/// The same boxes in a tile of version 7 of the format: no texture, the colour and the light in the vertices.
+fn compact_model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])]) -> Vec<u8> {
+    use model_tile::{CompactModel, CompactTile, CompactVertex};
+    let pieces: Vec<Vec<u8>> = boxes
+        .iter()
+        .enumerate()
+        .map(|(at, &([x0, y0, x1, y1], height, [red, green, blue, alpha]))| {
+            let corners = [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0], [x0, y0, height], [x1, y0, height], [x1, y1, height], [x0, y1, height]];
+            let faces: [([usize; 4], [f32; 3]); 5] = [([0, 1, 5, 4], [0.0, -1.0, 0.0]), ([1, 2, 6, 5], [1.0, 0.0, 0.0]), ([2, 3, 7, 6], [0.0, 1.0, 0.0]), ([3, 0, 4, 7], [-1.0, 0.0, 0.0]), ([4, 5, 6, 7], [0.0, 0.0, 1.0])];
+            // The light the texture of version 6 names by its alpha.
+            let light = if alpha >= 240 { CompactTile::UNLIT } else { alpha / 10 };
+            let vertices = faces.iter().flat_map(|(face, normal)| face.map(|corner| CompactVertex { position: corners[corner], normal: *normal, colour: 1, shade: 255, light })).collect();
+            let indices = (0..5).flat_map(|face| [0, 1, 2, 0, 2, 3].map(|corner| face * 4 + corner)).collect();
+            CompactModel { id: format!("box {at}"), latitude: 0.0, longitude: 0.0, altitude_meters: 0.0, replaced_buildings: Vec::new(), colours: vec![[0; 3], [red, green, blue]], vertices, indices }.piece().expect("a model's piece")
+        })
+        .collect();
+    model_tile::compact::assemble(zoom, x, y, pieces.iter().map(Vec::as_slice))
+}
+
 /// The tile of `zoom` a coordinate lies in.
 fn tile_at(zoom: u32, latitude: f64, longitude: f64) -> (u32, u32) {
     let side = f64::from(1u32 << zoom);
@@ -2994,6 +3013,11 @@ fn model_archive(name: &str, zooms: &[u32]) -> PathBuf {
 
 /// The same archive, its boxes in turn with these alphas, the codes of their lights.
 fn lit_model_archive(name: &str, zooms: &[u32], alphas: [u8; 3]) -> PathBuf {
+    model_archive_of(name, zooms, alphas, model_tile_of)
+}
+
+/// The same archive, its tiles written by `tile_of`: of a version of the format, or damaged.
+fn model_archive_of(name: &str, zooms: &[u32], alphas: [u8; 3], tile_of: impl Fn(u32, u32, u32, &[([f32; 4], f32, [u8; 4])]) -> Vec<u8>) -> PathBuf {
     let (latitude, longitude) = (55.7539f64, 37.6208f64);
     let mut tiles = Vec::new();
     for &zoom in zooms {
@@ -3013,7 +3037,7 @@ fn lit_model_archive(name: &str, zooms: &[u32], alphas: [u8; 3]) -> PathBuf {
                 ([west, south, west + unit, south + unit], unit * (1.0 + at as f32 * 0.4), [red, green, blue, alphas[at % 3]])
             })
             .collect();
-        tiles.push(pmtiles::WriterTile { z: zoom as u8, x, y, data: model_tile_of(zoom, x, y, &boxes) });
+        tiles.push(pmtiles::WriterTile { z: zoom as u8, x, y, data: tile_of(zoom, x, y, &boxes) });
     }
     let folder = std::env::temp_dir().join(format!("immersivemap-model-archives-{}", std::process::id()));
     std::fs::create_dir_all(&folder).expect("a folder");
@@ -3196,6 +3220,102 @@ fn the_models_follow_the_darkness() {
     engine.set_settings(&settings(day(), &coded));
     assert_eq!(engine.darkness(), 0.0);
     let _ = (std::fs::remove_file(plain), std::fs::remove_file(coded), std::fs::remove_file(ground));
+}
+
+/// The tiles of version 7 of the format draw the picture of the same
+/// models in version 6: by day, by the evening's lights, coming up out of the
+/// ground, and with a model hidden.
+#[test]
+fn the_compact_model_tiles_draw_as_the_textured_ones() {
+    // A wall, the light of the code 0 in its own colour, and a sign (17) in the model's.
+    let alphas = [255, 5, 175];
+    let archives = [lit_model_archive("textured", &[14], alphas), model_archive_of("compact", &[14], alphas, compact_model_tile_of)];
+    // As in `the_models_follow_the_darkness`: a map's archive that is there, its only tile out of view.
+    let ground = archives[0].with_file_name("compact-ground.pmtiles");
+    let tile = pmtiles::WriterTile { z: 15, x: 0, y: 0, data: building_tile_of(40) };
+    std::fs::write(&ground, pmtiles::write_archive(vec![tile], pmtiles::Compression::None, pmtiles::TileType::Mvt).expect("an archive")).expect("the archive written");
+    let settings = |archive: &Path| {
+        let mut settings = day();
+        settings.tile_source = TileArchiveLocation::File(ground.clone().into());
+        settings.building_tiles.source = None;
+        settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
+        settings
+    };
+    let mut pictures = Vec::new();
+    for (archive, version) in archives.iter().zip(["textured", "compact"]) {
+        let Some(mut engine) = engine_drawing(&tile_settings(), &settings(archive)) else { return };
+        starless(&mut engine);
+        let mut scene = engine.scene_settings();
+        scene.extrusion.rise_seconds = 2.0;
+        engine.set_scene_settings(scene);
+        engine.set_frame_time(Some(10.0));
+        engine.set_camera_position(55.7539, 37.6208, 14.6, 0.4, 0.9).expect("Moscow");
+        let mut taken = Vec::new();
+        let mut keep = |engine: &mut MapEngine, name: &str| {
+            let pixels = engine.read_pixels().expect("offscreen");
+            keep_frame(&pixels, 1080, 1920, &format!("model-tiles-{version}-{name}"));
+            taken.push((name.to_owned(), pixels));
+        };
+        // The rise starts with the frame that first draws the tile.
+        let started = Instant::now();
+        while validated_frame(&mut engine).model_tiles.drawn == 0 {
+            assert!(started.elapsed() < Duration::from_secs(60), "the {version} tile did not land in a minute");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        engine.set_frame_time(Some(11.0));
+        validated_frame(&mut engine);
+        assert!(engine.is_fading(), "rising");
+        keep(&mut engine, "rising");
+        engine.set_frame_time(Some(14.0));
+        let stats = frame_with_models(&mut engine);
+        assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (1, 0), "{stats:?}");
+        if version == "compact" {
+            assert_eq!(stats.model_tiles.resident_bytes, 3 * (20 * 12 + 30 * 2), "20 vertices of 12 bytes and 30 indices of 2 a box: {stats:?}");
+        }
+        keep(&mut engine, "day");
+        engine.set_darkness(Some(0.4));
+        validated_frame(&mut engine);
+        assert!(!engine.is_loading(), "nothing is loaded for the darkness");
+        keep(&mut engine, "evening");
+        engine.set_hidden_model_ids(["box 1".to_owned()]);
+        validated_frame(&mut engine);
+        keep(&mut engine, "hidden");
+        pictures.push(taken);
+    }
+    let [textured, compact] = &pictures[..] else { panic!("two versions") };
+    for ((name, textured), (_, compact)) in textured.iter().zip(compact) {
+        let apart = textured.chunks(4).zip(compact.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3)).count();
+        eprintln!("{name}: {apart} pixels apart");
+        assert!(apart < 500, "{name}: the same picture of both versions: {apart}");
+    }
+    // Told apart from each other, each picture shows the models at all.
+    for pair in compact.windows(2) {
+        assert!(differing_pixels(&pair[0].1, &pair[1].1) > 1_000, "{} and {} are two pictures", pair[0].0, pair[1].0);
+    }
+    for path in archives.iter().chain([&ground]) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// A damaged tile of version 7, or one that says it is another, draws nothing and stops nothing.
+#[test]
+fn a_damaged_compact_tile_draws_nothing() {
+    type Damage = fn(&mut Vec<u8>);
+    let damages: [(&str, Damage); 3] = [("cut", |tile| tile.truncate(tile.len() - 1)), ("elsewhere", |tile| tile[12] ^= 1), ("index", |tile| *tile.last_mut().expect("a byte") = 0xFF)];
+    for (name, damage) in damages {
+        let archive = model_archive_of(&format!("damaged-{name}"), &[14], [255; 3], |zoom, x, y, boxes| {
+            let mut tile = compact_model_tile_of(zoom, x, y, boxes);
+            damage(&mut tile);
+            tile
+        });
+        let mut settings = day();
+        settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
+        let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
+        engine.set_camera_position(55.7539, 37.6208, 14.6, 0.4, 0.9).expect("Moscow");
+        let stats = frame_with_models(&mut engine);
+        assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending, stats.model_tiles.resident_bytes), (0, 0, 0), "{name}: {stats:?}");
+        let _ = std::fs::remove_file(archive);
+    }
 }
 
 fn varint(out: &mut Vec<u8>, mut value: u64) {
