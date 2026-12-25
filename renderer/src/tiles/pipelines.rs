@@ -172,7 +172,15 @@ impl FlatTileClass {
             shader: tile,
             constants,
             vertex: "tileVertex",
-            fragment: if self.is_road() { "tileRoadFragment" } else { "tileFragment" },
+            // A blended road on the plane writes the plane's depth at its
+            // pixel (`tileRoadBlendedFragment`), so two fragments of one rank
+            // carry one depth and a pixel takes one of them. On the relief
+            // the ground is no plane, and the road keeps its triangle's depth.
+            fragment: match self {
+                FlatTileClass::RoadBlended if !relief => "tileRoadBlendedFragment",
+                _ if self.is_road() => "tileRoadFragment",
+                _ => "tileFragment",
+            },
             groups,
             buffers,
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
