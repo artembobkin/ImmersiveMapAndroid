@@ -3019,13 +3019,14 @@ fn model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])]) 
 
 /// The same boxes in a tile of version 7 of the format: no texture, the colour and the light in the vertices.
 fn compact_model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])]) -> Vec<u8> {
-    compact_model_tile_casting(zoom, x, y, boxes, |_| false)
+    compact_model_tile_casting(zoom, x, y, boxes, |_, _, _| None)
 }
 
-/// The same tile, the boxes `casts` names standing in for no building: each
-/// casts a shadow of its own, by a shadow mesh of its walls and its roof.
-fn compact_model_tile_casting(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])], casts: impl Fn(usize) -> bool) -> Vec<u8> {
-    use model_tile::{CompactModel, CompactShadow, CompactTile, CompactVertex};
+/// The same tile, the boxes `shadow_of` gives a mesh for standing in for no
+/// building: each casts a shadow of its own by the mesh, which is given the
+/// box's place in the archive, its square and its height.
+fn compact_model_tile_casting(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])], shadow_of: impl Fn(usize, [f32; 4], f32) -> Option<model_tile::CompactShadow>) -> Vec<u8> {
+    use model_tile::{CompactModel, CompactTile, CompactVertex};
     let pieces: Vec<Vec<u8>> = boxes
         .iter()
         .enumerate()
@@ -3036,7 +3037,7 @@ fn compact_model_tile_casting(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32
             let light = if alpha >= 240 { CompactTile::UNLIT } else { alpha / 10 };
             let vertices = faces.iter().flat_map(|(face, normal)| face.map(|corner| CompactVertex { position: corners[corner], normal: *normal, colour: 1, shade: 255, light, wall: [0, 0], window: 0, glass: [0; 3] })).collect();
             let indices = (0..5).flat_map(|face| [0, 1, 2, 0, 2, 3].map(|corner| face * 4 + corner)).collect();
-            let shadow = casts(at).then(|| CompactShadow { positions: corners.to_vec(), indices: faces.iter().flat_map(|(face, _)| [0, 1, 2, 0, 2, 3].map(|corner| face[corner] as u32)).collect() });
+            let shadow = shadow_of(at, [x0, y0, x1, y1], height);
             CompactModel { id: format!("box {at}"), latitude: 0.0, longitude: 0.0, altitude_meters: 0.0, replaced_buildings: Vec::new(), colours: vec![[0; 3], [red, green, blue]], vertices, indices, shadow }.piece().expect("a model's piece")
         })
         .collect();
@@ -3044,17 +3045,39 @@ fn compact_model_tile_casting(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32
 }
 
 /// A model that stands in for no building has no building's box to cast its
-/// shadow: it casts by the shadow mesh its piece carries, beside a model
-/// that casts nothing itself, and not while the app hides it.
+/// shadow: it casts by the shadow mesh its piece carries, whatever it is
+/// drawn by, on the models beside it, which cast nothing themselves, and not
+/// while the app hides it.
 #[test]
 fn a_model_that_stands_in_for_no_building_casts_a_shadow_of_its_own() {
+    use model_tile::CompactShadow;
     let alphas = [255; 3];
-    // The middle box of the three is the object.
-    let archives = [model_archive_of("houses", &[14], alphas, compact_model_tile_of), model_archive_of("object", &[14], alphas, |zoom, x, y, boxes| compact_model_tile_casting(zoom, x, y, boxes, |at| at == 1))];
+    // The first box casts in both archives, by a speck under itself that
+    // shades nothing in sight: the light's windows are drawn in both, and
+    // the faces are lit the same.
+    let speck = |[west, south, east, north]: [f32; 4]| {
+        let (x, y, size) = ((west + east) * 0.5, (south + north) * 0.5, (east - west) * 0.05);
+        CompactShadow { positions: vec![[x, y, 0.0], [x + size, y, 0.0], [x, y + size, 0.0]], indices: vec![0, 1, 2] }
+    };
+    // The middle box of the three casts by a canopy high over all of them.
+    let canopy = |[west, south, east, north]: [f32; 4]| {
+        let reach = (east - west) * 8.0;
+        let height = (east - west) * 3.0;
+        CompactShadow { positions: vec![[west - reach, south - reach, height], [east + reach, south - reach, height], [east + reach, north + reach, height], [west - reach, north + reach, height]], indices: vec![0, 1, 2, 0, 2, 3] }
+    };
+    let archives = [
+        model_archive_of("speck", &[14], alphas, |zoom, x, y, boxes| compact_model_tile_casting(zoom, x, y, boxes, |at, square, _| (at == 0).then(|| speck(square)))),
+        model_archive_of("canopy", &[14], alphas, |zoom, x, y, boxes| compact_model_tile_casting(zoom, x, y, boxes, |at, square, _| match at { 0 => Some(speck(square)), 1 => Some(canopy(square)), _ => None })),
+    ];
+    // As in `the_models_follow_the_darkness`: a map's archive that is there, its only tile out of view.
+    let ground = archives[0].with_file_name("canopy-ground.pmtiles");
+    let tile = pmtiles::WriterTile { z: 15, x: 0, y: 0, data: building_tile_of(40) };
+    std::fs::write(&ground, pmtiles::write_archive(vec![tile], pmtiles::Compression::None, pmtiles::TileType::Mvt).expect("an archive")).expect("the archive written");
     let mut pictures = Vec::new();
-    for (archive, name) in archives.iter().zip(["houses", "object"]) {
-        // On the map's own ground, which takes the shadow, among its buildings, which cast theirs in both.
+    for (archive, name) in archives.iter().zip(["speck", "canopy"]) {
         let mut settings = day();
+        settings.tile_source = TileArchiveLocation::File(ground.clone().into());
+        settings.building_tiles.source = None;
         settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
         settings.scene.extrusion.rise_seconds = 0.0;
         let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
@@ -3077,16 +3100,16 @@ fn a_model_that_stands_in_for_no_building_casts_a_shadow_of_its_own() {
         let hidden = engine.read_pixels().expect("offscreen");
         pictures.push((standing, hidden));
     }
-    let [(houses, houses_hidden), (object, object_hidden)] = &pictures[..] else { panic!("two archives") };
+    let [(speck, speck_hidden), (canopy, canopy_hidden)] = &pictures[..] else { panic!("two archives") };
     let light = |pixel: &[u8]| pixel[..3].iter().map(|&value| u32::from(value)).sum::<u32>();
-    let darker = object.chunks(4).zip(houses.chunks(4)).filter(|(shaded, lit)| light(shaded) + 12 < light(lit)).count();
-    let lighter = object.chunks(4).zip(houses.chunks(4)).filter(|(shaded, lit)| light(shaded) > light(lit) + 12).count();
-    eprintln!("pixels in the object's shadow: {darker}, lighter: {lighter}");
-    assert!(darker > 2_000, "the object's shadow lies: {darker}");
+    let darker = canopy.chunks(4).zip(speck.chunks(4)).filter(|(shaded, lit)| light(shaded) + 12 < light(lit)).count();
+    let lighter = canopy.chunks(4).zip(speck.chunks(4)).filter(|(shaded, lit)| light(shaded) > light(lit) + 12).count();
+    eprintln!("pixels in the canopy's shadow: {darker}, lighter: {lighter}");
+    assert!(darker > 5_000, "the canopy's shadow lies on the models under it: {darker}");
     assert!(lighter < 50, "and nothing else changes: {lighter}");
-    let apart = differing_pixels(houses_hidden, object_hidden);
-    assert!(apart < 50, "a hidden object casts nothing: {apart}");
-    assert!(differing_pixels(object, object_hidden) > 2_000, "and is not drawn");
+    let apart = differing_pixels(speck_hidden, canopy_hidden);
+    assert!(apart < 50, "a hidden model casts nothing: {apart}");
+    assert!(differing_pixels(canopy, canopy_hidden) > 5_000, "and is not drawn");
 }
 
 /// The tile of `zoom` a coordinate lies in.
