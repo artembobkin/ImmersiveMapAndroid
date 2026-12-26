@@ -1343,7 +1343,7 @@ impl MapEngine {
             return;
         }
         let (cache_dir, clears) = self.model_cache.clone();
-        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.flat_tiles.standing_bindings(), self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
+        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.share_casters(), self.flat_tiles.standing_bindings(), self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
             Ok(mut made) => {
                 made.set_hidden_model_ids(self.hidden_model_ids.clone());
                 made.set_local_tiles(self.local_model_tiles.clone());

@@ -67,6 +67,7 @@ use crate::scene_models::math::Volume;
 use crate::settings::ModelArchiveSettings;
 use crate::tiles::archive::Archive;
 use crate::tiles::buildings::{ExtrusionRise, STANDING_DEPTH, STANDING_STENCIL, SharedStanding};
+use crate::tiles::subsystem::SharedCasters;
 use crate::tiles::pipelines::{globe_shader, stencil};
 use crate::tiles::subsystem::SharedGroup;
 use crate::versioned_tiles::source::{Location, TileBytes, VersionedTileSource};
@@ -136,6 +137,45 @@ pub struct ModelTileMesh {
     indices: Buffer,
     /// The array of the tile's textures and how it is read, `None` for a tile of version 7, which has its colours in its vertices.
     material: Option<Group>,
+    /// The meshes the tile's models cast their own shadows by, `None` for a tile none of whose models casts one.
+    shadow: Option<ShadowMesh>,
+}
+
+/// The meshes the models of a tile cast their own shadows by
+/// (`CompactTile::shadow_vertices`): a model that stands in for no building
+/// (a monument, a bridge, a pier) has no building's box to cast for it.
+/// Positions alone, eight bytes a vertex, and 32-bit indices counted from
+/// the first.
+struct ShadowMesh {
+    vertices: Buffer,
+    indices: Buffer,
+    /// The models that cast, each with its run of the indices, in their order.
+    models: Vec<(String, Range<u32>)>,
+}
+
+/// The models of a tile that cast a shadow of their own, each with whole
+/// triangles inside the tile's `index_count` shadow indices. A model is given
+/// by its id, its first shadow index and its count of them.
+fn shadow_ranges<'a>(models: impl Iterator<Item = (&'a str, usize, usize)>, index_count: usize) -> Vec<(String, Range<u32>)> {
+    let mut ranges: Vec<(String, Range<u32>)> =
+        models.filter(|(_, first, count)| *count > 0 && first % 3 == 0 && count % 3 == 0 && first + count <= index_count).map(|(id, first, count)| (id.to_owned(), first as u32..(first + count) as u32)).collect();
+    ranges.sort_by_key(|(_, range)| range.start);
+    ranges
+}
+
+/// The runs of the shadow meshes of the models that are not in `hidden`, neighbours in one.
+fn shadow_runs_without(models: &[(String, Range<u32>)], hidden: &BTreeSet<String>) -> Vec<Range<u32>> {
+    let mut runs: Vec<Range<u32>> = Vec::new();
+    for (id, range) in models {
+        if hidden.contains(id) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(last) if last.end == range.start => last.end = range.end,
+            _ => runs.push(range.clone()),
+        }
+    }
+    runs
 }
 
 impl ModelTileMesh {
@@ -224,6 +264,19 @@ impl Maker {
         let vertex_buffer = Buffer::with_contents(&self.device, &name, vk::BufferUsageFlags::VERTEX_BUFFER, &contents.vertices).map_err(MakeError::Gpu)?;
         let index_buffer = Buffer::with_contents(&self.device, &name, vk::BufferUsageFlags::INDEX_BUFFER, &indices).map_err(MakeError::Gpu)?;
         let models = model_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_index, model.index_count, model.first_vertex)), contents.indices.len());
+        let shadow_models = shadow_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_shadow_index, model.shadow_index_count)), contents.shadow_indices.len());
+        let mut shadow_bytes = 0;
+        let shadow = if shadow_models.is_empty() {
+            None
+        } else {
+            let shadow_indices: Vec<u8> = contents.shadow_indices.iter().flat_map(|index| index.to_ne_bytes()).collect();
+            shadow_bytes = contents.shadow_vertices.len() + shadow_indices.len();
+            Some(ShadowMesh {
+                vertices: Buffer::with_contents(&self.device, &name, vk::BufferUsageFlags::VERTEX_BUFFER, &contents.shadow_vertices).map_err(MakeError::Gpu)?,
+                indices: Buffer::with_contents(&self.device, &name, vk::BufferUsageFlags::INDEX_BUFFER, &shadow_indices).map_err(MakeError::Gpu)?,
+                models: shadow_models,
+            })
+        };
         let mesh = ModelTileMesh {
             tile,
             index_count: contents.indices.len() as u32,
@@ -236,8 +289,9 @@ impl Maker {
             vertices: vertex_buffer,
             indices: index_buffer,
             material: None,
+            shadow,
         };
-        Ok((mesh, (contents.vertices.len() + indices.len()) as u64))
+        Ok((mesh, (contents.vertices.len() + indices.len() + shadow_bytes) as u64))
     }
 
     /// A tile of version 6: its blocks as they are stored, and its textures.
@@ -283,6 +337,7 @@ impl Maker {
             vertices: vertex_buffer,
             indices: index_buffer,
             material: Some(material),
+            shadow: None,
         };
         Ok((mesh, (vertices.len() + indices.len() + texture_bytes) as u64))
     }
@@ -312,10 +367,13 @@ struct Pipelines {
     /// The same two for the tiles of version 7 of the format.
     compact_standing: Pipeline,
     compact_rising: Pipeline,
+    /// The shadow meshes into a window of the light: depth alone, with no fragment stage.
+    caster: Pipeline,
 }
 
 impl Pipelines {
-    fn new(device: &Arc<Device>, pass: &FramePass, standing_frame: &GroupLayout, draws: &GroupLayout, material: &GroupLayout, lighting: &GroupLayout, nothing: &GroupLayout) -> Result<Pipelines, VulkanError> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, standing_frame: &GroupLayout, draws: &GroupLayout, material: &GroupLayout, lighting: &GroupLayout, nothing: &GroupLayout) -> Result<Pipelines, VulkanError> {
         let shader = Shader::new("model tiles", &globe_shader(SHADER, device.capabilities.clip_distances))?;
         let stride = ModelTileContents::VERTEX_STRIDE as u32;
         // The 16 bytes of a vertex, as the shader reads them: the position
@@ -356,8 +414,15 @@ impl Pipelines {
         let compact_standing = PipelineDescription { name: "compact model tiles", vertex: "compactModelTileVertex", fragment: "compactModelTileFragment", groups: &[standing_frame, draws, nothing, lighting], buffers: &[compact], ..standing };
         let compact_rising = PipelineDescription { name: "compact model tiles rising", constants: rising.constants, ..compact_standing };
         let mut world = Pipeline::all(device, pass, &[standing, rising, compact_standing, compact_rising])?.into_iter();
+        // A shadow vertex: the position in three of four shorts, and nothing else.
+        let shadow = VertexBuffer { stride: CompactTile::SHADOW_VERTEX_STRIDE as u32, is_per_instance: false, attributes: &[(0, vk::Format::R16G16B16A16_UNORM, 0)] };
+        let caster = Pipeline::new(
+            device,
+            caster_pass,
+            &PipelineDescription { name: "model tile casters", vertex: "modelTileShadowVertex", fragment: "", groups: &[nothing, draws], buffers: &[shadow], cull: Cull::None, stencil: None, color: Color::Kept, ..standing },
+        )?;
         let mut next = || world.next().expect("four pipelines");
-        Ok(Pipelines { standing: next(), rising: next(), compact_standing: next(), compact_rising: next() })
+        Ok(Pipelines { standing: next(), rising: next(), compact_standing: next(), compact_rising: next(), caster })
     }
 }
 
@@ -420,6 +485,11 @@ struct Item {
     is_rising: bool,
     runs: Runs,
 }
+
+/// A standing tile whose models cast shadows of their own into a window of
+/// the light: its mesh, its record under the window's light, and the runs of
+/// its shadow indices.
+type CasterItem = (Arc<ModelTileMesh>, u32, Vec<Range<u32>>);
 
 /// What a frame's model tiles came to, for the diagnostics and the tests.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -546,6 +616,14 @@ pub struct ModelTilesSubsystem {
     pending: HashSet<Tile>,
     records: Vec<u8>,
     items: Vec<Item>,
+    /// Where the frame says what the models cast themselves, for the light's windows to be drawn by.
+    casters: SharedCasters,
+    /// The standing tiles whose models cast shadows of their own, a window
+    /// of the light after another: the mesh, its record under the window's
+    /// light, and the runs of its shadow indices.
+    caster_items: [Vec<CasterItem>; 2],
+    /// What tells a window's casters from others (`OtherCasters::contents`).
+    caster_contents: [u64; 2],
     /// The ids of the models the app has hidden (`set_hidden_model_ids`).
     hidden: Arc<BTreeSet<String>>,
     /// What is left of the drawn tiles that hold a hidden model, kept while
@@ -561,13 +639,13 @@ impl ModelTilesSubsystem {
     /// where those tiles say which buildings stand.
     /// `cache_dir` is the host's folder for what is kept on disk.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(device: &Arc<Device>, pass: &FramePass, standing: (GroupLayout, SharedGroup), drawn_models: SharedDrawnModels, standing_buildings: SharedStanding, settings: &ModelArchiveSettings, rise_seconds: f64, cache_dir: Option<PathBuf>, clears_disk: bool) -> Result<ModelTilesSubsystem, VulkanError> {
+    pub fn new(device: &Arc<Device>, pass: &FramePass, caster_pass: &FramePass, casters: SharedCasters, standing: (GroupLayout, SharedGroup), drawn_models: SharedDrawnModels, standing_buildings: SharedStanding, settings: &ModelArchiveSettings, rise_seconds: f64, cache_dir: Option<PathBuf>, clears_disk: bool) -> Result<ModelTilesSubsystem, VulkanError> {
         let draws_layout = GroupLayout::new(device, "model tile draws", &[Binding::Storage])?;
         let material_layout = GroupLayout::new(device, "model tile textures", &[Binding::Image, Binding::Sampler])?;
         let lighting_layout = GroupLayout::new(device, "model tile lighting", &[Binding::Uniform])?;
         let nothing_layout = GroupLayout::new(device, "nothing", &[])?;
         let nothing = Group::new(&nothing_layout, "nothing", &[])?;
-        let pipelines = Pipelines::new(device, pass, &standing.0, &draws_layout, &material_layout, &lighting_layout, &nothing_layout)?;
+        let pipelines = Pipelines::new(device, pass, caster_pass, &standing.0, &draws_layout, &material_layout, &lighting_layout, &nothing_layout)?;
         let lighting = Buffer::per_frame(device, "model tile lighting", vk::BufferUsageFlags::UNIFORM_BUFFER, LIGHTING_BYTES as u64)?;
         let lighting_group = Group::new(&lighting_layout, "model tile lighting", &[Resource::Buffer(&lighting)])?;
         let (draws, draws_group) = draws_of(device, &draws_layout, 32)?;
@@ -608,6 +686,9 @@ impl ModelTilesSubsystem {
             pending: HashSet::new(),
             records: Vec::new(),
             items: Vec::new(),
+            casters,
+            caster_items: [Vec::new(), Vec::new()],
+            caster_contents: [0; 2],
             hidden: Arc::default(),
             cuts: HashMap::new(),
             stats: ModelTileStats::default(),
@@ -766,6 +847,7 @@ impl ModelTilesSubsystem {
     fn record(&mut self, context: &FrameContext) {
         self.records.clear();
         self.items.clear();
+        self.caster_items.iter_mut().for_each(Vec::clear);
         self.stats = ModelTileStats::default();
         let Some((_, store)) = &mut self.store else {
             *self.drawn_models.lock().expect("the drawn models") = DrawnModels::default();
@@ -851,6 +933,10 @@ impl ModelTilesSubsystem {
         self.stats = ModelTileStats { wanted: self.wanted_tiles.len(), pending: self.pending.len(), drawn: 0, resident_bytes: 0 };
         let depth_bias = settings.depth_bias_at(context.planning_zoom) as f32;
         let volume = Volume::new(&view.camera.projection_view);
+        // The light's windows are the plane's.
+        let shadows = context.shadows.filter(|_| view.presentation.surface_mode == SurfaceMode::Flat);
+        let lights = shadows.map(|shadows| [Some(&shadows.near), shadows.far.as_ref()]).unwrap_or([None, None]).map(|window| window.map(|window| (window.light_projection_view, Volume::new(&window.light_projection_view))));
+        let mut caster_contents = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
         // A drawn tile, in view or not, names its models. A tile not yet in names nothing, and the buildings stand.
         let mut drawn_models = BTreeSet::new();
         let mut named = HashSet::new();
@@ -892,6 +978,23 @@ impl ModelTilesSubsystem {
             if radius <= 0.0 {
                 continue;
             }
+            // A standing tile's models that stand in for no building cast by
+            // their shadow meshes, in the camera's view or not: a shadow
+            // falls where its model is not.
+            if let Some(shadow) = mesh.shadow.as_ref().filter(|_| height_scale >= 1.0) {
+                let shadow_runs = shadow_runs_without(&shadow.models, &self.hidden);
+                for (window, light) in lights.iter().enumerate() {
+                    let Some((light_projection_view, light_volume)) = light else { continue };
+                    if shadow_runs.is_empty() || !light_volume.holds_sphere(center, radius) {
+                        continue;
+                    }
+                    let record = (self.records.len() / DRAW_BYTES) as u32;
+                    push_record(&mut self.records, &matrix::multiply(light_projection_view, &model), 0.0);
+                    // What the tile casts on the map, whatever the camera does.
+                    (Arc::as_ptr(mesh) as usize, drawn_tile.wrap, &shadow_runs).hash(&mut caster_contents[window]);
+                    self.caster_items[window].push((mesh.clone(), record, shadow_runs.clone()));
+                }
+            }
             if !volume.holds_sphere(center, radius) {
                 continue;
             }
@@ -899,6 +1002,7 @@ impl ModelTilesSubsystem {
             push_record(&mut self.records, &model, depth_bias);
             self.items.push(Item { mesh: mesh.clone(), record, is_rising: height_scale < 1.0, runs });
         }
+        self.caster_contents = caster_contents.map(|contents| contents.finish());
         store.evict();
         self.stats.drawn = self.items.len();
         self.stats.resident_bytes = store.resident_cost();
@@ -908,6 +1012,24 @@ impl ModelTilesSubsystem {
         let mut shared = self.drawn_models.lock().expect("the drawn models");
         share(&mut shared.drawn, drawn_models);
         share(&mut shared.hidden, hidden);
+    }
+
+    /// The models' own shadows into a window of the light: their shadow meshes, depth alone.
+    fn encode_casters(&self, pass: &mut Pass<'_>, window: usize) {
+        let items = &self.caster_items[window];
+        if items.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.pipelines.caster);
+        pass.set_group(1, &self.draws_group);
+        for (mesh, record, runs) in items {
+            let Some(shadow) = &mesh.shadow else { continue };
+            pass.set_vertex_buffer(0, &shadow.vertices, 0);
+            pass.set_index_buffer(&shadow.indices, 0, vk::IndexType::UINT32);
+            for run in runs {
+                pass.draw_indexed(run.clone(), 0, *record..*record + 1);
+            }
+        }
     }
 
     fn encode_tiles(&self, pass: &mut Pass<'_>) {
@@ -941,11 +1063,18 @@ impl RenderSubsystem for ModelTilesSubsystem {
     }
 
     fn layers(&self) -> &'static [RenderLayer] {
-        &[RenderLayer::SceneModels]
+        &[RenderLayer::ShadowCasters, RenderLayer::FarShadowCasters, RenderLayer::SceneModels]
     }
 
     fn update(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
         self.record(context);
+        {
+            let mut casters = self.casters.lock().expect("the model tiles' casters");
+            for window in 0..2 {
+                casters.casts[window] = !self.caster_items[window].is_empty();
+                casters.contents[window] = self.caster_contents[window];
+            }
+        }
         if self.records.is_empty() {
             return Ok(());
         }
@@ -970,9 +1099,19 @@ impl RenderSubsystem for ModelTilesSubsystem {
     }
 
     fn encode(&self, layer: RenderLayer, pass: &mut Pass<'_>, _context: &FrameContext) {
-        if layer == RenderLayer::SceneModels {
-            self.encode_tiles(pass);
+        match layer {
+            RenderLayer::ShadowCasters => self.encode_casters(pass, 0),
+            RenderLayer::FarShadowCasters => self.encode_casters(pass, 1),
+            RenderLayer::SceneModels => self.encode_tiles(pass),
+            _ => {}
         }
+    }
+}
+
+impl Drop for ModelTilesSubsystem {
+    /// The tiles go, and what they cast with them.
+    fn drop(&mut self) {
+        *self.casters.lock().expect("the model tiles' casters") = Default::default();
     }
 }
 
@@ -1001,11 +1140,23 @@ mod tests {
     #[test]
     fn the_shader_has_the_entry_points_of_both_versions() {
         let module = naga::front::wgsl::parse_str(&globe_shader(SHADER, false)).expect("the shader parses");
-        for name in ["modelTileVertex", "modelTileFragment", "compactModelTileVertex", "compactModelTileFragment"] {
+        for name in ["modelTileVertex", "modelTileFragment", "compactModelTileVertex", "compactModelTileFragment", "modelTileShadowVertex"] {
             assert!(module.entry_points.iter().any(|entry| entry.name == name), "{name}");
         }
         assert_eq!((CompactTile::VERTEX_STRIDE, CompactTile::NORMAL_OFFSET, CompactTile::COLOUR_OFFSET, CompactTile::LIGHT_OFFSET, CompactTile::WALL_OFFSET, CompactTile::WINDOW_OFFSET), (20, 6, 8, 11, 12, 16));
         assert_eq!(usize::from(CompactTile::LIGHT_COUNT), crate::scene::ModelLightingSettings::MAXIMUM_LIGHT_COUNT);
+    }
+
+    /// A model that stands in for no building casts by its own shadow mesh, and a hidden one casts nothing.
+    #[test]
+    fn the_models_with_shadow_meshes_cast_by_them() {
+        // A house with no shadow mesh, two objects with two and three triangles, and one whose range is no triangles.
+        let models = shadow_ranges([("house", 0, 0), ("pier", 6, 9), ("bridge", 0, 6), ("broken", 15, 4)].into_iter(), 19);
+        assert_eq!(models, [("bridge".to_owned(), 0..6), ("pier".to_owned(), 6..15)]);
+        assert_eq!(shadow_runs_without(&models, &BTreeSet::new()), vec![0..15]);
+        assert_eq!(shadow_runs_without(&models, &BTreeSet::from(["bridge".to_owned()])), vec![6..15]);
+        assert!(shadow_runs_without(&models, &BTreeSet::from(["bridge".to_owned(), "pier".to_owned()])).is_empty());
+        assert_eq!(CompactTile::SHADOW_VERTEX_STRIDE, 8);
     }
 
     /// The format does not promise whole triangles: such a tile draws whole.

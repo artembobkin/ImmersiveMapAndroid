@@ -3019,7 +3019,13 @@ fn model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])]) 
 
 /// The same boxes in a tile of version 7 of the format: no texture, the colour and the light in the vertices.
 fn compact_model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])]) -> Vec<u8> {
-    use model_tile::{CompactModel, CompactTile, CompactVertex};
+    compact_model_tile_casting(zoom, x, y, boxes, |_| false)
+}
+
+/// The same tile, the boxes `casts` names standing in for no building: each
+/// casts a shadow of its own, by a shadow mesh of its walls and its roof.
+fn compact_model_tile_casting(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])], casts: impl Fn(usize) -> bool) -> Vec<u8> {
+    use model_tile::{CompactModel, CompactShadow, CompactTile, CompactVertex};
     let pieces: Vec<Vec<u8>> = boxes
         .iter()
         .enumerate()
@@ -3030,10 +3036,57 @@ fn compact_model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8
             let light = if alpha >= 240 { CompactTile::UNLIT } else { alpha / 10 };
             let vertices = faces.iter().flat_map(|(face, normal)| face.map(|corner| CompactVertex { position: corners[corner], normal: *normal, colour: 1, shade: 255, light, wall: [0, 0], window: 0, glass: [0; 3] })).collect();
             let indices = (0..5).flat_map(|face| [0, 1, 2, 0, 2, 3].map(|corner| face * 4 + corner)).collect();
-            CompactModel { id: format!("box {at}"), latitude: 0.0, longitude: 0.0, altitude_meters: 0.0, replaced_buildings: Vec::new(), colours: vec![[0; 3], [red, green, blue]], vertices, indices }.piece().expect("a model's piece")
+            let shadow = casts(at).then(|| CompactShadow { positions: corners.to_vec(), indices: faces.iter().flat_map(|(face, _)| [0, 1, 2, 0, 2, 3].map(|corner| face[corner] as u32)).collect() });
+            CompactModel { id: format!("box {at}"), latitude: 0.0, longitude: 0.0, altitude_meters: 0.0, replaced_buildings: Vec::new(), colours: vec![[0; 3], [red, green, blue]], vertices, indices, shadow }.piece().expect("a model's piece")
         })
         .collect();
     model_tile::compact::assemble(zoom, x, y, pieces.iter().map(Vec::as_slice))
+}
+
+/// A model that stands in for no building has no building's box to cast its
+/// shadow: it casts by the shadow mesh its piece carries, beside a model
+/// that casts nothing itself, and not while the app hides it.
+#[test]
+fn a_model_that_stands_in_for_no_building_casts_a_shadow_of_its_own() {
+    let alphas = [255; 3];
+    // The middle box of the three is the object.
+    let archives = [model_archive_of("houses", &[14], alphas, compact_model_tile_of), model_archive_of("object", &[14], alphas, |zoom, x, y, boxes| compact_model_tile_casting(zoom, x, y, boxes, |at| at == 1))];
+    let mut pictures = Vec::new();
+    for (archive, name) in archives.iter().zip(["houses", "object"]) {
+        // On the map's own ground, which takes the shadow, among its buildings, which cast theirs in both.
+        let mut settings = day();
+        settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
+        settings.scene.extrusion.rise_seconds = 0.0;
+        let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
+        starless(&mut engine);
+        engine.set_frame_time(Some(10.0));
+        engine.set_camera_position(55.7539, 37.6208, 14.6, 0.4, 0.9).expect("Moscow");
+        let started = Instant::now();
+        while validated_frame(&mut engine).model_tiles.drawn == 0 {
+            assert!(started.elapsed() < Duration::from_secs(60), "the tile of the {name} did not land in a minute");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stats = frame_with_models(&mut engine);
+        assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (1, 0), "{stats:?}");
+        let standing = engine.read_pixels().expect("offscreen");
+        keep_frame(&standing, 1080, 1920, &format!("model-tiles-shadow-{name}"));
+        validated_frame(&mut engine);
+        assert!(standing == engine.read_pixels().expect("offscreen"), "a frame of the same models is the same frame");
+        engine.set_hidden_model_ids(["box 1".to_owned()]);
+        validated_frame(&mut engine);
+        let hidden = engine.read_pixels().expect("offscreen");
+        pictures.push((standing, hidden));
+    }
+    let [(houses, houses_hidden), (object, object_hidden)] = &pictures[..] else { panic!("two archives") };
+    let light = |pixel: &[u8]| pixel[..3].iter().map(|&value| u32::from(value)).sum::<u32>();
+    let darker = object.chunks(4).zip(houses.chunks(4)).filter(|(shaded, lit)| light(shaded) + 12 < light(lit)).count();
+    let lighter = object.chunks(4).zip(houses.chunks(4)).filter(|(shaded, lit)| light(shaded) > light(lit) + 12).count();
+    eprintln!("pixels in the object's shadow: {darker}, lighter: {lighter}");
+    assert!(darker > 2_000, "the object's shadow lies: {darker}");
+    assert!(lighter < 50, "and nothing else changes: {lighter}");
+    let apart = differing_pixels(houses_hidden, object_hidden);
+    assert!(apart < 50, "a hidden object casts nothing: {apart}");
+    assert!(differing_pixels(object, object_hidden) > 2_000, "and is not drawn");
 }
 
 /// The tile of `zoom` a coordinate lies in.
