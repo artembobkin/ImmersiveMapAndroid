@@ -263,7 +263,10 @@ impl Maker {
         let name = format!("model tile {}/{}/{}", tile.z, tile.x, tile.y);
         let vertex_buffer = Buffer::with_contents(&self.device, &name, vk::BufferUsageFlags::VERTEX_BUFFER, &contents.vertices).map_err(MakeError::Gpu)?;
         let index_buffer = Buffer::with_contents(&self.device, &name, vk::BufferUsageFlags::INDEX_BUFFER, &indices).map_err(MakeError::Gpu)?;
-        let models = model_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_index, model.index_count, model.first_vertex)), contents.indices.len());
+        let models = model_ranges(
+            contents.models.iter().map(|model| (model.id.as_str(), model.first_index, model.index_count, model.first_vertex, CompactTile::draw_height(model.bounds_maximum[2], model.latitude, contents.zoom))),
+            contents.indices.len(),
+        );
         let shadow_models = shadow_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_shadow_index, model.shadow_index_count)), contents.shadow_indices.len());
         let mut shadow_bytes = 0;
         let shadow = if shadow_models.is_empty() {
@@ -328,12 +331,12 @@ impl Maker {
         let mesh = ModelTileMesh {
             tile,
             index_count: contents.index_count as u32,
-            whole: [Run { indices: 0..contents.index_count as u32, first_vertex: 0 }].into(),
+            whole: [Run { indices: 0..contents.index_count as u32, first_vertex: 0, height: 0 }].into(),
             bounds_minimum: contents.bounds_minimum,
             bounds_maximum: contents.bounds_maximum,
             position_matrix: contents.position_matrix().map(f64::from),
             model_ids: contents.models.iter().map(|model| model.id.clone()).collect(),
-            models: model_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_index, model.index_count, 0)), contents.index_count),
+            models: model_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_index, model.index_count, 0, 0)), contents.index_count),
             vertices: vertex_buffer,
             indices: index_buffer,
             material: Some(material),
@@ -432,6 +435,8 @@ pub struct Run {
     pub indices: Range<u32>,
     /// The vertex the indices count from: a model's first in a tile of version 7, 0 in one of version 6.
     pub first_vertex: u32,
+    /// How tall the run's model is, as its draw says it (`CompactTile::draw_height`): whole metres, 0 for a height not known.
+    pub height: u32,
 }
 
 /// What a frame draws of a tile: all of it, or what is left when some of its models are hidden.
@@ -439,21 +444,21 @@ type Runs = Arc<[Run]>;
 
 /// The models as runs of the index buffer, in its order, or none when one
 /// of them does not hold whole triangles inside the buffer. A model is given
-/// by its id, its first index, its index count and the vertex its indices count from.
-fn model_ranges<'a>(models: impl Iterator<Item = (&'a str, usize, usize, usize)>, index_count: usize) -> Vec<(String, Run)> {
+/// by its id, its first index, its index count, the vertex its indices count from and its height as its draw says it.
+fn model_ranges<'a>(models: impl Iterator<Item = (&'a str, usize, usize, usize, u32)>, index_count: usize) -> Vec<(String, Run)> {
     let mut ranges = Vec::new();
-    for (id, first, count, first_vertex) in models {
+    for (id, first, count, first_vertex, height) in models {
         if first % 3 != 0 || count % 3 != 0 || first + count > index_count {
             return Vec::new();
         }
-        ranges.push((id.to_owned(), Run { indices: first as u32..(first + count) as u32, first_vertex: first_vertex as u32 }));
+        ranges.push((id.to_owned(), Run { indices: first as u32..(first + count) as u32, first_vertex: first_vertex as u32, height }));
     }
     ranges.sort_by_key(|(_, run)| run.indices.start);
     ranges
 }
 
 /// The runs of the models that are not in `hidden`, in the order of
-/// `models`, a model after another in one run when their indices count from one vertex.
+/// `models`, a model after another in one run when their indices count from one vertex and their draws say one height.
 fn runs_without(models: &[(String, Run)], hidden: &BTreeSet<String>) -> Vec<Run> {
     let mut runs: Vec<Run> = Vec::new();
     for (id, run) in models {
@@ -461,19 +466,20 @@ fn runs_without(models: &[(String, Run)], hidden: &BTreeSet<String>) -> Vec<Run>
             continue;
         }
         match runs.last_mut() {
-            Some(last) if last.indices.end == run.indices.start && last.first_vertex == run.first_vertex => last.indices.end = run.indices.end,
+            Some(last) if last.indices.end == run.indices.start && last.first_vertex == run.first_vertex && last.height == run.height => last.indices.end = run.indices.end,
             _ => runs.push(run.clone()),
         }
     }
     runs
 }
 
-/// What the frame draws of a mesh, a call a run.
+/// What the frame draws of a mesh, a call a run: the run's height rides above the record in the instance index (model-tile.wgsl).
 fn draw_mesh(pass: &mut Pass<'_>, mesh: &ModelTileMesh, runs: &[Run], record: u32) {
     pass.set_vertex_buffer(0, &mesh.vertices, 0);
     pass.set_index_buffer(&mesh.indices, 0, mesh.index_type());
     for run in runs {
-        pass.draw_indexed(run.indices.clone(), run.first_vertex as i32, record..record + 1);
+        let instance = record | run.height << CompactTile::DRAW_RECORD_BITS;
+        pass.draw_indexed(run.indices.clone(), run.first_vertex as i32, instance..instance + 1);
     }
 }
 
@@ -1121,17 +1127,17 @@ mod tests {
 
     #[test]
     fn a_hidden_model_leaves_the_runs_of_the_others() {
-        let models = model_ranges([("a", 0, 30, 0), ("c", 60, 30, 0), ("b", 30, 30, 0), ("a", 90, 30, 0)].into_iter(), 120);
+        let models = model_ranges([("a", 0, 30, 0, 0), ("c", 60, 30, 0, 0), ("b", 30, 30, 0, 0), ("a", 90, 30, 0, 0)].into_iter(), 120);
         assert_eq!(models.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a", "b", "c", "a"]);
         let hidden = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect::<BTreeSet<_>>();
-        let run = |indices: Range<u32>, first_vertex| Run { indices, first_vertex };
+        let run = |indices: Range<u32>, first_vertex| Run { indices, first_vertex, height: 0 };
         assert_eq!(runs_without(&models, &hidden(&[])), [run(0..120, 0)]);
         assert_eq!(runs_without(&models, &hidden(&["b"])), [run(0..30, 0), run(60..120, 0)]);
         // Every model of an id goes, and a tile of hidden models alone draws nothing.
         assert_eq!(runs_without(&models, &hidden(&["a", "elsewhere"])), [run(30..90, 0)]);
         assert!(runs_without(&models, &hidden(&["a", "b", "c"])).is_empty());
         // The models of version 7 count from a vertex each, so each is a run, one with no triangle none.
-        let compact = model_ranges([("a", 0, 30, 0), ("b", 30, 0, 20), ("c", 30, 30, 24)].into_iter(), 60);
+        let compact = model_ranges([("a", 0, 30, 0, 0), ("b", 30, 0, 20, 0), ("c", 30, 30, 24, 0)].into_iter(), 60);
         assert_eq!(runs_without(&compact, &hidden(&[])), [run(0..30, 0), run(30..60, 24)]);
         assert_eq!(runs_without(&compact, &hidden(&["a"])), [run(30..60, 24)]);
     }
@@ -1162,9 +1168,9 @@ mod tests {
     /// The format does not promise whole triangles: such a tile draws whole.
     #[test]
     fn a_table_that_cuts_a_triangle_or_leaves_the_buffer_gives_no_ranges() {
-        assert!(model_ranges([("a", 0, 31, 0)].into_iter(), 90).is_empty());
-        assert!(model_ranges([("a", 1, 30, 0)].into_iter(), 90).is_empty());
-        assert!(model_ranges([("a", 60, 60, 0)].into_iter(), 90).is_empty());
+        assert!(model_ranges([("a", 0, 31, 0, 0)].into_iter(), 90).is_empty());
+        assert!(model_ranges([("a", 1, 30, 0, 0)].into_iter(), 90).is_empty());
+        assert!(model_ranges([("a", 60, 60, 0, 0)].into_iter(), 90).is_empty());
     }
 
     #[test]
