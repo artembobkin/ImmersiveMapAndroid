@@ -742,6 +742,7 @@ dependencies = [
  "naga",
  "pmtiles",
  "png",
+ "road-tile",
  "serde",
  "serde_json",
  "system-glyphs",
@@ -1158,6 +1159,11 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "road-tile"
+version = "0.1.0"
+source = "git+https://github.com/artembobkin/ImmersiveMapCore?rev=a7edda016617910ee3987cfcab48c4910973658e#a7edda016617910ee3987cfcab48c4910973658e"
 
 [[package]]
 name = "rustc-hash"

@@ -41,6 +41,7 @@ ureq = "3"
 image-webp = "0.2"
 # The model tiles of the model archive: their layout, and their textures decoded where the GPU reads no ASTC.
 model-tile = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "a7edda016617910ee3987cfcab48c4910973658e" }
+road-tile = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "a7edda016617910ee3987cfcab48c4910973658e" }
 # The pictures of the scene models' materials.
 png = "0.18"
 zune-jpeg = "0.5"

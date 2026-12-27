@@ -40,7 +40,12 @@ const ZOOMS_PAST_COARSEST_DRAWN: f64 = 1.0;
 /// the frame's finest zoom: to the end of the last ring that has model
 /// tiles. `None` where no ring has any.
 pub fn reach(bands: &[FlatRingBand]) -> Option<i32> {
-    bands.iter().rev().find(|band| band.zoom >= *ZOOMS.start()).map(|band| band.distance as i32)
+    reach_of(&ZOOMS, bands)
+}
+
+/// `reach` for a layer whose tiles are of `zooms`.
+pub fn reach_of(zooms: &RangeInclusive<i32>, bands: &[FlatRingBand]) -> Option<i32> {
+    bands.iter().rev().find(|band| band.zoom >= *zooms.start()).map(|band| band.distance as i32)
 }
 
 /// The model tiles a frame wants: the ones over the ground in view, in the
@@ -53,7 +58,13 @@ pub fn reach(bands: &[FlatRingBand]) -> Option<i32> {
 /// Past the distance that wants models coarser than any there are, none is
 /// wanted, and the buildings stand there as plain boxes.
 pub fn wanted_tiles(targets: &[Slot], base_zoom: i32, camera_zoom: f64, center: (i32, i32), reach: Option<i32>, distance: &Distance, last: &[Slot]) -> Vec<Slot> {
-    let mut wanted = pyramid::squares(targets, base_zoom, camera_zoom, &ZOOMS, distance, last);
+    wanted_tiles_of(&ZOOMS, targets, base_zoom, camera_zoom, center, reach, distance, last)
+}
+
+/// `wanted_tiles` for a layer whose tiles are of `zooms`, a pyramid over the same ground.
+#[allow(clippy::too_many_arguments)]
+pub fn wanted_tiles_of(zooms: &RangeInclusive<i32>, targets: &[Slot], base_zoom: i32, camera_zoom: f64, center: (i32, i32), reach: Option<i32>, distance: &Distance, last: &[Slot]) -> Vec<Slot> {
+    let mut wanted = pyramid::squares(targets, base_zoom, camera_zoom, zooms, distance, last);
     let neighbours = pyramid::neighbours(&wanted, base_zoom, center, reach);
     wanted.extend(neighbours);
     pyramid::without_past_coarsest(&wanted, ZOOMS_PAST_COARSEST_DRAWN, camera_zoom, distance, last)
@@ -92,13 +103,15 @@ struct Planner<'a, S: Fn(Tile) -> TileState, H: Fn(Tile) -> bool> {
     state: S,
     is_loaded: H,
     shown: &'a HashSet<Slot>,
+    /// The deepest zoom there are tiles of.
+    deepest: i32,
     drawn: Vec<Slot>,
 }
 
 impl<S: Fn(Tile) -> TileState, H: Fn(Tile) -> bool> Planner<'_, S, H> {
     /// The loaded finer tiles inside a tile that is not loaded, the nearest zoom first.
     fn draw_finer(&mut self, node: Slot) {
-        if node.tile.z >= *ZOOMS.end() {
+        if node.tile.z >= self.deepest {
             return;
         }
         for tile in children(node.tile) {
@@ -146,8 +159,13 @@ impl<S: Fn(Tile) -> TileState, H: Fn(Tile) -> bool> Planner<'_, S, H> {
 /// another tile is on the GPU: nothing is loaded for a stand-in. `shown` is
 /// what the last frame drew.
 pub fn plan(wanted: &[Slot], state: impl Fn(Tile) -> TileState, is_loaded: impl Fn(Tile) -> bool, shown: &HashSet<Slot>) -> Vec<Slot> {
-    let mut planner = Planner { wanted: wanted.iter().copied().collect(), state, is_loaded, shown, drawn: Vec::new() };
-    for (root, members) in groups(wanted, *ZOOMS.start()) {
+    plan_of(&ZOOMS, wanted, state, is_loaded, shown)
+}
+
+/// `plan` for a layer whose tiles are of `zooms`.
+pub fn plan_of(zooms: &RangeInclusive<i32>, wanted: &[Slot], state: impl Fn(Tile) -> TileState, is_loaded: impl Fn(Tile) -> bool, shown: &HashSet<Slot>) -> Vec<Slot> {
+    let mut planner = Planner { wanted: wanted.iter().copied().collect(), state, is_loaded, shown, deepest: *zooms.end(), drawn: Vec::new() };
+    for (root, members) in groups(wanted, *zooms.start()) {
         planner.draw(root, &members);
     }
     planner.drawn

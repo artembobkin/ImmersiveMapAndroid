@@ -57,7 +57,7 @@
 //! tiles of their own (`building_tiles`), placed over the same targets, and
 //! draw here before the ground. A map without a source of them draws none.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -98,6 +98,7 @@ use crate::engine::TileSettings;
 use crate::labels::cache::label_sources;
 use crate::labels::screen::SharedLabelSources;
 use crate::model_tiles::SharedDrawnModels;
+use crate::road_tiles::{self, SharedDrawnRoads};
 use crate::render_layer::RenderLayer;
 use crate::shadow_pass::ShadowTargets;
 use crate::versioned_tiles::{share_ground, tile_over};
@@ -347,6 +348,29 @@ pub struct OtherCasters {
 }
 
 pub type SharedCasters = Arc<Mutex<OtherCasters>>;
+
+/// Two sets of ids as one, joined once and kept while the same two are
+/// given: what reads the set compares its handle first.
+#[derive(Default)]
+struct JoinedIds {
+    parts: Option<[Ids; 2]>,
+    both: Ids,
+}
+
+type Ids = Arc<BTreeSet<String>>;
+
+impl JoinedIds {
+    fn of<'a>(&'a mut self, first: &'a Ids, second: &Ids) -> &'a Ids {
+        if second.is_empty() {
+            return first;
+        }
+        if !self.parts.as_ref().is_some_and(|[a, b]| Arc::ptr_eq(a, first) && Arc::ptr_eq(b, second)) {
+            self.parts = Some([first.clone(), second.clone()]);
+            self.both = Arc::new(first.union(second).cloned().collect());
+        }
+        &self.both
+    }
+}
 
 /// A building tile as the frame draws it, in whatever world copies: the tile, the indices it draws from and the
 /// ones it casts from.
@@ -599,6 +623,12 @@ pub struct FlatTilesSubsystem {
     other_casters: Vec<SharedCasters>,
     /// The models drawn this frame, written by the model tiles.
     drawn_models: SharedDrawnModels,
+    /// The road tiles drawn this frame, written by them: the flat roads
+    /// are left out inside their squares, and the buildings their objects
+    /// stand in for with them.
+    drawn_roads: SharedDrawnRoads,
+    /// The ids of the frame's models and of the roads' stand-ins as one set, and the same for the hidden models.
+    stand_ins: [JoinedIds; 2],
     /// The tiles' indices without the buildings those stand in for, kept while their tiles live.
     hidden_buildings: HiddenBuildingIndexBuffers,
     /// The same without the buildings of the models the app has hidden
@@ -816,6 +846,12 @@ impl FlatTilesSubsystem {
         self.drawn_models.clone()
     }
 
+    /// Where the road tiles name the ones they draw and the buildings
+    /// their objects stand in for.
+    pub fn drawn_roads(&self) -> SharedDrawnRoads {
+        self.drawn_roads.clone()
+    }
+
     /// Where the last frame's buildings stand: a model coming up over them takes their height.
     pub fn standing_buildings(&self) -> SharedStanding {
         self.standing_buildings.clone()
@@ -1013,6 +1049,8 @@ impl FlatTilesSubsystem {
             shared_standing_group: Arc::new(Mutex::new(nothing)),
             other_casters: Vec::new(),
             drawn_models: SharedDrawnModels::default(),
+            drawn_roads: SharedDrawnRoads::default(),
+            stand_ins: Default::default(),
             hidden_buildings: HiddenBuildingIndexBuffers::for_frames(),
             caster_hidden_buildings: HiddenBuildingIndexBuffers::for_frames(),
             building_tiles,
@@ -1404,8 +1442,10 @@ impl FlatTilesSubsystem {
         self.records[at..at + 4].copy_from_slice(&(lift as f32).to_le_bytes());
     }
 
+    /// `hidden_cells` are the cells of the tile its roads are left out of
+    /// (`road_tiles::hidden_road_cells`), 0 for none and for what is no road.
     #[allow(clippy::too_many_arguments)]
-    fn draw_layer(&mut self, context: &FrameContext, source: &Source, layer_ref: LayerRef, class: FlatTileClass, band_offset: f32, spans: &[(u32, u32)]) {
+    fn draw_layer(&mut self, context: &FrameContext, source: &Source, layer_ref: LayerRef, class: FlatTileClass, band_offset: f32, spans: &[(u32, u32)], hidden_cells: u32) {
         let Some(gpu) = self.resident.get(&key(source.tile)).and_then(|resident| resident.gpu.as_ref()) else {
             return;
         };
@@ -1420,7 +1460,10 @@ impl FlatTilesSubsystem {
         // The fills of a flattened ground take one depth: no rank step between their styles.
         let rank_step = if class == FlatTileClass::OpaqueFills && layer.is_flattened { 0.0 } else { depth_rank::LAYER_DEPTH_STEP };
         let (first_index, base_vertex) = (layer.first_index(), layer.base_vertex());
-        let instance = self.record(context, source.tile, source.wrap, band_offset, rank_step, 1.0);
+        // The slot the other tile shaders' draws keep their alpha scale in:
+        // the roads read it as the cells they are left out of.
+        let (class, slot) = if hidden_cells != 0 { (class.hiding_roads(), hidden_cells as f32) } else { (class, 1.0) };
+        let instance = self.record(context, source.tile, source.wrap, band_offset, rank_step, slot);
         for &(start, count) in spans {
             self.draws.push(Draw { class, tile: key(source.tile), layer: layer_ref, first_index: first_index + start, count, base_vertex, instance, stencil: source.stencil, relief: source.relief });
         }
@@ -1575,7 +1618,7 @@ impl FlatTilesSubsystem {
         for (class, filter) in [(FlatTileClass::OpaqueFills, &is_opaque_fill as &dyn Fn(&GroundStyleRun) -> bool), (FlatTileClass::Fills, &is_translucent_fill)] {
             for source in sources.iter().filter(|source| source.raster.is_none()) {
                 let spans = self.layer(source, LayerRef::Ground).map(|layer| visible_run_spans(layer, zoom, filter)).unwrap_or_default();
-                self.draw_layer(context, source, LayerRef::Ground, class, 0.0, &spans);
+                self.draw_layer(context, source, LayerRef::Ground, class, 0.0, &spans, 0);
             }
         }
         self.roads_start = self.draws.len();
@@ -1604,8 +1647,14 @@ impl FlatTilesSubsystem {
         let lined: Vec<&Source> = sources.iter().filter(|source| source.draws_lines).collect();
         for &source in &lined {
             let spans = self.layer(source, LayerRef::Ground).map(|layer| visible_run_spans(layer, zoom, is_lines)).unwrap_or_default();
-            self.draw_layer(context, source, LayerRef::Ground, FlatTileClass::Lines, depth_rank::CLASS_DEPTH_BAND, &spans);
+            self.draw_layer(context, source, LayerRef::Ground, FlatTileClass::Lines, depth_rank::CLASS_DEPTH_BAND, &spans, 0);
         }
+
+        // Where a road tile draws the roads as a mesh the flat ones are left
+        // out: a source inside such a square draws none, and one a road tile
+        // lies in draws none in that tile's cells.
+        let hidden_roads = self.drawn_roads.lock().expect("the drawn roads").tiles.clone();
+        let hidden_cells: Vec<u32> = lined.iter().map(|source| if hidden_roads.is_empty() { 0 } else { road_tiles::hidden_road_cells(crate::versioned_tiles::Tile { z: source.tile.z, x: source.tile.x, y: source.tile.y }, source.wrap, &hidden_roads) }).collect();
 
         #[derive(Clone, Copy, PartialEq)]
         enum RoadPass {
@@ -1617,6 +1666,9 @@ impl FlatTilesSubsystem {
         for (structure, role, band) in depth_rank::layers_nearest_first() {
             let layer_ref = LayerRef::Road(structure * ROAD_ROLES + role);
             for (index, &source) in lined.iter().enumerate() {
+                if hidden_cells[index] == road_tiles::ALL_ROAD_CELLS {
+                    continue;
+                }
                 let Some(layer) = self.layer(source, layer_ref) else {
                     continue;
                 };
@@ -1646,13 +1698,18 @@ impl FlatTilesSubsystem {
                     RoadPass::Opaque => FlatTileClass::RoadOpaque,
                     RoadPass::Blended => FlatTileClass::RoadBlended,
                 };
-                self.draw_layer(context, lined[index], layer_ref, class, offset, &[(0, count)]);
+                // A baked road is the ground's picture of it, drawn whole.
+                let cells = if pass == RoadPass::Baked { 0 } else { hidden_cells[index] };
+                self.draw_layer(context, lined[index], layer_ref, class, offset, &[(0, count)], cells);
             }
         }
-        for &source in &lined {
+        for (index, &source) in lined.iter().enumerate() {
+            if hidden_cells[index] == road_tiles::ALL_ROAD_CELLS {
+                continue;
+            }
             let count = self.layer(source, LayerRef::Bridge).map_or(0, |layer| layer.index_count);
             if count > 0 {
-                self.draw_layer(context, source, LayerRef::Bridge, FlatTileClass::Lines, depth_rank::depth_offset(depth_rank::BRIDGE_OVERLAY_BAND), &[(0, count)]);
+                self.draw_layer(context, source, LayerRef::Bridge, FlatTileClass::Lines, depth_rank::depth_offset(depth_rank::BRIDGE_OVERLAY_BAND), &[(0, count)], 0);
             }
         }
         Ok(())
@@ -1765,8 +1822,13 @@ impl FlatTilesSubsystem {
         // The models updated before the tiles: the buildings they stand in for go from the same frame.
         {
             let models = self.drawn_models.lock().expect("the drawn models");
-            self.hidden_buildings.update(&models.drawn);
-            self.caster_hidden_buildings.update(&models.hidden);
+            // A building an object of a drawn road tile stands in for is
+            // left out as a model's is, and casts nothing: the road tile's
+            // shadow mesh casts in its place.
+            let roads = self.drawn_roads.lock().expect("the drawn roads").stand_ins.clone();
+            let [drawn, hidden] = &mut self.stand_ins;
+            self.hidden_buildings.update(drawn.of(&models.drawn, &roads));
+            self.caster_hidden_buildings.update(hidden.of(&models.hidden, &roads));
         }
         let camera_raises = context.planning_zoom >= self.extrusion.buildings_minimum_zoom;
         let stands = |slot: &Slot, tile: &BuildingTile| camera_raises && slot.tile.z >= coarsest && !tile.is_flat;

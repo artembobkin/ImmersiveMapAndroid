@@ -70,6 +70,7 @@ use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
 use crate::model_tiles::lighting::ModelTileLightingUniform;
 use crate::model_tiles::{ModelTileStats, ModelTilesSubsystem};
+use crate::road_tiles::{RoadTileStats, RoadTilesSubsystem};
 use crate::versioned_tiles::Tile as VersionedTile;
 use crate::versioned_tiles::local::LocalTiles;
 use crate::versioned_tiles::store::Refreshed;
@@ -362,6 +363,8 @@ pub struct FrameStats {
     pub scene_models_shown: usize,
     /// The model archive's tiles: wanted, on their way, drawn, and the bytes they hold.
     pub model_tiles: ModelTileStats,
+    /// The road archive's tiles: wanted, on their way, drawn, and the bytes they hold.
+    pub road_tiles: RoadTileStats,
 }
 
 pub struct MapEngine {
@@ -407,6 +410,10 @@ pub struct MapEngine {
     model_tiles: Option<ModelTilesSubsystem>,
     model_archive: crate::settings::ModelArchiveSettings,
     model_cache: (Option<std::path::PathBuf>, bool),
+    /// The road tiles, made by the first frame that draws from the roads'
+    /// zoom, and the settings they are drawn by.
+    road_tiles: Option<RoadTilesSubsystem>,
+    road_archive: crate::settings::RoadArchiveSettings,
     /// The debug colour of ground no tile covers, `set_uncovered_color`.
     uncovered_color: Option<[f64; 4]>,
     starfield: StarfieldSubsystem,
@@ -711,6 +718,8 @@ impl MapEngine {
             model_tiles: None,
             model_archive: settings.model_archive.clone(),
             model_cache: (tiles.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch),
+            road_tiles: None,
+            road_archive: settings.road_archive.clone(),
             uncovered_color: None,
             starfield,
             horizon,
@@ -1066,6 +1075,10 @@ impl MapEngine {
         if let Some(tiles) = &mut self.model_tiles {
             tiles.set_settings(&self.model_archive, self.scene.extrusion.rise_seconds);
         }
+        self.road_archive = settings.road_archive.clone();
+        if let Some(tiles) = &mut self.road_tiles {
+            tiles.set_settings(&self.road_archive);
+        }
     }
 
     /// Attaches the grid of tiles the app's user picks on, or takes it
@@ -1329,12 +1342,36 @@ impl MapEngine {
         if let Some(tiles) = &mut self.model_tiles {
             tiles.trim();
         }
+        if let Some(tiles) = &mut self.road_tiles {
+            tiles.trim();
+        }
+    }
+
+    /// The road archive's tiles the last frame wanted that are not in yet.
+    pub fn pending_road_tiles(&self) -> usize {
+        self.road_tiles.as_ref().map_or(0, RoadTilesSubsystem::pending)
     }
 
     /// The model archive's tiles, for a test that draws them its own way.
     pub fn model_tiles_mut(&mut self) -> Option<&mut ModelTilesSubsystem> {
         self.ensure_model_tiles();
         self.model_tiles.as_mut()
+    }
+
+    /// Makes what draws the road tiles, for a map whose settings name a source of them.
+    fn ensure_road_tiles(&mut self) {
+        if self.road_tiles.is_some() || !self.road_archive.draws() {
+            return;
+        }
+        let (cache_dir, clears) = self.model_cache.clone();
+        match RoadTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.share_casters(), self.flat_tiles.standing_bindings(), self.flat_tiles.drawn_roads(), &self.road_archive, cache_dir, clears) {
+            Ok(made) => self.road_tiles = Some(made),
+            Err(error) => {
+                log::error!("the road tiles were not made: {error}");
+                // Not tried again with every frame.
+                self.road_archive.source = None;
+            }
+        }
     }
 
     /// Makes what draws the model tiles, for a map whose settings name a source of them.
@@ -1496,6 +1533,7 @@ impl MapEngine {
             || self.tile_grid.as_ref().is_some_and(TileGridSubsystem::is_loading)
             || self.scene_models.as_ref().is_some_and(SceneModelsSubsystem::is_loading)
             || self.model_tiles.as_ref().is_some_and(ModelTilesSubsystem::is_loading)
+            || self.road_tiles.as_ref().is_some_and(RoadTilesSubsystem::is_loading)
             || self.app_layers.as_ref().is_some_and(LayersSubsystem::is_loading)
             // A refresh ends on a frame: one is drawn until it has.
             || !self.tile_refreshes.is_empty()
@@ -1554,7 +1592,8 @@ impl MapEngine {
         // The models' files and the model archive's tiles wait out their pauses too.
         let models = self.scene_models.as_ref().and_then(SceneModelsSubsystem::retry_after);
         let model_tiles = self.model_tiles.as_ref().and_then(ModelTilesSubsystem::retry_after);
-        [self.flat_tiles.retry_after(), models, model_tiles].into_iter().flatten().min()
+        let road_tiles = self.road_tiles.as_ref().and_then(RoadTilesSubsystem::retry_after);
+        [self.flat_tiles.retry_after(), models, model_tiles, road_tiles].into_iter().flatten().min()
     }
 
     /// The network is back after being away, which the host hears from the
@@ -1564,7 +1603,8 @@ impl MapEngine {
     /// host draws a frame then.
     pub fn network_returned(&mut self) -> bool {
         let model_tiles = self.model_tiles.as_mut().is_some_and(ModelTilesSubsystem::network_returned);
-        self.flat_tiles.network_returned() || model_tiles
+        let road_tiles = self.road_tiles.as_mut().is_some_and(RoadTilesSubsystem::network_returned);
+        self.flat_tiles.network_returned() || model_tiles || road_tiles
     }
 
     /// Whether labels are fading in or out, buildings rising out of the
@@ -2201,6 +2241,10 @@ impl MapEngine {
         if self.model_tiles.is_none() && self.model_archive.source.is_some() && self.camera.planning_zoom() >= self.model_archive.minimum_zoom && !self.is_spherical() {
             self.ensure_model_tiles();
         }
+        // The road tiles likewise.
+        if self.road_tiles.is_none() && self.road_archive.draws() && self.camera.planning_zoom() >= self.road_archive.minimum_zoom && !self.is_spherical() {
+            self.ensure_road_tiles();
+        }
         // An archive tells its depth once a worker has read its header.
         self.settings.maximum_zoom_level = self.tile_depth.resolve(self.flat_tiles.source_max_zoom());
         let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
@@ -2288,6 +2332,10 @@ impl MapEngine {
         if let Some(tiles) = &mut self.model_tiles {
             subsystems.push(tiles);
         }
+        // Before the tiles too, which leave their own flat roads out where a road tile draws.
+        if let Some(tiles) = &mut self.road_tiles {
+            subsystems.push(tiles);
+        }
         // The mask's triangle before the tiles, whose trees lay their shadows over it.
         subsystems.extend::<[&mut dyn RenderSubsystem; 3]>([&mut self.ground_shadow_mask, &mut self.flat_tiles, &mut self.horizon]);
         // After the tiles, which hand it the frame's label sources as they plan.
@@ -2319,6 +2367,7 @@ impl MapEngine {
         stats.pins_shown = self.pins.as_ref().map_or(0, |pins| pins.drawn_count() as usize);
         stats.scene_models_shown = self.scene_models.as_ref().map_or(0, SceneModelsSubsystem::drawn_count);
         stats.model_tiles = self.model_tiles.as_ref().map_or_else(ModelTileStats::default, ModelTilesSubsystem::stats);
+        stats.road_tiles = self.road_tiles.as_ref().map_or_else(RoadTileStats::default, RoadTilesSubsystem::stats);
         (stats.grid_tiles, stats.grid_glyphs) = self.tile_grid.as_ref().map_or((0, 0), |grid| (grid.drawn_tiles(), grid.drawn_glyphs()));
         if let Some(layers) = self.app_layers.as_ref().filter(|layers| layers.has_layers()) {
             (stats.layers_drawn, stats.layer_draws, stats.layers_pending) = (layers.drawn_layers(), layers.draw_count(), layers.pending());
