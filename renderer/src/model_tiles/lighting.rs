@@ -6,38 +6,61 @@
 //! every light at the frame's darkness. Which lights burn is decided here,
 //! once a frame, so the shader only looks its texel's code up.
 
-use crate::scene::ModelLightingSettings;
+use crate::scene::{ModelLightingSettings, SceneSettings};
 
 const LIGHT_COUNT: usize = ModelLightingSettings::MAXIMUM_LIGHT_COUNT;
 
 /// The bytes of the uniform, the shader's `ModelTileLighting`.
-pub const LIGHTING_BYTES: usize = (1 + LIGHT_COUNT) * 16;
+pub const LIGHTING_BYTES: usize = VECTOR_COUNT * 16;
+/// The walls, a vector a code, then the frame's three: the sun, the sky and the horizon.
+const VECTOR_COUNT: usize = 1 + LIGHT_COUNT + 3;
 
 /// A light's `w`: it burns in the colour of `xyz`. Zero is a light that does not burn.
 const OWN_COLOR: f32 = 1.0;
 /// A light's `w`: it burns in the texture's colour, multiplied by `xyz`.
 const TEXTURE_COLOR: f32 = 2.0;
 
-/// The walls' factor in `xyz`, and in `w` whether any light burns, then a vector a code.
+/// The walls' factor in `xyz`, and in `w` whether any light burns, then a
+/// vector a code. After them the day's light on a wall (`lit_by`): the unit
+/// direction to the sun with the share of the day in `w`, the sky's colour
+/// with the metres of a world unit in `w`, and the horizon's colour with
+/// how much of the sky a curtain wall's glass shows in `w`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelTileLightingUniform {
-    pub vectors: [[f32; 4]; 1 + LIGHT_COUNT],
+    pub vectors: [[f32; 4]; VECTOR_COUNT],
 }
 
 impl ModelTileLightingUniform {
     /// `darkness` is the frame's, the app's or the style's, and `zoom` the camera's.
     pub fn new(settings: &ModelLightingSettings, darkness: f64, zoom: f64) -> ModelTileLightingUniform {
-        let mut vectors = [[0.0; 4]; 1 + LIGHT_COUNT];
+        let mut vectors = [[0.0; 4]; VECTOR_COUNT];
         // Exactly one at darkness 0, so the day is the texture's colour.
         let [red, green, blue] = settings.night_tint.value(zoom).map(|tint| 1.0 + (tint - 1.0) * darkness as f32);
         let mut any_burns = 0.0;
-        for (light, vector) in settings.lights.iter().zip(&mut vectors[1..]).filter(|(light, _)| light.is_lit(darkness)) {
+        for (light, vector) in settings.lights.iter().zip(&mut vectors[1..=LIGHT_COUNT]).filter(|(light, _)| light.is_lit(darkness)) {
             let [red, green, blue] = light.color.unwrap_or([1.0; 3]).map(|channel| channel * light.brightness);
             *vector = [red, green, blue, if light.color.is_some() { OWN_COLOR } else { TEXTURE_COLOR }];
             any_burns = 1.0;
         }
         vectors[0] = [red, green, blue, any_burns];
         ModelTileLightingUniform { vectors }
+    }
+
+    /// The same with the frame's light: the scene's sun and sky, and
+    /// `world_units_per_meter`, the length of a metre on the ground at the
+    /// frame's centre, which a wall's shade toward the street is measured in.
+    pub fn lit_by(mut self, scene: &SceneSettings, darkness: f64, zoom: f64, world_units_per_meter: f64) -> ModelTileLightingUniform {
+        let [x, y, z] = scene.light.direction;
+        let length = (x * x + y * y + z * z).sqrt();
+        let sun = if length > 0.0 && length.is_finite() { [x / length, y / length, z / length] } else { [0.0, 0.0, 1.0] };
+        let meters_per_unit = if world_units_per_meter > 0.0 && world_units_per_meter.is_finite() { (1.0 / world_units_per_meter) as f32 } else { 0.0 };
+        let reflection = scene.model_lighting.glass_reflection;
+        let reflection = if reflection.is_finite() { reflection.clamp(0.0, 1.0) as f32 } else { 0.0 };
+        let [sky, horizon] = [scene.fog.sky_color.value(zoom), scene.fog.horizon_color.value(zoom)];
+        self.vectors[1 + LIGHT_COUNT] = [sun[0], sun[1], sun[2], (1.0 - darkness) as f32];
+        self.vectors[2 + LIGHT_COUNT] = [sky[0], sky[1], sky[2], meters_per_unit];
+        self.vectors[3 + LIGHT_COUNT] = [horizon[0], horizon[1], horizon[2], reflection];
+        self
     }
 
     pub fn bytes(&self) -> [u8; LIGHTING_BYTES] {
@@ -61,7 +84,7 @@ mod tests {
 
     /// The codes that burn at a darkness.
     fn burning(darkness: f64) -> Vec<usize> {
-        uniform(darkness).vectors[1..].iter().enumerate().filter(|(_, light)| light[3] > 0.0).map(|(code, _)| code).collect()
+        uniform(darkness).vectors[1..=LIGHT_COUNT].iter().enumerate().filter(|(_, light)| light[3] > 0.0).map(|(code, _)| code).collect()
     }
 
     fn close(a: &[f32], b: &[f32]) -> bool {
@@ -75,14 +98,14 @@ mod tests {
         let (_, lighting) = module.types.iter().find(|(_, kind)| kind.name.as_deref() == Some("ModelTileLighting")).expect("the uniform");
         let naga::TypeInner::Struct { members, span } = &lighting.inner else { panic!("a struct") };
         assert_eq!(*span as usize, LIGHTING_BYTES);
-        assert_eq!(members.iter().map(|member| member.offset).collect::<Vec<_>>(), [0, 16]);
+        assert_eq!(members.iter().map(|member| member.offset).collect::<Vec<_>>(), [0, 16, 400, 416, 432]);
         let bytes = uniform(0.4).bytes();
         assert_eq!(f32::from_le_bytes(bytes[18 * 16 + 12..19 * 16].try_into().expect("four bytes")), TEXTURE_COLOR, "the code 17's w");
     }
 
     #[test]
     fn the_day_leaves_the_models_as_they_are() {
-        let mut day = [[0.0; 4]; 25];
+        let mut day = [[0.0; 4]; VECTOR_COUNT];
         day[0] = [1.0, 1.0, 1.0, 0.0];
         assert_eq!(uniform(0.0).vectors, day);
     }

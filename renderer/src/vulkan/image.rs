@@ -489,14 +489,24 @@ impl Sampler {
         Sampler::new(device, Some(vk::CompareOp::LESS_OR_EQUAL), None)
     }
 
+    /// Reads the texel a place falls in, with nothing between texels: the
+    /// depths a shader gathers and weighs itself.
+    pub fn nearest(device: &Arc<Device>) -> Result<Sampler, VulkanError> {
+        Sampler::filtered(device, None, None, vk::SamplerAddressMode::CLAMP_TO_EDGE, vk::Filter::NEAREST)
+    }
+
     fn new(device: &Arc<Device>, compare: Option<vk::CompareOp>, levels: Option<f32>) -> Result<Sampler, VulkanError> {
         Sampler::made(device, compare, levels, vk::SamplerAddressMode::CLAMP_TO_EDGE)
     }
 
     fn made(device: &Arc<Device>, compare: Option<vk::CompareOp>, levels: Option<f32>, edge: vk::SamplerAddressMode) -> Result<Sampler, VulkanError> {
+        Sampler::filtered(device, compare, levels, edge, vk::Filter::LINEAR)
+    }
+
+    fn filtered(device: &Arc<Device>, compare: Option<vk::CompareOp>, levels: Option<f32>, edge: vk::SamplerAddressMode, filter: vk::Filter) -> Result<Sampler, VulkanError> {
         let info = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::LINEAR)
-            .min_filter(vk::Filter::LINEAR)
+            .mag_filter(filter)
+            .min_filter(filter)
             .address_mode_u(edge)
             .address_mode_v(edge)
             .address_mode_w(edge)

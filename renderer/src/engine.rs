@@ -2204,7 +2204,8 @@ impl MapEngine {
         // An archive tells its depth once a worker has read its header.
         self.settings.maximum_zoom_level = self.tile_depth.resolve(self.flat_tiles.source_max_zoom());
         let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
-        let model_lighting = ModelTileLightingUniform::new(&self.scene.model_lighting, self.darkness(), self.camera.planning_zoom());
+        let darkness = self.darkness();
+        let model_lighting = ModelTileLightingUniform::new(&self.scene.model_lighting, darkness, self.camera.planning_zoom());
         // The relief's frame starts before the coverage, which reaches the tiles it lifts into view.
         let relief_heights = self.start_relief_frame(time_seconds);
         let input = ViewInput { camera_state: self.camera.camera_state(), planning_zoom: self.camera.planning_zoom(), draw_width: self.width as f64, draw_height: self.height as f64, forced_surface: None, relief_heights, center_offset_ndc: self.center_offset_ndc() };
@@ -2223,6 +2224,8 @@ impl MapEngine {
         }
         let animated_zoom = self.animated_zoom.advance(view.presentation.camera_state.zoom, time_seconds, self.motion.animated_zoom_half_life);
         let latitude = map_geo::projection::latitude_from_normalized_world_y(view.presentation.camera_state.center_world_mercator[1]);
+        // The day's light on the models' walls and glass, with the length of a metre at the frame's centre.
+        let model_lighting = model_lighting.lit_by(&self.scene, darkness, self.camera.planning_zoom(), map_geo::projection::world_units_per_meter(latitude, view.presentation.flat.render_map_size));
         // On the terrain the fog's heights count from the plane the ground
         // rises from, and the air is the mountains' as far as the country
         // around the camera reads mountainous (`terrain_surroundings`, read
@@ -2269,6 +2272,7 @@ impl MapEngine {
             // The zoom the eye sees, so a zoom gesture plays the strength and the coverages.
             zoom: view.presentation.camera_state.zoom,
             ground_heights: relief_heights,
+            drawable_long_edge: Some(self.width.max(self.height)),
         });
         if let Some(shadows) = &shadows {
             self.shadow_targets.prepare(shadows.map_resolution, (self.width, self.height))?;

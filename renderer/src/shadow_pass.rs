@@ -96,7 +96,8 @@ impl ShadowTargets {
 }
 
 /// The ground's shadow mask: one triangle over its picture, which meets
-/// each pixel's ray with the ground and compares there with the windows.
+/// each pixel's ray with the ground and compares there with the windows,
+/// and by the shadows' softness weighs the depths about the place itself.
 pub struct GroundShadowMaskSubsystem {
     pipeline: Pipeline,
     layout: GroupLayout,
@@ -104,6 +105,8 @@ pub struct GroundShadowMaskSubsystem {
     /// The frame's `Shadow`, which the tiles write (`FlatTilesSubsystem::shadow_uniform`).
     shadow: Buffer,
     sampler: Sampler,
+    /// Reads the map's depths as they are, for the soft shadow.
+    depth_sampler: Sampler,
     /// The group, with the map it reads.
     group: Option<(Image, Group)>,
 }
@@ -111,7 +114,7 @@ pub struct GroundShadowMaskSubsystem {
 impl GroundShadowMaskSubsystem {
     pub fn new(device: &Arc<Device>, targets: &ShadowTargets, shadow: Buffer) -> Result<GroundShadowMaskSubsystem, VulkanError> {
         let shader = Shader::new("ground shadow mask", &map_shaders::module("shadows/shaders/ground-shadow-mask.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
-        let layout = GroupLayout::new(device, "ground shadow mask", &[Binding::Uniform, Binding::Uniform, Binding::Image, Binding::Sampler])?;
+        let layout = GroupLayout::new(device, "ground shadow mask", &[Binding::Uniform, Binding::Uniform, Binding::Image, Binding::Sampler, Binding::Sampler])?;
         let pipeline = Pipeline::new(
             device,
             targets.mask_pass(),
@@ -133,7 +136,7 @@ impl GroundShadowMaskSubsystem {
             },
         )?;
         let uniform = Buffer::per_frame(device, "ground shadow mask", vk::BufferUsageFlags::UNIFORM_BUFFER, MASK_UNIFORM_BYTES)?;
-        Ok(GroundShadowMaskSubsystem { pipeline, layout, uniform, shadow, sampler: Sampler::comparison(device)?, group: None })
+        Ok(GroundShadowMaskSubsystem { pipeline, layout, uniform, shadow, sampler: Sampler::comparison(device)?, depth_sampler: Sampler::nearest(device)?, group: None })
     }
 }
 
@@ -147,19 +150,20 @@ impl RenderSubsystem for GroundShadowMaskSubsystem {
     }
 
     fn update(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
-        if context.shadows.is_none() {
-            return Ok(());
-        }
+        let Some(shadows) = context.shadows else { return Ok(()) };
         // The camera's matrix as the CPU has it: a pixel's ray is the same whatever the depth's range.
         let Some(inverse) = map_geo::matrix::inverted(&context.view.camera.projection_view) else { return Ok(()) };
         let mut bytes = [0u8; MASK_UNIFORM_BYTES as usize];
-        let size = [f64::from(context.shadow_mask.width()), f64::from(context.shadow_mask.height())];
-        for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(inverse.iter().chain(&size)) {
+        // The size, the length of a metre and the share of the soft shadow,
+        // none of it over a relief: the soft shadow is the plane's.
+        let softness = if context.ground.is_some() { 0.0 } else { shadows.ground_softness };
+        let tail = [f64::from(context.shadow_mask.width()), f64::from(context.shadow_mask.height()), shadows.units_per_meter, softness];
+        for (chunk, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(inverse.iter().chain(&tail)) {
             chunk.copy_from_slice(&(*value as f32).to_ne_bytes());
         }
         frame.write(&self.uniform, 0, &bytes);
         if self.group.as_ref().is_none_or(|(map, _)| map.raw() != context.shadow_map.raw()) {
-            let group = Group::new(&self.layout, "ground shadow mask", &[Resource::Buffer(&self.uniform), Resource::Buffer(&self.shadow), Resource::Image(context.shadow_map), Resource::Sampler(&self.sampler)])?;
+            let group = Group::new(&self.layout, "ground shadow mask", &[Resource::Buffer(&self.uniform), Resource::Buffer(&self.shadow), Resource::Image(context.shadow_map), Resource::Sampler(&self.sampler), Resource::Sampler(&self.depth_sampler)])?;
             self.group = Some((context.shadow_map.clone(), group));
         }
         Ok(())

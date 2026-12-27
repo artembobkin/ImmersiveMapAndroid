@@ -162,6 +162,8 @@ pub struct ModelLightingSettings {
     /// The lights the models' textures name by their place here, the first
     /// for the code 0 (`model_tile::contents`). A code with no row never lights.
     pub lights: Vec<ModelLight>,
+    /// How much of the sky a curtain wall's glass shows by day, 0...1.
+    pub glass_reflection: f64,
 }
 
 impl ModelLightingSettings {

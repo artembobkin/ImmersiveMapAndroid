@@ -340,14 +340,25 @@ pub fn building_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &Build
 /// The buildings into a window of the light: their depths alone, both
 /// faces, by the light's matrix in each draw record (`tileExtrudedShadowVertex`).
 /// It reads the draw records and the lifts, and nothing of the frame.
-pub fn caster_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &BuildingLayouts, draws: &GroupLayout, relief: bool) -> Result<Pipeline, VulkanError> {
+///
+/// With `far_faces` the faces turned to the light are culled: what a building
+/// a model stands in for casts by. The map then holds the far side of its
+/// box, the model inside the box stands before it and is not in its own
+/// building's shadow, and the ground and the neighbours behind are. Every
+/// pass draws upside down alike, so the front face is the world pass's.
+pub fn caster_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &BuildingLayouts, draws: &GroupLayout, relief: bool, far_faces: bool) -> Result<Pipeline, VulkanError> {
     let shader = Shader::new("tile extruded", &map_shaders::module("tile/shaders/tile-extruded.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
     let nothing = GroupLayout::new(device, "nothing", &[])?;
     Pipeline::new(
         device,
         pass,
         &PipelineDescription {
-            name: if relief { "tile extruded relief casters" } else { "tile extruded casters" },
+            name: match (relief, far_faces) {
+                (false, false) => "tile extruded casters",
+                (true, false) => "tile extruded relief casters",
+                (false, true) => "tile extruded far casters",
+                (true, true) => "tile extruded relief far casters",
+            },
             shader: &shader,
             constants: &extruded_constants(relief),
             vertex: "tileExtrudedShadowVertex",
@@ -355,7 +366,7 @@ pub fn caster_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &Buildin
             groups: &[&nothing, draws, &nothing, &layouts.lifts],
             buffers: &[VertexBuffer { stride: EXTRUDED_VERTEX_STRIDE as u32, is_per_instance: false, attributes: &[(0, vk::Format::R16G16B16A16_SINT, 0), (4, vk::Format::R16_UINT, 10)] }],
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,
-            cull: Cull::None,
+            cull: if far_faces { Cull::Clockwise } else { Cull::None },
             depth: STANDING_DEPTH,
             stencil: None,
             color: Color::Kept,

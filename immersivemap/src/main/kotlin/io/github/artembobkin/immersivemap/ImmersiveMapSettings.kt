@@ -1041,6 +1041,9 @@ class ImmersiveMapSettings private constructor(
      * tallest thing whose shadow is whole, `normalOffsetTexels` how far along
      * its normal a surface is read from, `softness` how wide a shadow's edge
      * is blurred (1 to 2.5) and `tint` the colour a shadow leaves of the light.
+     * `maximumReach` is the longest shadow, in heights of what casts it: a
+     * low sun's shadows stop growing there. `groundSoftness` is the share of
+     * the soft shadow on the ground, 0 for the plain one and 1 for all of it.
      */
     fun shadows(
         isEnabled: Boolean = true,
@@ -1052,6 +1055,8 @@ class ImmersiveMapSettings private constructor(
         normalOffsetTexels: Double? = null,
         softness: ImmersiveMapZoomCurve? = null,
         tint: ImmersiveMapRGBCurve? = null,
+        maximumReach: Double? = null,
+        groundSoftness: Double? = null,
     ) = changed(
         "scene.shadows.isEnabled" to isEnabled.json(),
         "scene.shadows.strength" to strength?.json,
@@ -1062,6 +1067,8 @@ class ImmersiveMapSettings private constructor(
         "scene.shadows.normalOffsetTexels" to normalOffsetTexels?.json(),
         "scene.shadows.softness" to softness?.json,
         "scene.shadows.tint" to tint?.json,
+        "scene.shadows.maximumReach" to maximumReach?.json(),
+        "scene.shadows.groundSoftness" to groundSoftness?.json(),
     )
 
     /**
@@ -1098,11 +1105,19 @@ class ImmersiveMapSettings private constructor(
      * [nightTint] is what a model's colour is multiplied by at darkness 1,
      * and a lit window does not take it. [lights] are the lights the
      * models' textures name by their place in the list, 24 at most.
+     * [glassReflection] is how much of the sky a curtain wall's glass shows
+     * by day, 0 for none and 1 for all of it.
      */
-    fun modelLighting(darkness: Double? = null, nightTint: ImmersiveMapRGBCurve? = null, lights: List<ImmersiveMapModelLight>? = null) = changed(
+    fun modelLighting(
+        darkness: Double? = null,
+        nightTint: ImmersiveMapRGBCurve? = null,
+        lights: List<ImmersiveMapModelLight>? = null,
+        glassReflection: Double? = null,
+    ) = changed(
         "scene.modelLighting.darkness" to darkness?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)?.json(),
         "scene.modelLighting.nightTint" to nightTint?.json,
         "scene.modelLighting.lights" to lights?.let { rows -> JSONArray(rows.map { it.json() }).toString() },
+        "scene.modelLighting.glassReflection" to glassReflection?.json(),
     )
 
     // The pins.

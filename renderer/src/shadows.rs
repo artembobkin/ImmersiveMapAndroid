@@ -57,6 +57,55 @@ pub struct ShadowSettings {
     pub softness: ZoomCurve,
     /// The colour a shadow leaves of the light.
     pub tint: RgbCurve,
+    /// The longest shadow, in heights of what casts it.
+    pub maximum_reach: f64,
+    /// The share of the soft shadow in the ground's mask, 0...1.
+    pub ground_softness: f64,
+}
+
+/// The least `maximum_reach` is held to, and the share of the reach up to
+/// which a shadow is the sun's own.
+const MINIMUM_REACH: f64 = 0.1;
+const REACH_KNEE: f64 = 0.75;
+
+/// The direction the shadows are cast along: the sun's azimuth, and its
+/// elevation no lower than the one a shadow of `maximum_reach` caster heights
+/// takes. A grazing sun would project a tower across whole neighbourhoods. Up
+/// to the knee of the reach the direction is the sun's, and past it the reach
+/// eases toward its most, the slope the same at the join.
+pub fn projection_direction(sun: [f64; 3], maximum_reach: f64) -> [f64; 3] {
+    let reach = if maximum_reach.is_finite() { maximum_reach.max(MINIMUM_REACH) } else { MINIMUM_REACH };
+    let horizontal = sun[0].hypot(sun[1]);
+    let knee = REACH_KNEE * reach;
+    let excess = horizontal - knee * sun[2];
+    if excess <= 0.0 {
+        return sun;
+    }
+    let bounded = knee + excess / (sun[2] + excess / (reach - knee));
+    let z = 1.0 / 1.0_f64.hypot(bounded);
+    let scale = bounded * z / horizontal;
+    [sun[0] * scale, sun[1] * scale, z]
+}
+
+/// The side of the shadow map for a request and a drawable: texels much
+/// smaller than a pixel buy little on a soft edge. At least 2048 is left for
+/// rooftops and inclined views, and the side goes by 1024 so a surface that
+/// changes its size does not make the map anew every frame.
+pub fn map_resolution(requested: f64, drawable_long_edge: Option<u32>) -> u32 {
+    let long_edge = drawable_long_edge.unwrap_or(MAP_RESOLUTION_RANGE.1);
+    let budget = (long_edge.div_ceil(1024) * 1024).clamp(2048, MAP_RESOLUTION_RANGE.1);
+    (requested as u32).clamp(MAP_RESOLUTION_RANGE.0, budget)
+}
+
+fn smoothstep(low: f64, high: f64, value: f64) -> f64 {
+    let t = ((value - low) / (high - low)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// How much of their strength the shadows keep under a sun at `elevation`
+/// (z of its direction): they ease out toward the horizon, the tint with them.
+fn low_sun_contrast(elevation: f64) -> f64 {
+    smoothstep(MINIMUM_LIGHT_DIRECTION_Z, 0.08, elevation) * (0.6 + 0.4 * smoothstep(0.08, 0.8, elevation))
 }
 
 /// Below this height of the sun (z of the direction toward it) there are no shadows.
@@ -99,6 +148,9 @@ pub struct ShadowInput<'a> {
     /// How far the ground falls and rises about the plane, in world units:
     /// the relief's heights, `None` on the plane.
     pub ground_heights: Option<(f64, f64)>,
+    /// The long edge of what is drawn to, in pixels: the shadow map is no
+    /// finer than it asks for. `None` leaves the map as requested.
+    pub drawable_long_edge: Option<u32>,
 }
 
 /// The room a kept fit has about what the camera sees, as a share of the
@@ -132,8 +184,16 @@ pub struct ShadowFrame {
     /// The name of each window's fit: a map drawn under a name is right
     /// for every frame of that name, while what casts and the map stay.
     pub fits: [u64; 2],
+    /// The direction the shadows are cast along (`projection_direction`):
+    /// what a silhouette on the ground lies along.
+    pub projection_direction: [f64; 3],
+    /// World units per metre on the ground at the frame's centre.
+    pub units_per_meter: f64,
+    /// The share of the soft shadow in the ground's mask.
+    pub ground_softness: f64,
     eye: [f64; 3],
     strength: f64,
+    /// The sun itself, what the materials are lit by.
     light_direction: [f64; 3],
     tint: [f64; 3],
 }
@@ -266,7 +326,12 @@ struct WindowInputs {
 
 /// What the windows of a frame are fitted from, resolved once.
 struct FitInputs {
+    /// The sun itself.
+    sun: [f64; 3],
+    /// The direction the shadows are cast along.
     light: [f64; 3],
+    units_per_meter: f64,
+    ground_softness: f64,
     light_view: Mat4,
     eye: [f64; 3],
     map_resolution: u32,
@@ -314,10 +379,12 @@ impl FitInputs {
         if length * length <= 1e-8 || !length.is_finite() {
             return None;
         }
-        let light = requested.map(|value| value / length);
-        if light[2] < MINIMUM_LIGHT_DIRECTION_Z {
+        let sun = requested.map(|value| value / length);
+        if sun[2] <= MINIMUM_LIGHT_DIRECTION_Z {
             return None;
         }
+        let light = projection_direction(sun, shadows.maximum_reach);
+        let contrast = low_sun_contrast(sun[2]);
         let eye = input.eye;
         let camera_distance = eye.iter().map(|value| value * value).sum::<f64>().sqrt();
         if camera_distance <= 1e-4 || !camera_distance.is_finite() {
@@ -346,17 +413,21 @@ impl FitInputs {
         let reaches = far_spec.radius * FADE_START_SHARE >= near_spec.radius;
         let near = window(near_spec)?;
         Some(FitInputs {
+            sun,
             light,
+            units_per_meter,
+            ground_softness: if shadows.ground_softness.is_finite() { shadows.ground_softness.clamp(0.0, 1.0) } else { 0.0 },
             light_view,
             eye,
-            map_resolution: (shadows.map_resolution as u32).clamp(MAP_RESOLUTION_RANGE.0, MAP_RESOLUTION_RANGE.1),
+            map_resolution: map_resolution(shadows.map_resolution, input.drawable_long_edge),
             windows: [Some(near), reaches.then(|| window(far_spec)).flatten()],
             normal_offset_texels: shadows.normal_offset_texels.clamp(NORMAL_OFFSET_TEXELS_RANGE.0, NORMAL_OFFSET_TEXELS_RANGE.1),
             softness: shadows.softness.value_f64(input.zoom).clamp(SOFTNESS_RANGE.0, SOFTNESS_RANGE.1),
             // The depth is the view's z turned about.
             pan: [along(0), along(1), -along(2)],
-            strength,
-            tint: shadows.tint.value_f64(input.zoom).map(|value| value.clamp(0.0, 1.0)),
+            strength: strength * contrast,
+            // The tint darkens a surface itself, so it eases out with the strength.
+            tint: shadows.tint.value_f64(input.zoom).map(|value| 1.0 - contrast * (1.0 - value.clamp(0.0, 1.0))),
             ground: input.ground_heights.map_or((0.0, 0.0), |(low, high)| (low.min(0.0), high.max(0.0))),
         })
     }
@@ -459,7 +530,7 @@ impl FitInputs {
     /// The frame's shadows of the windows' fits, the near one's needed.
     fn frame(&self, fits: &[Option<AnchoredFit>; 2], names: [u64; 2]) -> Option<ShadowFrame> {
         let window = |slot: usize| self.window(fits[slot].as_ref()?, &self.windows[slot].as_ref()?.spec);
-        Some(ShadowFrame { near: window(0)?, far: window(1), map_resolution: self.map_resolution, fits: names, eye: self.eye, strength: self.strength, light_direction: self.light, tint: self.tint })
+        Some(ShadowFrame { near: window(0)?, far: window(1), map_resolution: self.map_resolution, fits: names, projection_direction: self.light, units_per_meter: self.units_per_meter, ground_softness: self.ground_softness, eye: self.eye, strength: self.strength, light_direction: self.sun, tint: self.tint })
     }
 }
 
@@ -591,7 +662,7 @@ mod tests {
     }
 
     fn input<'a>(shadows: &'a ShadowSettings, light: [f32; 3], eye: [f64; 3], surface: SurfaceMode, zoom: f64) -> ShadowInput<'a> {
-        ShadowInput { shadows, light_direction: light, surface, projection_view: projection_view(eye), eye, center_world_mercator: [0.5, 0.5], flat_render_pan: [0.312, -0.144], render_map_size: MAP_SIZE, zoom, ground_heights: None }
+        ShadowInput { shadows, light_direction: light, surface, projection_view: projection_view(eye), eye, center_world_mercator: [0.5, 0.5], flat_render_pan: [0.312, -0.144], render_map_size: MAP_SIZE, zoom, ground_heights: None, drawable_long_edge: None }
     }
 
     fn project(m: &Mat4, point: [f64; 3]) -> [f64; 3] {

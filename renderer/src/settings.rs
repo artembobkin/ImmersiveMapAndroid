@@ -1544,6 +1544,7 @@ mod tests {
             ("scene.modelLighting.darkness", "0.4"),
             ("scene.modelLighting.nightTint", rgb),
             ("scene.modelLighting.lights", r#"[{"on":0.25,"off":0.75,"color":null,"brightness":0.5},{"on":0.5,"off":null,"color":[1,0.5,0.25],"brightness":1}]"#),
+            ("scene.modelLighting.glassReflection", "0.5"),
             ("scene.globeLight.strength", curve),
             ("scene.globeLight.terminatorSoftness", curve),
             ("scene.globeLight.nightColor", rgb),

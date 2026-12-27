@@ -86,6 +86,8 @@ pub struct TileRelief {
     /// The buildings and their casters, each building lifted by its lift.
     pub buildings: Pipeline,
     pub building_casters: Pipeline,
+    /// The casters of the buildings models stand in for, their far faces alone.
+    pub building_far_casters: Pipeline,
     /// The terrain into the light's windows (ground-relief-shadow.wgsl).
     pub casters: Pipeline,
     /// Each drawn tile's lifts, with their group (group 3 of the buildings).
@@ -115,7 +117,8 @@ impl TileRelief {
         let gpu = GroundReliefGpu::new(device, &layouts.relief, sampler)?;
         let raster = raster.relief_pipeline(device, pass, layouts)?;
         let buildings = buildings::building_pipeline(device, pass, building_layouts, &layouts.draws, true)?;
-        let building_casters = buildings::caster_pipeline(device, caster_pass, building_layouts, &layouts.draws, true)?;
+        let building_casters = buildings::caster_pipeline(device, caster_pass, building_layouts, &layouts.draws, true, false)?;
+        let building_far_casters = buildings::caster_pipeline(device, caster_pass, building_layouts, &layouts.draws, true, true)?;
         let casters = caster_pipeline(device, caster_pass, layouts)?;
         let lift_uniform = Buffer::per_frame(device, "building lift", vk::BufferUsageFlags::UNIFORM_BUFFER, buildings::BUILDING_LIFT_UNIFORM_BYTES)?;
         let deepest = loader.max_zoom().map_or(super::buildings::PROVISIONAL_DEEPEST_ZOOM, i32::from);
@@ -130,6 +133,7 @@ impl TileRelief {
             raster,
             buildings,
             building_casters,
+            building_far_casters,
             casters,
             lifts: BuildingReliefLifts::default(),
             lifts_layout: building_layouts.lifts.clone(),

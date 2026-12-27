@@ -378,6 +378,16 @@ struct CasterSource {
 /// One tile's buildings into a window of the light: the tile's place in `drawn_buildings`, its quarters, its record and its lifts.
 type CasterDraw = (usize, u8, u32, Option<LiftKey>);
 
+/// Which of the buildings' pipelines a draw binds.
+#[derive(Clone, Copy)]
+enum BuildingPass {
+    World,
+    /// Into a window of the light, both faces.
+    Casters,
+    /// Into a window of the light, the faces turned away from it alone.
+    FarCasters,
+}
+
 impl DrawnBuildings {
     /// The buildings in the quarters of `quarters`, one draw a run of them:
     /// from the tile's own indices, or from its working buffer without the
@@ -560,6 +570,8 @@ pub struct FlatTilesSubsystem {
     /// The buildings into the light's windows: what may cast this frame,
     /// and each window's draws of it (the tile, its quarters, its record).
     caster_pipeline: Pipeline,
+    /// The casters of the buildings models stand in for, their far faces alone.
+    far_caster_pipeline: Pipeline,
     caster_sources: Vec<CasterSource>,
     caster_draws: [Vec<CasterDraw>; 2],
     /// The terrain that casts this frame, and each window's records of it
@@ -589,9 +601,10 @@ pub struct FlatTilesSubsystem {
     drawn_models: SharedDrawnModels,
     /// The tiles' indices without the buildings those stand in for, kept while their tiles live.
     hidden_buildings: HiddenBuildingIndexBuffers,
-    /// The same for the light's windows, without the buildings of the models
-    /// the app has hidden alone: a building a drawn model stands in for
-    /// casts the model's shadow, as a plain box.
+    /// The same without the buildings of the models the app has hidden
+    /// alone: what casts by its far faces in a tile a model stands in for a
+    /// building of. Such a building casts the model's shadow, as a plain
+    /// box, and the model is not in it.
     caster_hidden_buildings: HiddenBuildingIndexBuffers,
     /// The building tiles, and the ones this frame draws.
     building_tiles: BuildingTiles,
@@ -892,13 +905,14 @@ impl FlatTilesSubsystem {
             let tree_shadow = scope.spawn(|| trees::tree_shadow_pipeline(device, shadows.mask_pass(), &layouts.buildings.standing_frame, &tree_tile_layout, &tree_kind_layout));
             let tree_sprite = scope.spawn(|| trees::tree_sprite_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout, &tree_kind_layout));
             let building = scope.spawn(|| buildings::building_pipeline(device, pass, &layouts.buildings, &layouts.tiles.draws, false));
-            let caster = scope.spawn(|| buildings::caster_pipeline(device, shadows.caster_pass(), &layouts.buildings, &layouts.tiles.draws, false));
+            let caster = scope.spawn(|| buildings::caster_pipeline(device, shadows.caster_pass(), &layouts.buildings, &layouts.tiles.draws, false, false));
             let tree = scope.spawn(|| trees::tree_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout, &tree_brush_layout, false));
             let tree_two_sided = scope.spawn(|| trees::tree_pipeline(device, pass, &layouts.buildings.standing_frame, &tree_tile_layout, &tree_brush_layout, true));
             let tiles = FlatTilePipelines::new(device, pass, layouts.tiles.clone());
             (tiles, building.join().expect("the buildings' pipeline"), tree.join().expect("the trees' pipeline"), tree_two_sided.join().expect("the palms' pipeline"), caster.join().expect("the casters' pipeline"), tree_shadow.join().expect("the trees' shadows' pipeline"), tree_sprite.join().expect("the trees' sprites' pipeline"))
         });
         let (pipelines, building_pipeline, tree_pipeline, tree_two_sided_pipeline, caster_pipeline, tree_shadow_pipeline, tree_sprite_pipeline) = (pipelines?, building_pipeline?, tree_pipeline?, tree_two_sided_pipeline?, caster_pipeline?, tree_shadow_pipeline?, tree_sprite_pipeline?);
+        let far_caster_pipeline = buildings::caster_pipeline(device, shadows.caster_pass(), &layouts.buildings, &layouts.tiles.draws, false, true)?;
         let raster = RasterPipelines::new(device, pass, &pipelines.layouts, &settings.rasterization)?;
         let camera_buffer = frame_uniform(device, "tile camera", pipelines::CAMERA_BYTES)?;
         let overview_fade_buffer = frame_uniform(device, "tile overview fade", pipelines::OVERVIEW_FADE_BYTES)?;
@@ -984,6 +998,7 @@ impl FlatTilesSubsystem {
             shadow_images: (shadows.map().clone(), shadows.mask().clone()),
             samplers,
             caster_pipeline,
+            far_caster_pipeline,
             caster_sources: Vec::new(),
             caster_draws: [Vec::new(), Vec::new()],
             relief_casters: Vec::new(),
@@ -1868,7 +1883,9 @@ impl FlatTilesSubsystem {
         // for the tree to stand the settings' share of the view's height.
         let detail_ratio = map_frame::tree_detail::detail_ratio(settings.sprite_screen_height, 1.0 / (map_camera::RenderCamera::VERTICAL_FOV_RADIANS * 0.5).tan());
         let eye = context.view.camera.eye;
-        let light = self.light.direction;
+        // The trees' silhouettes lie along the direction the shadows are
+        // cast by. Their canopies keep the sun (`tree_frame_bytes`).
+        let light = context.shadows.map_or(self.light.direction, |shadows| shadows.projection_direction.map(|value| value as f32));
         // The clip's w falls by the cosine of the pitch a unit of height:
         // the correction of a view straight down has faded out by the time
         // the vertical through the camera reaches the view's edge.
@@ -2060,7 +2077,9 @@ impl FlatTilesSubsystem {
                 draws.push((source.buildings, quarters, instance, source.lifts));
                 // Its height by its step of the rise: the map is drawn again at a step, not at every frame of it.
                 (buildings.tile.id, source.wrap, quarters, size.to_bits(), source.rise_step, source.lifts.is_some()).hash(&mut contents);
-                // The buildings of a model the app has hidden cast no more.
+                // A building casts whole, by its far faces for the model
+                // that stands in for it, or not at all for one the app has hidden.
+                buildings.indices.name().hash(&mut contents);
                 buildings.caster_indices.name().hash(&mut contents);
             }
             let light = &window.light_projection_view;
@@ -2110,7 +2129,11 @@ impl FlatTilesSubsystem {
         self.caster_draws.iter().any(|draws| !draws.is_empty()) || !self.relief_casters.is_empty() || self.other_casters.iter().any(|other| other.lock().expect("the other casters").casts != [false; 2])
     }
 
-    /// What casts into a window of the light, both faces, one draw a run of quarters.
+    /// What casts into a window of the light, both faces, one draw a run of
+    /// quarters. A tile a model stands in for a building of draws a second
+    /// time by its far faces alone, every building of it but the ones of a
+    /// model the app has hidden: a far face of a building that casts whole
+    /// lies behind its near ones and changes nothing in the map.
     fn encode_casters(&self, pass: &mut Pass<'_>, window: usize) {
         // Recorded, the pass leaves the map with the frame's casters, were there none.
         *self.caster_maps[window].lock().expect("the window's map") = self.caster_passes[window];
@@ -2122,10 +2145,18 @@ impl FlatTilesSubsystem {
         // On the plane every draw binds the empty lifts, on the relief each its own.
         let mut lifted: Option<Option<LiftKey>> = None;
         for &(buildings, quarters, instance, lifts) in draws {
-            if !self.bind_lifts(pass, &mut lifted, lifts, true) {
+            let buildings = &self.drawn_buildings[buildings];
+            if matches!(buildings.indices, HiddenIndices::Nothing) || !self.bind_lifts(pass, &mut lifted, lifts, BuildingPass::Casters) {
                 continue;
             }
+            buildings.draw(pass, &buildings.indices, quarters, instance);
+        }
+        lifted = None;
+        for &(buildings, quarters, instance, lifts) in draws {
             let buildings = &self.drawn_buildings[buildings];
+            if matches!(buildings.indices, HiddenIndices::Whole) || matches!(buildings.caster_indices, HiddenIndices::Nothing) || !self.bind_lifts(pass, &mut lifted, lifts, BuildingPass::FarCasters) {
+                continue;
+            }
             buildings.draw(pass, &buildings.caster_indices, quarters, instance);
         }
         self.encode_relief_casters(pass, window);
@@ -2155,11 +2186,11 @@ impl FlatTilesSubsystem {
         }
     }
 
-    /// Binds a draw's lifts at group 3 and the buildings' pipeline that
-    /// reads them, the casters' with `casters`, when they are not the ones
+    /// Binds a draw's lifts at group 3 and the buildings' pipeline of `of` that
+    /// reads them, when they are not the ones
     /// bound (`lifted`): the relief's variant over a tile's own lifts, the
     /// plane's over the empty ones. False for lifts whose group is gone.
-    fn bind_lifts(&self, pass: &mut Pass<'_>, lifted: &mut Option<Option<LiftKey>>, lifts: Option<LiftKey>, casters: bool) -> bool {
+    fn bind_lifts(&self, pass: &mut Pass<'_>, lifted: &mut Option<Option<LiftKey>>, lifts: Option<LiftKey>, of: BuildingPass) -> bool {
         if *lifted == Some(lifts) {
             return true;
         }
@@ -2169,13 +2200,21 @@ impl FlatTilesSubsystem {
                 let Some(group) = tiles.lifts_group(&lifts) else { return false };
                 pass.set_group(3, group);
                 if was_raised != Some(true) {
-                    pass.set_pipeline(if casters { &tiles.building_casters } else { &tiles.buildings });
+                    pass.set_pipeline(match of {
+                        BuildingPass::World => &tiles.buildings,
+                        BuildingPass::Casters => &tiles.building_casters,
+                        BuildingPass::FarCasters => &tiles.building_far_casters,
+                    });
                 }
             }
             None => {
                 pass.set_group(3, &self.empty_lifts);
                 if was_raised != Some(false) {
-                    pass.set_pipeline(if casters { &self.caster_pipeline } else { &self.building_pipeline });
+                    pass.set_pipeline(match of {
+                        BuildingPass::World => &self.building_pipeline,
+                        BuildingPass::Casters => &self.caster_pipeline,
+                        BuildingPass::FarCasters => &self.far_caster_pipeline,
+                    });
                 }
             }
         }
@@ -2193,7 +2232,7 @@ impl FlatTilesSubsystem {
         let mut lifted: Option<Option<LiftKey>> = None;
         for draw in &self.building_draws {
             let buildings = &self.drawn_buildings[draw.buildings];
-            if !self.bind_lifts(pass, &mut lifted, draw.lifts, false) {
+            if !self.bind_lifts(pass, &mut lifted, draw.lifts, BuildingPass::World) {
                 continue;
             }
             pass.set_group(2, &buildings.tile.styles);
