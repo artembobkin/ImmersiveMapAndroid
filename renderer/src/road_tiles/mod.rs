@@ -64,10 +64,16 @@ use crate::vulkan::shader::Shader;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Pass, Pipeline, PipelineDescription, Resource, VulkanError};
 
 /// The zooms there are road tiles of, a pyramid over the same ground as the
-/// model tiles': a road is in every zoom, lighter in the coarser ones. A
-/// camera closer than the deepest zoom sees the deepest zoom's tiles, and
-/// one farther than the coarsest sees the map's own flat roads.
-pub const ZOOMS: RangeInclusive<i32> = 14..=16;
+/// model tiles', lighter in the coarser ones (the core's `COARSEST_ZOOM` and
+/// `DEEPEST_ZOOM`). A camera closer than the deepest zoom sees the deepest
+/// zoom's tiles, and one farther than the coarsest sees the map's own flat
+/// roads.
+pub const ZOOMS: RangeInclusive<i32> = road_tile::tile::COARSEST_ZOOM as i32..=road_tile::tile::DEEPEST_ZOOM as i32;
+
+/// The coarsest zoom whose tiles hold every road of their square. A coarser
+/// tile holds the bridges of its square alone, so the map's own flat roads
+/// draw under it.
+pub const EVERY_ROAD_ZOOM: i32 = road_tile::tile::EVERY_ROAD_ZOOM as i32;
 
 /// The road tiles as they are loaded. An archive of them is read as one of model tiles is.
 pub const KIND: Kind = Kind { name: "road tiles", folder: "immersivemap-road-tiles", layout: "v1", extension: "imrd", zooms: &[14, 15, 16], archive: Archive::of_model_tiles, loads: 4 };
@@ -104,8 +110,8 @@ pub struct DrawnRoads {
 pub type SharedDrawnRoads = Arc<Mutex<DrawnRoads>>;
 
 /// The cells of the map tile `source`, drawn in the copy `wrap` of the
-/// world, that the road tiles `drawn` cover: the tile is four cells by
-/// four, and the cell `x` from the west and `y` from the north is the bit
+/// world, that the road tiles of `drawn` with every road
+/// (`EVERY_ROAD_ZOOM`) cover: the tile is four cells by four, and the cell `x` from the west and `y` from the north is the bit
 /// `y * 4 + x` (tile.wgsl, `kTileRoadsHidden`).
 ///
 /// A map tile inside a drawn road tile draws no road at all. One that road
@@ -114,7 +120,7 @@ pub type SharedDrawnRoads = Arc<Mutex<DrawnRoads>>;
 /// under it.
 pub fn hidden_road_cells(source: Tile, wrap: i32, drawn: &[Slot]) -> u32 {
     let mut cells = 0;
-    for road in drawn.iter().filter(|road| road.wrap == wrap) {
+    for road in drawn.iter().filter(|road| road.wrap == wrap && road.tile.z >= EVERY_ROAD_ZOOM) {
         let tile = road.tile;
         if tile.z <= source.z {
             if tile_over(source, tile.z) == Some(tile) {
@@ -806,6 +812,9 @@ mod tests {
         assert_eq!(hidden_road_cells(source, 0, &[slot(16, 35, 19)]), 1 << 15);
         // Three zooms finer it is smaller than a cell.
         assert_eq!(hidden_road_cells(source, 0, &[slot(17, 64, 32)]), 0);
+        // A tile of the bridges alone hides no flat road.
+        assert_eq!(hidden_road_cells(source, 0, &[slot(13, 4, 2)]), 0);
+        assert_eq!(hidden_road_cells(Tile { z: 13, x: 4, y: 2 }, 0, &[slot(13, 4, 2)]), 0);
     }
 
     #[test]

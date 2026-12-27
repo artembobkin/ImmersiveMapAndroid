@@ -1362,11 +1362,12 @@ class ImmersiveMapSettings private constructor(
      * roads as ever, as it does in the engine's style files. Roads by
      * address are [roadTileURLTemplate].
      *
-     * There are road tiles at zooms 14 to 16, lighter in the coarser ones,
-     * and they follow the map's rings as the models do. A road tile holds
-     * every road of its square, so while one is drawn the map draws no flat
-     * road of its own inside that square, and draws them again once the
-     * tile is gone. The roads show on the flat map only. [headers] are
+     * There are road tiles at zooms 13 to 16, lighter in the coarser ones,
+     * and they follow the map's rings as the models do. A road tile of
+     * zooms 14 to 16 holds every road of its square, so while one is drawn
+     * the map draws no flat road of its own inside that square, and draws
+     * them again once the tile is gone. A road tile of zoom 13 holds the
+     * bridges alone, and the flat roads draw under it. The roads show on the flat map only. [headers] are
      * added to every request, and a `file:` URL or a path reads the archive
      * from the device.
      *
@@ -1391,7 +1392,7 @@ class ImmersiveMapSettings private constructor(
      *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
      *         .roadTileURLTemplate("https://tiles.example.com/roads/{z}/{x}/{y}.tile")
      *
-     * The tiles are asked for at zooms 14 to 16, and HTTP 204 is a tile
+     * The tiles are asked for at zooms 13 to 16, and HTTP 204 is a tile
      * with no roads. The query string is sent as written, and [headers] are
      * added to every request.
      */

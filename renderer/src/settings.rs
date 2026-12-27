@@ -290,10 +290,11 @@ impl From<ModelArchiveRepr> for ModelArchiveSettings {
 
 /// The roads as meshes, and how their tiles are loaded and drawn: the style
 /// file's `roadArchive`. The decks of the streets and the bridges with what
-/// holds them up come in tiles of their own at the zooms 14 to 16, lighter
-/// in the coarser ones (`road_tiles`). A road tile holds every road of its
-/// square, so while one is drawn the map draws no flat road of its own
-/// inside that square.
+/// holds them up come in tiles of their own at the zooms 13 to 16, lighter
+/// in the coarser ones (`road_tiles`). A road tile of zooms 14 to 16 holds
+/// every road of its square, so while one is drawn the map draws no flat
+/// road of its own inside that square. One of zoom 13 holds the bridges
+/// alone, and the flat roads draw under it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RoadArchiveSettings {
     /// Where the tiles are: a PMTiles archive (`archiveURL`), or a tile by
@@ -1814,7 +1815,7 @@ mod tests {
         let roads = MapSettings::day("en").road_archive;
         assert_eq!(roads.source, None);
         assert!(roads.is_enabled && !roads.draws());
-        assert_eq!((roads.minimum_zoom, roads.distance_zoom_drop), (14.0, 1.5));
+        assert_eq!((roads.minimum_zoom, roads.distance_zoom_drop), (13.0, 1.5));
         assert_eq!((roads.materials[0], roads.paints[1]), ([0.42, 0.43, 0.46], [0.93, 0.76, 0.18]));
         assert_eq!(MapSettings::night("en").road_archive.source, None);
     }
