@@ -144,11 +144,22 @@ pub fn hidden_road_cells(source: Tile, wrap: i32, drawn: &[Slot]) -> u32 {
     cells
 }
 
-/// A road tile on the GPU: the vertices and the indices of its one draw,
-/// the paint table its fragments read what a deck is painted with from, and
-/// its shadow mesh, if it casts.
+/// A road tile on the GPU: its pieces, one for a tile sent bare and one for
+/// each maker of a tile sent in pieces (`road_tile::pieces`), each drawn as
+/// a tile of its own in the one square.
 pub struct RoadTileMesh {
     tile: Tile,
+    pieces: Vec<Piece>,
+    /// The square's cells of the deepest zoom the pieces cover: the flat map draws no road of its own in them.
+    cells: u16,
+    /// The ids of the tile's objects that stand in for buildings.
+    stand_in_ids: Vec<String>,
+}
+
+/// A piece of a road tile: the vertices and the indices of its one draw,
+/// the paint table its fragments read what a deck is painted with from, and
+/// its shadow mesh, if it casts.
+struct Piece {
     vertices: Buffer,
     indices: Buffer,
     index_count: u32,
@@ -156,11 +167,33 @@ pub struct RoadTileMesh {
     _paint: Buffer,
     paint_group: Group,
     shadow: Option<ShadowMesh>,
-    /// Metres above the map's plane a stored height of 0 stands at, and of the tile's highest vertex.
+    /// Metres above the map's plane a stored height of 0 stands at, and of the piece's highest vertex.
     base_height: f64,
     top_height: f64,
-    /// The ids of the tile's objects that stand in for buildings.
-    stand_in_ids: Vec<String>,
+}
+
+/// The squares a drawn road tile holds every road of: the tile itself where
+/// its pieces cover every cell of it, and otherwise its covered cells, each
+/// a square of the deepest zoom. A tile of the bridges alone covers none.
+pub fn covered_squares(tile: Tile, cells: u16) -> Vec<Tile> {
+    let every = u32::try_from(tile.z).map_or(0, road_tile::pieces::every_cell);
+    if every == 0 || cells & every == 0 {
+        return Vec::new();
+    }
+    if cells & every == every {
+        return vec![tile];
+    }
+    let deeper = (*ZOOMS.end() - tile.z).clamp(0, 2);
+    let side = 1 << deeper;
+    let mut squares = Vec::new();
+    for y in 0..side {
+        for x in 0..side {
+            if cells & 1 << (y * side + x) != 0 {
+                squares.push(Tile { z: tile.z + deeper, x: tile.x * side + x, y: tile.y * side + y });
+            }
+        }
+    }
+    squares
 }
 
 struct ShadowMesh {
@@ -185,40 +218,52 @@ impl Maker {
         let (Ok(zoom), Ok(x), Ok(y)) = (u32::try_from(tile.z), u32::try_from(tile.x), u32::try_from(tile.y)) else {
             return Err(Ok("no such tile".to_owned()));
         };
-        let prepared = road_tile::gpu::prepare(bytes, zoom, x, y).map_err(|error| Ok(error.to_string()))?;
-        if prepared.vertices.is_empty() || prepared.indices.is_empty() {
-            return Ok(None);
-        }
+        let square = road_tile::gpu::prepare_square(bytes, zoom, x, y).map_err(|error| Ok(error.to_string()))?;
         let name = format!("road tile {}/{}/{}", tile.z, tile.x, tile.y);
         let buffer = |usage, contents: &[u8]| Buffer::with_contents(&self.device, &name, usage, contents).map_err(Err);
-        let indices = index_bytes(&prepared.indices);
-        let mut paint: Vec<u8> = prepared.paint.iter().flat_map(|value| value.to_le_bytes()).collect();
-        // Never empty: the fragment's table is bound whatever the tile holds.
-        paint.resize(paint.len().max(16), 0);
-        let mut cost = prepared.vertices.len() + indices.len() + paint.len();
-        let vertices = buffer(vk::BufferUsageFlags::VERTEX_BUFFER, &prepared.vertices)?;
-        let index_buffer = buffer(vk::BufferUsageFlags::INDEX_BUFFER, &indices)?;
-        let paint_buffer = buffer(vk::BufferUsageFlags::STORAGE_BUFFER, &paint)?;
-        let paint_group = Group::new(&self.paint, &name, &[Resource::Buffer(&paint_buffer)]).map_err(Err)?;
-        let shadow = if prepared.shadow_vertices.is_empty() || prepared.shadow_indices.is_empty() {
-            None
-        } else {
-            let shadow_indices = index_bytes(&prepared.shadow_indices);
-            cost += prepared.shadow_vertices.len() + shadow_indices.len();
-            Some(ShadowMesh { vertices: buffer(vk::BufferUsageFlags::VERTEX_BUFFER, &prepared.shadow_vertices)?, indices: buffer(vk::BufferUsageFlags::INDEX_BUFFER, &shadow_indices)?, index_count: prepared.shadow_indices.len() as u32 })
-        };
-        let mesh = RoadTileMesh {
-            tile,
-            vertices,
-            indices: index_buffer,
-            index_count: prepared.indices.len() as u32,
-            _paint: paint_buffer,
-            paint_group,
-            shadow,
-            base_height: f64::from(prepared.base_height),
-            top_height: f64::from(prepared.top_height),
-            stand_in_ids: prepared.stand_in_ids,
-        };
+        let mut cost = 0;
+        let mut pieces = Vec::new();
+        let mut stand_in_ids: Vec<String> = Vec::new();
+        for prepared in square.pieces {
+            if prepared.vertices.is_empty() || prepared.indices.is_empty() {
+                continue;
+            }
+            let indices = index_bytes(&prepared.indices);
+            let mut paint: Vec<u8> = prepared.paint.iter().flat_map(|value| value.to_le_bytes()).collect();
+            // Never empty: the fragment's table is bound whatever the piece holds.
+            paint.resize(paint.len().max(16), 0);
+            cost += prepared.vertices.len() + indices.len() + paint.len();
+            let vertices = buffer(vk::BufferUsageFlags::VERTEX_BUFFER, &prepared.vertices)?;
+            let index_buffer = buffer(vk::BufferUsageFlags::INDEX_BUFFER, &indices)?;
+            let paint_buffer = buffer(vk::BufferUsageFlags::STORAGE_BUFFER, &paint)?;
+            let paint_group = Group::new(&self.paint, &name, &[Resource::Buffer(&paint_buffer)]).map_err(Err)?;
+            let shadow = if prepared.shadow_vertices.is_empty() || prepared.shadow_indices.is_empty() {
+                None
+            } else {
+                let shadow_indices = index_bytes(&prepared.shadow_indices);
+                cost += prepared.shadow_vertices.len() + shadow_indices.len();
+                Some(ShadowMesh { vertices: buffer(vk::BufferUsageFlags::VERTEX_BUFFER, &prepared.shadow_vertices)?, indices: buffer(vk::BufferUsageFlags::INDEX_BUFFER, &shadow_indices)?, index_count: prepared.shadow_indices.len() as u32 })
+            };
+            for id in prepared.stand_in_ids {
+                if !stand_in_ids.contains(&id) {
+                    stand_in_ids.push(id);
+                }
+            }
+            pieces.push(Piece {
+                vertices,
+                indices: index_buffer,
+                index_count: prepared.indices.len() as u32,
+                _paint: paint_buffer,
+                paint_group,
+                shadow,
+                base_height: f64::from(prepared.base_height),
+                top_height: f64::from(prepared.top_height),
+            });
+        }
+        if pieces.is_empty() {
+            return Ok(None);
+        }
+        let mesh = RoadTileMesh { tile, pieces, cells: square.cells, stand_in_ids };
         Ok(Some((mesh, cost as u64)))
     }
 
@@ -384,8 +429,8 @@ struct WantedOf {
     distance: [u64; 8],
 }
 
-/// A tile the frame draws in the camera's view: its mesh and its record.
-type Item = (Arc<RoadTileMesh>, u32);
+/// A piece of a tile the frame draws in the camera's view: its mesh, the piece and its record.
+type Item = (Arc<RoadTileMesh>, usize, u32);
 
 /// The roads of the road tiles, drawn.
 pub struct RoadTilesSubsystem {
@@ -660,32 +705,34 @@ impl RoadTilesSubsystem {
                 continue;
             }
             // A drawn tile, in view or not, is named for the flat roads and the buildings.
-            drawn.push(*slot);
+            drawn.extend(covered_squares(mesh.tile, mesh.cells).into_iter().map(|tile| Slot { tile, wrap: slot.wrap }));
             stand_ins.extend(mesh.stand_in_ids.iter().cloned());
-            let placed = placement(&view.presentation.flat, mesh.tile, slot.wrap, mesh.base_height);
-            // The tile's square and the sixth of it the grid runs past every edge, from its lowest height to its highest.
-            let (low, high) = (mesh.base_height.min(0.0) * placed.units_per_metre, mesh.top_height.max(0.0) * placed.units_per_metre);
-            let reach = placed.size / 6.0;
-            let half = [placed.size * 0.5 + reach, placed.size * 0.5 + reach, (high - low) * 0.5];
-            let center = [placed.origin[0] + placed.size * 0.5, placed.origin[1] + placed.size * 0.5, (low + high) * 0.5];
-            let radius = half.iter().map(|side| side * side).sum::<f64>().sqrt();
-            if let Some(_shadow) = &mesh.shadow {
-                for (window, light) in lights.iter().enumerate() {
-                    let Some((light_projection_view, light_volume)) = light else { continue };
-                    if !light_volume.holds_sphere(center, radius) {
-                        continue;
+            for (index, piece) in mesh.pieces.iter().enumerate() {
+                let placed = placement(&view.presentation.flat, mesh.tile, slot.wrap, piece.base_height);
+                // The tile's square and the sixth of it the grid runs past every edge, from its lowest height to its highest.
+                let (low, high) = (piece.base_height.min(0.0) * placed.units_per_metre, piece.top_height.max(0.0) * placed.units_per_metre);
+                let reach = placed.size / 6.0;
+                let half = [placed.size * 0.5 + reach, placed.size * 0.5 + reach, (high - low) * 0.5];
+                let center = [placed.origin[0] + placed.size * 0.5, placed.origin[1] + placed.size * 0.5, (low + high) * 0.5];
+                let radius = half.iter().map(|side| side * side).sum::<f64>().sqrt();
+                if piece.shadow.is_some() {
+                    for (window, light) in lights.iter().enumerate() {
+                        let Some((light_projection_view, light_volume)) = light else { continue };
+                        if !light_volume.holds_sphere(center, radius) {
+                            continue;
+                        }
+                        let record = push_record(&mut self.records, &matrix::multiply(light_projection_view, &placed.model));
+                        // What the piece casts on the map, whatever the camera does.
+                        (Arc::as_ptr(mesh) as usize, index, slot.wrap).hash(&mut caster_contents[window]);
+                        self.caster_items[window].push((mesh.clone(), index, record));
                     }
-                    let record = push_record(&mut self.records, &matrix::multiply(light_projection_view, &placed.model));
-                    // What the tile casts on the map, whatever the camera does.
-                    (Arc::as_ptr(mesh) as usize, slot.wrap).hash(&mut caster_contents[window]);
-                    self.caster_items[window].push((mesh.clone(), record));
                 }
+                if !volume.holds_sphere(center, radius) {
+                    continue;
+                }
+                let record = push_record(&mut self.records, &placed.model);
+                self.items.push((mesh.clone(), index, record));
             }
-            if !volume.holds_sphere(center, radius) {
-                continue;
-            }
-            let record = push_record(&mut self.records, &placed.model);
-            self.items.push((mesh.clone(), record));
         }
         for window in 0..2 {
             if !self.caster_items[window].is_empty() {
@@ -708,8 +755,8 @@ impl RoadTilesSubsystem {
         }
         pass.set_pipeline(&self.pipelines.caster);
         pass.set_group(1, &self.draws_group);
-        for (mesh, record) in items {
-            let Some(shadow) = &mesh.shadow else { continue };
+        for (mesh, piece, record) in items {
+            let Some(shadow) = &mesh.pieces[*piece].shadow else { continue };
             pass.set_vertex_buffer(0, &shadow.vertices, 0);
             pass.set_index_buffer(&shadow.indices, 0, vk::IndexType::UINT32);
             pass.draw_indexed(0..shadow.index_count, 0, *record..*record + 1);
@@ -726,11 +773,12 @@ impl RoadTilesSubsystem {
         pass.set_group(1, &self.draws_group);
         pass.set_group(3, &self.style_group);
         pass.set_stencil_reference(stencil::SURFACE_MASK_BIT);
-        for (mesh, record) in &self.items {
-            pass.set_group(2, &mesh.paint_group);
-            pass.set_vertex_buffer(0, &mesh.vertices, 0);
-            pass.set_index_buffer(&mesh.indices, 0, vk::IndexType::UINT32);
-            pass.draw_indexed(0..mesh.index_count, 0, *record..*record + 1);
+        for (mesh, piece, record) in &self.items {
+            let piece = &mesh.pieces[*piece];
+            pass.set_group(2, &piece.paint_group);
+            pass.set_vertex_buffer(0, &piece.vertices, 0);
+            pass.set_index_buffer(&piece.indices, 0, vk::IndexType::UINT32);
+            pass.draw_indexed(0..piece.index_count, 0, *record..*record + 1);
         }
     }
 }
@@ -810,6 +858,12 @@ mod tests {
         assert_eq!(hidden_road_cells(source, 0, &[slot(15, 16, 8)]), 0b0011_0011);
         // Two zooms finer it is one cell, here the last of the last row.
         assert_eq!(hidden_road_cells(source, 0, &[slot(16, 35, 19)]), 1 << 15);
+        // A tile in pieces hides in the cells its pieces cover, squares of the deepest zoom.
+        assert_eq!(covered_squares(source, 0xffff), [source]);
+        assert_eq!(covered_squares(source, 0b0010), [Tile { z: 16, x: 33, y: 16 }]);
+        assert_eq!(covered_squares(Tile { z: 15, x: 16, y: 8 }, 0b0100), [Tile { z: 16, x: 32, y: 17 }]);
+        assert!(covered_squares(Tile { z: 13, x: 4, y: 2 }, 0xffff).is_empty());
+        assert_eq!(hidden_road_cells(source, 0, &[Slot { tile: Tile { z: 16, x: 33, y: 16 }, wrap: 0 }]), 0b0010);
         // Three zooms finer it is smaller than a cell.
         assert_eq!(hidden_road_cells(source, 0, &[slot(17, 64, 32)]), 0);
         // A tile of the bridges alone hides no flat road.
