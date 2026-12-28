@@ -10,7 +10,7 @@
 
 use std::f64::consts::PI;
 
-use map_camera::SurfaceMode;
+use map_camera::{CameraFrame, CameraState, Presentation, PresentationSettings, SurfaceMode};
 use map_geo::unroll;
 
 use crate::frame::FrameContext;
@@ -64,20 +64,23 @@ pub struct ScreenProjection {
 
 impl ScreenProjection {
     pub fn new(context: &FrameContext) -> ScreenProjection {
-        let view = context.view;
-        let presentation = &view.presentation;
+        ScreenProjection::of(&context.view.presentation, &context.view.camera, [f64::from(context.draw_width), f64::from(context.draw_height)])
+    }
+
+    /// The projection of a view, a frame's or one no frame drew, onto a picture of `size` device pixels.
+    fn of(presentation: &Presentation, camera: &CameraFrame, size: [f64; 2]) -> ScreenProjection {
         ScreenProjection {
             is_flat: presentation.surface_mode == SurfaceMode::Flat,
-            matrix: view.camera.projection_view,
-            half_viewport: [f64::from(context.draw_width) * 0.5, f64::from(context.draw_height) * 0.5],
+            matrix: camera.projection_view,
+            half_viewport: [size[0] * 0.5, size[1] * 0.5],
             flat_map_size: presentation.flat.render_map_size,
             flat_pan: presentation.flat.pan,
             globe: presentation.globe,
             // The sphere's world matrix does not depend on the camera.
             constants: GlobeFrameConstants::new(&presentation.globe, &map_geo::matrix::IDENTITY),
-            eye: view.camera.eye,
+            eye: camera.eye,
             centre: presentation.camera_state.center_world_mercator,
-            height: f64::from(context.draw_height),
+            height: size[1],
         }
     }
 
@@ -133,7 +136,7 @@ impl ScreenProjection {
     /// where the pixel is not on the map, off the globe's disc or above a
     /// tilted map's horizon.
     pub fn place_at(&self, x: f64, y: f64) -> Option<Place> {
-        place([x, self.height - y], self.centre, |world| self.pixel_of(world))
+        place([x, self.height - y], self.centre, PLACE_TOLERANCE_PIXELS, |world| self.pixel_of(world))
     }
 
     /// The coordinate under a pixel, device pixels from the top left: latitude and longitude, degrees.
@@ -220,10 +223,38 @@ fn slope_at(world: World, here: [f64; 2], mut step: f64, project: &impl Fn(World
     None
 }
 
+/// How near a pixel the search for the place under it ends, pixels: a tap's is near enough.
+const PLACE_TOLERANCE_PIXELS: f64 = 0.25;
+/// The same for a zoom's anchor: a pinch adds up a hundred of its shifts, so a quarter of a pixel would drift.
+const ANCHOR_TOLERANCE_PIXELS: f64 = 0.01;
+
+/// The centre of the world that draws, after a zoom of the globe or its
+/// morph, the place under a pixel before it under the pixel again: `x` and
+/// `y` device pixels from the top left of a picture of `size`,
+/// `center_offset_ndc` the camera padding's. `after` is the camera with its
+/// centre still the old one. `None` where the pixel is not on the map.
+pub fn zoom_anchor_globe_center([x, y]: [f64; 2], size: [f64; 2], center_offset_ndc: [f64; 2], before: &CameraState, after: &CameraState, settings: &PresentationSettings) -> Option<World> {
+    let projection = |state: &CameraState| {
+        let presentation = Presentation::resolve(state, settings, None);
+        let camera = CameraFrame::resolve_off_center(state, presentation.transition, size[0], size[1], center_offset_ndc)?;
+        Some(ScreenProjection::of(&presentation, &camera, size))
+    };
+    let pixel = [x, size[1] - y];
+    let original = projection(before)?;
+    let held = place(pixel, before.center_world_mercator, ANCHOR_TOLERANCE_PIXELS, |world| original.pixel_of(world))?.world;
+    place(pixel, held, ANCHOR_TOLERANCE_PIXELS, |center| {
+        let center_world_mercator = [map_geo::projection::wrap_normalized_world_x(center[0]), center[1]];
+        projection(&CameraState { center_world_mercator, ..*after })?.pixel_of(held)
+    })
+    .map(|place| place.world)
+}
+
 /// The place whose projection is `pixel`, found from `start` by Newton's
 /// method over `project`, which gives a place's pixel and `None` where the
-/// map does not show it. `None` when the pixel is not on the map.
-pub fn place(pixel: [f64; 2], start: World, project: impl Fn(World) -> Option<[f64; 2]>) -> Option<Place> {
+/// map does not show it. The search ends within `tolerance` pixels, or,
+/// where the projection's own precision allows no nearer, within a quarter
+/// of one. `None` when the pixel is not on the map.
+pub fn place(pixel: [f64; 2], start: World, tolerance: f64, project: impl Fn(World) -> Option<[f64; 2]>) -> Option<Place> {
     let mut world = start;
     let mut step = 1e-3;
     for _ in 0..32 {
@@ -233,16 +264,20 @@ pub fn place(pixel: [f64; 2], start: World, project: impl Fn(World) -> Option<[f
         let inverse = invert(&jacobian)?;
         let residual = [pixel[0] - here[0], pixel[1] - here[1]];
         let distance = residual[0].hypot(residual[1]);
-        if distance < 0.25 {
+        if distance < tolerance {
             return Some(Place { world, pixels_per_world: jacobian });
         }
         // The whole step, or the largest part of it that comes nearer: under a tilted camera a whole step can cross the horizon.
         let step_in_world = [inverse[0] * residual[0] + inverse[2] * residual[1], inverse[1] * residual[0] + inverse[3] * residual[1]];
-        world = (0..8).map(|halving| 0.5f64.powi(halving)).find_map(|fraction| {
+        let nearer = (0..8).map(|halving| 0.5f64.powi(halving)).find_map(|fraction| {
             let candidate = [world[0] + step_in_world[0] * fraction, (world[1] + step_in_world[1] * fraction).clamp(0.0, 1.0)];
             let there = project(candidate)?;
             ((pixel[0] - there[0]).hypot(pixel[1] - there[1]) < distance).then_some(candidate)
-        })?;
+        });
+        let Some(nearer) = nearer else {
+            return (distance < PLACE_TOLERANCE_PIXELS).then_some(Place { world, pixels_per_world: jacobian });
+        };
+        world = nearer;
     }
     None
 }
@@ -265,10 +300,28 @@ mod tests {
         // A screen that shows the world stretched, sheared and curved, and nothing south of y = 0.9.
         let project = |[x, y]: World| (y < 0.9).then(|| [4000.0 * x + 300.0 * y * y, 2500.0 * y + 200.0 * (x * 3.0).sin()]);
         let target = [0.31, 0.62];
-        let found = place(project(target).unwrap(), [0.5, 0.5], project).expect("on the map");
+        let found = place(project(target).unwrap(), [0.5, 0.5], PLACE_TOLERANCE_PIXELS, project).expect("on the map");
         assert!((found.world[0] - target[0]).abs() < 1e-4 && (found.world[1] - target[1]).abs() < 1e-4, "{found:?}");
         let offset = found.pixel_offset([found.world[0] + 1e-4, found.world[1]]);
         assert!((offset[0] - 0.4).abs() < 0.02, "{offset:?}");
-        assert!(place([1.0e7, 1.0e7], [0.5, 0.5], project).is_none(), "a pixel the map never reaches");
+        assert!(place([1.0e7, 1.0e7], [0.5, 0.5], PLACE_TOLERANCE_PIXELS, project).is_none(), "a pixel the map never reaches");
+    }
+
+    #[test]
+    fn a_zoom_of_the_globe_keeps_the_place_under_the_pixel_across_the_antimeridian() {
+        let settings = crate::settings::MapSettings::day("en").presentation;
+        let (size, offset) = ([800.0, 600.0], [0.1, -0.2]);
+        let before = CameraState::new(world_of(50.0, 179.0), 2.0, 0.25, 0.0);
+        let projection = |state: &CameraState| {
+            let presentation = Presentation::resolve(state, &settings, None);
+            ScreenProjection::of(&presentation, &CameraFrame::resolve_off_center(state, presentation.transition, size[0], size[1], offset).unwrap(), size)
+        };
+        let anchor = projection(&before).point_for(44.0, -161.0).expect("on the globe");
+        let after = CameraState { zoom: 2.6, ..before };
+        let center = zoom_anchor_globe_center(anchor, size, offset, &before, &after, &settings).expect("on the globe");
+        let moved = projection(&CameraState { center_world_mercator: center, ..after }).point_for(44.0, -161.0).unwrap();
+        assert!((moved[0] - anchor[0]).abs() < 0.1 && (moved[1] - anchor[1]).abs() < 0.1, "{anchor:?} {moved:?}");
+        let near = CameraState { zoom: 1.3, ..before };
+        assert!(zoom_anchor_globe_center([5.0, 5.0], size, [0.0, 0.0], &CameraState { zoom: 1.0, ..before }, &near, &settings).is_none(), "off the globe");
     }
 }

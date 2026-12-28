@@ -1738,25 +1738,25 @@ impl MapEngine {
             return;
         }
         let before = self.camera.camera_state();
-        let transition = self.transition();
         let globe_radius_scale = self.settings.presentation.globe_radius_scale;
         let terrain = self.flat_tiles.camera_terrain(before.zoom).filter(|_| over_terrain);
         let follow = terrain.as_ref().map(|terrain| terrain.follow(globe_radius_scale));
         self.camera.zoom_by_delta(scale.log2(), follow.as_ref());
         self.constrain();
         let after = self.camera.camera_state();
-        let center = zoom_anchor_center(&ZoomAnchorInput {
+        let settings = &self.settings.presentation;
+        let (width, height) = (self.width as f64, self.height as f64);
+        let input = ZoomAnchorInput {
             anchor_point: [focus_x, focus_y],
-            viewport_size: [self.width as f64 / self.pixels_per_point, self.height as f64 / self.pixels_per_point],
-            center_world_mercator: before.center_world_mercator,
-            zoom_before: before.zoom,
-            zoom_after: after.zoom,
-            bearing: before.bearing,
-            transition_before: transition,
-            transition_after: self.transition(),
-            globe_radius_scale: self.settings.presentation.globe_radius_scale,
+            viewport_size: [width / self.pixels_per_point, height / self.pixels_per_point],
+            before: &map_camera::Presentation::resolve(&before, settings, None),
+            after: &map_camera::Presentation::resolve(&after, settings, None),
             anchor_factor: self.motion.zoom_anchor_factor,
             center_offset: self.camera_padding.center_offset(),
+        };
+        let center = zoom_anchor_center(&input, || {
+            let anchor = [focus_x * self.pixels_per_point, focus_y * self.pixels_per_point];
+            crate::screen::zoom_anchor_globe_center(anchor, [width, height], self.center_offset_ndc(), &before, &after, settings)
         });
         if self.transition() >= 1.0 {
             let terrain = self.flat_tiles.camera_terrain(after.zoom).filter(|_| over_terrain);
