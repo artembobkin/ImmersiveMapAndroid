@@ -345,6 +345,8 @@ pub struct OtherCasters {
     pub casts: [bool; 2],
     /// What tells a window's casters from others: a map drawn with them holds for the frames of the same.
     pub contents: [u64; 2],
+    /// The same of the ground shade's heights (`ground_shade`), `None` when it draws nothing into them.
+    pub shade: Option<u64>,
 }
 
 pub type SharedCasters = Arc<Mutex<OtherCasters>>;
@@ -619,6 +621,12 @@ pub struct FlatTilesSubsystem {
     /// What else cast into each window in the last frame (`OtherCasters::contents`):
     /// a window whose other casters move draws at once.
     other_casters_were: [u64; 2],
+    /// The buildings from straight above, what the ground shade reads (`ground_shade`).
+    shade_draws: Vec<CasterDraw>,
+    /// What the frame draws the shade's heights of, `None` for a frame that reads them as they are.
+    shade_pass: Option<u64>,
+    /// What the shade's heights hold.
+    shade_map: Mutex<Option<u64>>,
     /// The frame group as the names painted on the map read it too.
     shared_frame_group: SharedGroup,
     /// The standing frame, as the models are drawn by it too.
@@ -1070,6 +1078,9 @@ impl FlatTilesSubsystem {
             caster_maps: [Mutex::new(None), Mutex::new(None)],
             caster_turns: buildings::CasterTurns::default(),
             other_casters_were: [0; 2],
+            shade_draws: Vec::new(),
+            shade_pass: None,
+            shade_map: Mutex::new(None),
             shared_frame_group: Arc::new(Mutex::new(nothing.clone())),
             shared_standing_group: Arc::new(Mutex::new(nothing)),
             other_casters: Vec::new(),
@@ -2197,10 +2208,14 @@ impl FlatTilesSubsystem {
         self.relief_caster_draws.iter_mut().for_each(Vec::clear);
         self.caster_passes = [None; 2];
         self.stats.shadow_maps_drawn = [false; 2];
+        self.shade_draws.clear();
+        self.shade_pass = None;
         let Some(shadows) = context.shadows else {
             self.caster_turns.clear();
+            *self.shade_map.lock().expect("the shade's heights") = None;
             return;
         };
+        self.record_shade_casters(shadows);
         self.caster_turns.next_frame();
         let flat = &context.view.presentation.flat;
         // What the terrain casts from, and what the buildings' lifts stand them at.
@@ -2276,6 +2291,67 @@ impl FlatTilesSubsystem {
             self.caster_passes[slot] = draws.then_some(contents);
         }
         self.stats.shadow_maps_drawn = if casts { self.caster_passes.map(|pass| pass.is_some()) } else { [false; 2] };
+    }
+
+    /// The buildings into the ground shade's heights, from straight above:
+    /// every building but the ones of a model the app has hidden, a model
+    /// that stands in for one among them, for its roof is what the shade
+    /// reads. Drawn again when the window or what stands in it is another.
+    fn record_shade_casters(&mut self, shadows: &crate::shadows::ShadowFrame) {
+        let Some(window) = &shadows.shade else {
+            // The images go with the shade, and new ones hold nothing.
+            *self.shade_map.lock().expect("the shade's heights") = None;
+            return;
+        };
+        let projection_view = window.projection_view();
+        let mut contents = std::collections::hash_map::DefaultHasher::new();
+        window.key.hash(&mut contents);
+        for source in &self.caster_sources {
+            let [ox, oy, size] = source.square;
+            let buildings = &self.drawn_buildings[source.buildings];
+            if matches!(buildings.caster_indices, HiddenIndices::Nothing) {
+                continue;
+            }
+            let quarters = buildings::visible_quarters(&projection_view, ox, oy, size, source.heights, source.quarters, buildings.tile.by_quarters());
+            if quarters == 0 {
+                continue;
+            }
+            let scale = size / 4096.0;
+            let model = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, source.z_scale, 0.0, ox, oy, 0.0, 1.0];
+            let composed = matrix::multiply(&projection_view, &model);
+            let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
+            for value in composed.iter().copied().chain([0.0, source.z_scale, 0.0, 0.0]) {
+                self.records.extend_from_slice(&(value as f32).to_le_bytes());
+            }
+            self.shade_draws.push((source.buildings, quarters, instance, source.lifts));
+            (buildings.tile.id, source.wrap, quarters, size.to_bits(), source.rise_step).hash(&mut contents);
+            buildings.caster_indices.name().hash(&mut contents);
+        }
+        for other in &self.other_casters {
+            other.lock().expect("the other casters").shade.hash(&mut contents);
+        }
+        let contents = contents.finish();
+        if *self.shade_map.lock().expect("the shade's heights") != Some(contents) {
+            self.shade_pass = Some(contents);
+        }
+    }
+
+    /// The buildings into the ground shade's heights, both faces.
+    fn encode_shade_casters(&self, pass: &mut Pass<'_>) {
+        // Recorded, the pass leaves the heights with the frame's casters, were there none.
+        *self.shade_map.lock().expect("the shade's heights") = self.shade_pass;
+        if self.shade_draws.is_empty() {
+            return;
+        }
+        pass.set_group(1, &self.draws_group);
+        let mut lifted: Option<Option<LiftKey>> = None;
+        for &(buildings, quarters, instance, lifts) in &self.shade_draws {
+            let buildings = &self.drawn_buildings[buildings];
+            if !self.bind_lifts(pass, &mut lifted, lifts, BuildingPass::Casters) {
+                continue;
+            }
+            buildings.draw(pass, &buildings.caster_indices, quarters, instance);
+        }
     }
 
     /// Whether the frame has shadows: the light has its windows and something casts.
@@ -2736,6 +2812,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         &[
             RenderLayer::ShadowCasters,
             RenderLayer::FarShadowCasters,
+            RenderLayer::GroundShadeCasters,
             RenderLayer::GroundShadowMask,
             RenderLayer::PlacementStencil,
             RenderLayer::BuildingExtrusion,
@@ -2750,6 +2827,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         // The trees lay their shadows in the ground's mask, with nothing casting into the light's windows too.
         availability.shadow_casters = self.casts_shadows() || !self.tree_draws.is_empty();
         availability.shadow_windows = self.caster_passes.map(|pass| pass.is_some());
+        availability.ground_shade = self.shade_pass.is_some();
     }
 
     fn update(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
@@ -2901,6 +2979,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         match layer {
             RenderLayer::ShadowCasters => self.encode_casters(pass, 0),
             RenderLayer::FarShadowCasters => self.encode_casters(pass, 1),
+            RenderLayer::GroundShadeCasters => self.encode_shade_casters(pass),
             RenderLayer::GroundShadowMask => self.encode_tree_shadows(pass),
             RenderLayer::PlacementStencil if self.sphere => self.encode_sphere_marks(pass),
             RenderLayer::GlobeVectorSurface => {

@@ -596,7 +596,7 @@ fn availability(surface: map_camera::SurfaceMode) -> RenderPassAvailability {
         map_camera::SurfaceMode::Flat => RenderSurfaceMode::Flat,
         map_camera::SurfaceMode::Spherical => RenderSurfaceMode::Spherical,
     };
-    RenderPassAvailability { render_surface_mode, labels_enabled: false, pins_enabled: false, debug_overlay_enabled: false, starfield_enabled: false, scene_models_enabled: false, app_layers_enabled: false, tile_grid_enabled: false, shadow_casters: false, shadow_windows: [false; 2] }
+    RenderPassAvailability { render_surface_mode, labels_enabled: false, pins_enabled: false, debug_overlay_enabled: false, starfield_enabled: false, scene_models_enabled: false, app_layers_enabled: false, tile_grid_enabled: false, shadow_casters: false, shadow_windows: [false; 2], ground_shade: false }
 }
 
 /// What a frame's view is resolved by: the file's presentation and the
@@ -2322,8 +2322,11 @@ impl MapEngine {
         if let Some(shadows) = &shadows {
             self.shadow_targets.prepare(shadows.map_resolution, (self.width, self.height))?;
         }
+        // The ground shade's images are a frame's with the shade: off, it holds none.
+        self.shadow_targets.prepare_shade(shadows.as_ref().and_then(|shadows| shadows.shade.map(|shade| shade.resolution)))?;
         let (shadow_map, shadow_mask) = (self.shadow_targets.map().clone(), self.shadow_targets.mask().clone());
-        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), animated_zoom, view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, model_lighting, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask, ground: ground.as_ref() };
+        let shade_coverage = self.shadow_targets.shade_coverage().cloned();
+        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), animated_zoom, view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, model_lighting, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask, shade_coverage: shade_coverage.as_ref(), ground: ground.as_ref() };
         let clear_color = frame_clear_color(globe_handover, &self.scene.space, self.camera.planning_zoom(), self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))).map(|value| value as f32);
         let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield];
         // Before the tiles, which read what of the models casts into the light's windows.

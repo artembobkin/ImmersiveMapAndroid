@@ -237,6 +237,24 @@ impl Image {
         Ok(image)
     }
 
+    /// The roofs seen from straight above (`ground_shade`): their depths,
+    /// `resolution` texels a side, which a pass draws and the shade's filter reads.
+    pub fn ground_shade_heights(device: &Arc<Device>, resolution: u32) -> Result<Image, VulkanError> {
+        let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let image = Image::new(device, "the ground shade's heights", SHADOW_MAP_FORMAT, resolution, resolution, usage, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
+        image.clear();
+        Ok(image)
+    }
+
+    /// How much of the sky the roofs block (`ground_shade`): `side` texels a
+    /// side with `levels` levels, drawn by a pass into the first, the rest
+    /// made of it (`record_levels`), and read by the ground's mask. It holds
+    /// nothing until its pass has run.
+    pub fn ground_shade_coverage(device: &Arc<Device>, side: u32, levels: u32) -> Result<Image, VulkanError> {
+        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
+        Image::layered(device, "the ground shade's coverage", SHADOW_MASK_FORMAT, (side, side, 1, levels), usage, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])
+    }
+
     /// The light left on the ground a pixel (`shadows`): drawn by a pass, read by the ground.
     pub fn shadow_mask(device: &Arc<Device>, width: u32, height: u32) -> Result<Image, VulkanError> {
         let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;

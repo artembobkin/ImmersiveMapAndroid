@@ -627,9 +627,10 @@ pub struct ModelTilesSubsystem {
     /// The standing tiles whose models cast shadows of their own, a window
     /// of the light after another: the mesh, its record under the window's
     /// light, and the runs of its shadow indices.
-    caster_items: [Vec<CasterItem>; 2],
+    /// The last are the ground shade's, the models from straight above (`ground_shade`).
+    caster_items: [Vec<CasterItem>; 3],
     /// What tells a window's casters from others (`OtherCasters::contents`).
-    caster_contents: [u64; 2],
+    caster_contents: [u64; 3],
     /// The ids of the models the app has hidden (`set_hidden_model_ids`).
     hidden: Arc<BTreeSet<String>>,
     /// What is left of the drawn tiles that hold a hidden model, kept while
@@ -693,8 +694,8 @@ impl ModelTilesSubsystem {
             records: Vec::new(),
             items: Vec::new(),
             casters,
-            caster_items: [Vec::new(), Vec::new()],
-            caster_contents: [0; 2],
+            caster_items: [Vec::new(), Vec::new(), Vec::new()],
+            caster_contents: [0; 3],
             hidden: Arc::default(),
             cuts: HashMap::new(),
             stats: ModelTileStats::default(),
@@ -941,8 +942,11 @@ impl ModelTilesSubsystem {
         let volume = Volume::new(&view.camera.projection_view);
         // The light's windows are the plane's.
         let shadows = context.shadows.filter(|_| view.presentation.surface_mode == SurfaceMode::Flat);
-        let lights = shadows.map(|shadows| [Some(&shadows.near), shadows.far.as_ref()]).unwrap_or([None, None]).map(|window| window.map(|window| (window.light_projection_view, Volume::new(&window.light_projection_view))));
-        let mut caster_contents = [std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new()];
+        let lights = shadows
+            .map(|shadows| [Some(shadows.near.light_projection_view), shadows.far.as_ref().map(|far| far.light_projection_view), shadows.shade.as_ref().map(|shade| shade.projection_view())])
+            .unwrap_or([None; 3])
+            .map(|light| light.map(|light| (light, Volume::new(&light))));
+        let mut caster_contents = [(); 3].map(|()| std::collections::hash_map::DefaultHasher::new());
         // A drawn tile, in view or not, names its models. A tile not yet in names nothing, and the buildings stand.
         let mut drawn_models = BTreeSet::new();
         let mut named = HashSet::new();
@@ -1069,7 +1073,7 @@ impl RenderSubsystem for ModelTilesSubsystem {
     }
 
     fn layers(&self) -> &'static [RenderLayer] {
-        &[RenderLayer::ShadowCasters, RenderLayer::FarShadowCasters, RenderLayer::SceneModels]
+        &[RenderLayer::ShadowCasters, RenderLayer::FarShadowCasters, RenderLayer::GroundShadeCasters, RenderLayer::SceneModels]
     }
 
     fn update(&mut self, context: &FrameContext, frame: &Frame) -> Result<(), VulkanError> {
@@ -1080,6 +1084,7 @@ impl RenderSubsystem for ModelTilesSubsystem {
                 casters.casts[window] = !self.caster_items[window].is_empty();
                 casters.contents[window] = self.caster_contents[window];
             }
+            casters.shade = (!self.caster_items[2].is_empty()).then_some(self.caster_contents[2]);
         }
         if self.records.is_empty() {
             return Ok(());
@@ -1108,6 +1113,7 @@ impl RenderSubsystem for ModelTilesSubsystem {
         match layer {
             RenderLayer::ShadowCasters => self.encode_casters(pass, 0),
             RenderLayer::FarShadowCasters => self.encode_casters(pass, 1),
+            RenderLayer::GroundShadeCasters => self.encode_casters(pass, 2),
             RenderLayer::SceneModels => self.encode_tiles(pass),
             _ => {}
         }

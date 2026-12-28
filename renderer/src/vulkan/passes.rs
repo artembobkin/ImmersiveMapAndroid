@@ -287,6 +287,35 @@ impl FramePass {
         Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color: format, world_samples: vk::SampleCountFlags::TYPE_1, has_color: true })))
     }
 
+    /// A pass that writes every texel of the first level of an image of
+    /// `format` and leaves it to be copied from, for the levels made of it
+    /// after (`Image::record_levels`): the ground shade's coverage. It is
+    /// one half (`Subpass::World`) with no depth, and what the image held is
+    /// not kept.
+    pub fn levels(device: &Arc<Device>, name: &str, format: vk::Format) -> Result<FramePass, VulkanError> {
+        use vk::{AccessFlags as Access, ImageLayout as Layout, PipelineStageFlags as Stage};
+        let attachments = [vk::AttachmentDescription::default()
+            .format(format)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
+            .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+            .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .initial_layout(Layout::UNDEFINED)
+            .final_layout(Layout::TRANSFER_SRC_OPTIMAL)];
+        let references = [vk::AttachmentReference { attachment: 0, layout: Layout::COLOR_ATTACHMENT_OPTIMAL }];
+        let subpasses = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&references)];
+        // The pass before wrote the depths this one reads, the frame before read the image, and the levels are copied from it after the pass.
+        let (stage, written) = (Stage::COLOR_ATTACHMENT_OUTPUT, Access::COLOR_ATTACHMENT_WRITE);
+        let dependencies = [
+            vk::SubpassDependency::default().src_subpass(vk::SUBPASS_EXTERNAL).dst_subpass(0).src_stage_mask(Stage::FRAGMENT_SHADER | Stage::TRANSFER | stage).src_access_mask(Access::SHADER_READ | Access::TRANSFER_READ | written).dst_stage_mask(Stage::FRAGMENT_SHADER | stage).dst_access_mask(Access::SHADER_READ | written),
+            vk::SubpassDependency::default().src_subpass(0).dst_subpass(vk::SUBPASS_EXTERNAL).src_stage_mask(stage).src_access_mask(written).dst_stage_mask(Stage::TRANSFER).dst_access_mask(Access::TRANSFER_READ),
+        ];
+        // Safety: the description lives through the call.
+        let raw = unsafe { device.raw().create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }.map_err(VulkanError::at(name))?;
+        Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color: format, world_samples: vk::SampleCountFlags::TYPE_1, has_color: true })))
+    }
+
     /// The pass a far tile's ground is drawn in (`tiles::raster`): into
     /// four samples a texel, which stay in the pass's tile memory, and out
     /// of them into the first level of the tile's image, which it leaves to
