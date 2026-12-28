@@ -138,7 +138,10 @@ mod tests {
     fn a_row_past_the_codes_is_not_read() {
         let mut settings = MapSettings::day("en").scene.model_lighting;
         settings.lights = vec![ModelLight { on: 0.0, off: None, color: None, brightness: 1.0 }; 30];
-        assert!(ModelTileLightingUniform::new(&settings, 1.0, 16.0).vectors[1..].iter().all(|light| light[3] == TEXTURE_COLOR));
+        let lights = ModelTileLightingUniform::new(&settings, 1.0, 16.0).vectors;
+        assert!(lights[1..=LIGHT_COUNT].iter().all(|light| light[3] == TEXTURE_COLOR));
+        // Extra codes must not reach the sun, sky or horizon slots reserved for lit_by.
+        assert_eq!(lights[1 + LIGHT_COUNT..], [[0.0; 4]; 3]);
     }
 
     #[test]

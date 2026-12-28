@@ -160,8 +160,15 @@ fn box_in_view(m: &[f64; 16], x0: f64, y0: f64, side: f64, [floor, ceiling]: [f6
 /// lowest lift to its highest lift and that height. A tile kept whole draws
 /// all its quarters or none.
 pub fn visible_quarters(projection_view: &[f64; 16], origin_x: f64, origin_y: f64, size: f64, heights: [f64; 2], mask: u8, by_quarters: bool) -> u8 {
+    visible_quarters_within(projection_view, origin_x, origin_y, size, heights, mask, by_quarters, 0.0)
+}
+
+/// `visible_quarters` with a margin on the ground around each square: the
+/// crowns and the shadows that hang over a quarter's edges.
+#[allow(clippy::too_many_arguments)]
+pub fn visible_quarters_within(projection_view: &[f64; 16], origin_x: f64, origin_y: f64, size: f64, heights: [f64; 2], mask: u8, by_quarters: bool, margin: f64) -> u8 {
     if !by_quarters {
-        return if box_in_view(projection_view, origin_x, origin_y, size, heights) { mask } else { 0 };
+        return if box_in_view(projection_view, origin_x - margin, origin_y - margin, size + 2.0 * margin, heights) { mask } else { 0 };
     }
     let half = size / 2.0;
     let mut visible = 0;
@@ -171,7 +178,7 @@ pub fn visible_quarters(projection_view: &[f64; 16], origin_x: f64, origin_y: f6
         }
         let x = origin_x + (quarter & 1) as f64 * half;
         let y = origin_y + if quarter >> 1 == 0 { half } else { 0.0 };
-        if box_in_view(projection_view, x, y, half, heights) {
+        if box_in_view(projection_view, x - margin, y - margin, half + 2.0 * margin, heights) {
             visible |= 1 << quarter;
         }
     }

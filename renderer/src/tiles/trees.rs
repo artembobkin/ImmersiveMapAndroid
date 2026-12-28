@@ -271,8 +271,9 @@ pub struct TreeGround {
 /// moved to its origin, the height scale, the rise over the model's height
 /// (a tree's height is in tile units, the model's in metres), which of the
 /// tile's trees draw, how far the camera looks straight down (`overhead`),
-/// and `palette`'s colours at `zoom`.
-pub fn tree_tile_bytes(ground: TreeGround, share: TreeShare, contents: &TreeModelContents, palette: &TreePalette, zoom: f64, overhead: f32) -> [u8; TREE_TILE_BYTES as usize] {
+/// how much smaller the trees the tile adds to its parent's still are
+/// (`infill_reduction`, 0 for grown), and `palette`'s colours at `zoom`.
+pub fn tree_tile_bytes(ground: TreeGround, share: TreeShare, contents: &TreeModelContents, palette: &TreePalette, zoom: f64, overhead: f32, infill_reduction: f32) -> [u8; TREE_TILE_BYTES as usize] {
     let scale = (ground.size / 4096.0) as f32;
     let share = match share {
         TreeShare::All => 0,
@@ -282,7 +283,7 @@ pub fn tree_tile_bytes(ground: TreeGround, share: TreeShare, contents: &TreeMode
     let matrix = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, ground.origin[0] as f32, ground.origin[1] as f32, 0.0, 1.0];
     let mut values = [0.0f32; TREE_TILE_BYTES as usize / 4];
     values[..16].copy_from_slice(&matrix);
-    values[16..19].copy_from_slice(&[ground.rise as f32 / contents.height_metres, f32::from_bits(share), overhead]);
+    values[16..20].copy_from_slice(&[ground.rise as f32 / contents.height_metres, f32::from_bits(share), overhead, infill_reduction]);
     for (at, [r, g, b]) in [(20, crown), (24, shade), (28, trunk)] {
         values[at..at + 4].copy_from_slice(&[r, g, b, 1.0]);
     }
@@ -854,7 +855,7 @@ mod tests {
         let ground = TreeGround { origin: [3.0, 4.0], size: 8192.0, rise: 0.5 };
         for (kind, share, word) in [(TreeKind::Palm, TreeShare::Side(0), 1), (TreeKind::Broadleaf, TreeShare::Side(1), 2), (TreeKind::Conifer, TreeShare::All, 0)] {
             let palette = &palettes[kind as usize];
-            let bytes = tree_tile_bytes(ground, share, &contents, palette, 15.0, 0.25);
+            let bytes = tree_tile_bytes(ground, share, &contents, palette, 15.0, 0.25, 0.0);
             let word_at = |index: usize| u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
             let float = |index: usize| f32::from_bits(word_at(index));
             assert_eq!([float(0), float(5), float(10), float(12), float(13), float(15)], [2.0, 2.0, 2.0, 3.0, 4.0, 1.0]);

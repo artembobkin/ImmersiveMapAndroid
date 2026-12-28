@@ -73,7 +73,9 @@ impl Blend {
 pub enum Color {
     Replaced,
     Blended(Blend),
-    /// The smaller of the colour and what is there, each channel on its own.
+    /// The smaller of the red and what is there, the other channels left as
+    /// they are: a shadow laid into the ground's shadow mask, whose green is
+    /// the ground shade's (`SHADOW_MASK_FORMAT`).
     Darkest,
     /// Left as it is: the pipeline marks the stencil alone.
     Kept,
@@ -211,7 +213,7 @@ impl Pipeline {
         let targets = [match description.color {
             Color::Replaced => target,
             Color::Kept => target.color_write_mask(vk::ColorComponentFlags::empty()),
-            Color::Darkest => target.blend_enable(true).color_blend_op(vk::BlendOp::MIN).alpha_blend_op(vk::BlendOp::MIN).src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(vk::BlendFactor::ONE).src_alpha_blend_factor(vk::BlendFactor::ONE).dst_alpha_blend_factor(vk::BlendFactor::ONE),
+            Color::Darkest => target.color_write_mask(vk::ColorComponentFlags::R).blend_enable(true).color_blend_op(vk::BlendOp::MIN).alpha_blend_op(vk::BlendOp::MIN).src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(vk::BlendFactor::ONE).src_alpha_blend_factor(vk::BlendFactor::ONE).dst_alpha_blend_factor(vk::BlendFactor::ONE),
             Color::Blended(Blend([color_source, color_under, alpha_source, alpha_under])) => target.blend_enable(true).src_color_blend_factor(color_source).dst_color_blend_factor(color_under).src_alpha_blend_factor(alpha_source).dst_alpha_blend_factor(alpha_under),
         }];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(if pass.has_color() { &targets[..] } else { &[] });

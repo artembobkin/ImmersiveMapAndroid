@@ -22,8 +22,8 @@ use super::ring::Frame;
 
 /// The depths of the shadow map: sixteen bits serve a window's depth, at half the memory of thirty-two.
 pub const SHADOW_MAP_FORMAT: vk::Format = vk::Format::D16_UNORM;
-/// The ground's shadow mask: how much light is left, one value a pixel.
-pub const SHADOW_MASK_FORMAT: vk::Format = vk::Format::R8_UNORM;
+/// The receiver multiplies the shadow in red by the light left in green (one with ground shade off).
+pub const SHADOW_MASK_FORMAT: vk::Format = vk::Format::R8G8_UNORM;
 /// A far tile's ground as a picture (`tiles::raster`).
 pub const RASTER_TILE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 

@@ -1074,7 +1074,9 @@ class ImmersiveMapSettings private constructor(
     /**
      * The trees of the woods and the parks. A tree lower on screen than
      * [spriteScreenHeight] of the view's height is drawn as a picture of its
-     * model, and 0 draws every tree as its model.
+     * model, and 0 draws every tree as its model. The trees a finer tile
+     * adds to its parent's grow to their size over [infillGrowthZooms] camera
+     * zooms, and 0 stands them whole at once.
      */
     fun trees(
         isEnabled: Boolean? = null,
@@ -1083,6 +1085,7 @@ class ImmersiveMapSettings private constructor(
         nearDetailZoom: Double? = null,
         maximumPerTile: Int? = null,
         spriteScreenHeight: Double? = null,
+        infillGrowthZooms: Double? = null,
     ) = changed(
         "scene.trees.isEnabled" to isEnabled?.json(),
         "scene.trees.minimumZoom" to minimumZoom?.json(),
@@ -1090,6 +1093,7 @@ class ImmersiveMapSettings private constructor(
         "scene.trees.nearDetailZoom" to nearDetailZoom?.json(),
         "scene.trees.maximumPerTile" to maximumPerTile?.coerceAtLeast(0)?.json(),
         "scene.trees.spriteScreenHeight" to spriteScreenHeight?.coerceIn(0.0, 1.0)?.json(),
+        "scene.trees.infillGrowthZooms" to infillGrowthZooms?.coerceIn(0.0, 4.0)?.json(),
     )
 
     /**

@@ -141,6 +141,10 @@ pub struct TreeSettings {
     pub sprite_screen_height: f64,
     /// The most trees a tile stands: a change parses the tiles again.
     pub maximum_per_tile: i32,
+    /// The camera zooms over which the trees a finer tile adds to its
+    /// parent's grow to their size, from the zoom the finer tiles come in.
+    /// Zero stands them whole at once.
+    pub infill_growth_zooms: f64,
 }
 
 /// The evening and the night of the models of a model archive (the Swift

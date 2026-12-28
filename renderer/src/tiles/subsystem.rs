@@ -555,6 +555,8 @@ pub struct FlatTilesSubsystem {
     caps: [GridMesh; 2],
     /// The style's colours of each kind of tree.
     tree_palettes: [TreePalette; TreeKind::ALL.len()],
+    /// The tallest tree the style stands, in metres: what the trees' quarters are culled by.
+    tree_height_metres: f64,
     /// The buffer the frame's palette is written to.
     palette_buffer: Buffer,
     /// Whether the plane's horizon backdrop is laid (off for the debug view of uncovered ground).
@@ -725,6 +727,13 @@ fn draws_of(device: &Arc<Device>, layout: &GroupLayout, records: u64) -> Result<
     let buffer = Buffer::per_frame(device, "tile draws", vk::BufferUsageFlags::STORAGE_BUFFER, records.max(64) * pipelines::TILE_DRAW_BYTES)?;
     let group = Group::new(layout, "tile draws", &[Resource::Buffer(&buffer)])?;
     Ok((buffer, group))
+}
+
+/// The tallest tree a style stands, in metres, 0 for a style with no trees.
+fn tallest_tree(style: &ProtomapsBasemapMapStyle) -> f64 {
+    let trees = &style.theme.layers.trees;
+    let fill = |style: &Option<map_style::style::TreeFillStyle>| style.as_ref().map_or(0.0, |style| style.maximum_height_metres);
+    f64::from(fill(&trees.wood).max(fill(&trees.park)).max(trees.mapped.as_ref().map_or(0.0, |style| style.maximum_height_metres)))
 }
 
 /// The trees' draws' uniforms, `slots` of them, and their group, bound at a slot's offset per draw.
@@ -1008,6 +1017,7 @@ impl FlatTilesSubsystem {
             grids: HashMap::new(),
             caps,
             tree_palettes: super::loader::tree_palettes(&settings.style),
+            tree_height_metres: tallest_tree(&settings.style),
             palette_buffer,
             lays_backdrop: true,
             draws_far_rings: true,
@@ -1296,6 +1306,7 @@ impl FlatTilesSubsystem {
             return;
         }
         self.tree_palettes = super::loader::tree_palettes(&style);
+        self.tree_height_metres = tallest_tree(&style);
         for resident in self.resident.values_mut() {
             // A tile the archive does not have is missing in every style.
             if resident.gpu.is_some() {
@@ -1940,7 +1951,6 @@ impl FlatTilesSubsystem {
         self.tree_level = if zoom >= settings.near_detail_zoom { 0 } else { 1 };
         let roofs = self.roofs.lock().expect("the roofs").clone();
         let flat = &context.view.presentation.flat;
-        let ceiling = buildings::standing_ceiling(flat.render_map_size);
         // How many times its distance from the eye a tree's height must be
         // for the tree to stand the settings' share of the view's height.
         let detail_ratio = map_frame::tree_detail::detail_ratio(settings.sprite_screen_height, 1.0 / (map_camera::RenderCamera::VERTICAL_FOV_RADIANS * 0.5).tan());
@@ -1948,6 +1958,13 @@ impl FlatTilesSubsystem {
         // The trees' silhouettes lie along the direction the shadows are
         // cast by. Their canopies keep the sun (`tree_frame_bytes`).
         let light = context.shadows.map_or(self.light.direction, |shadows| shadows.projection_direction.map(|value| value as f32));
+        // How far a shadow lies from its tree, in heights of the tree.
+        let reach = context.shadows.map_or(0.0, |shadows| { let sun = shadows.projection_direction; sun[0].hypot(sun[1]) / sun[2].max(0.2) });
+        // The trees a finer tile adds to its parent's grow over the style's
+        // zooms, from the zoom the first finer tiles come in.
+        let infill_zoom = tile_parse::trees::COARSEST_ZOOM + 1;
+        let growth = settings.infill_growth_zooms;
+        let infill_reduction = if growth > 0.0 { (1.0 - (zoom - f64::from(infill_zoom)) / growth).clamp(0.0, 1.0) as f32 } else { 0.0 };
         // The clip's w falls by the cosine of the pitch a unit of height:
         // the correction of a view straight down has faded out by the time
         // the vertical through the camera reaches the view's edge.
@@ -1966,7 +1983,10 @@ impl FlatTilesSubsystem {
                 continue;
             };
             let [ox, oy, size] = flat.tile_origin_and_size(tile.x, tile.y, tile.z, wrap);
-            let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, [0.0, ceiling], placement.quarters, geometry.quarter_starts.len() == buildings::QUARTER_COUNT + 1);
+            // Twice the tallest tree for a stretched crown, and the room its shadow lies in.
+            let latitude = map_geo::projection::latitude_from_normalized_world_y((f64::from(tile.y) + 0.5) / f64::from(1u32 << tile.z));
+            let ceiling = 2.0 * self.tree_height_metres * map_geo::projection::world_units_per_meter(latitude, flat.render_map_size);
+            let quarters = buildings::visible_quarters_within(&context.view.camera.projection_view, ox, oy, size, [0.0, ceiling], placement.quarters, geometry.quarter_starts.len() == buildings::QUARTER_COUNT + 1, ceiling * (1.0 + reach));
             if quarters == 0 {
                 continue;
             }
@@ -1986,7 +2006,7 @@ impl FlatTilesSubsystem {
                 self.tree_models.prepare_pictures(&self.device, kind, &self.tree_kind_layout, &self.tree_sampler, light, context.frame_number);
                 let Some(model) = self.tree_models.mesh(kind) else { continue };
                 let slot = self.tree_draws.len() as u32;
-                self.tree_slots.extend_from_slice(&trees::tree_tile_bytes(ground, share, &model.contents, &self.tree_palettes[kind as usize], zoom, overhead));
+                self.tree_slots.extend_from_slice(&trees::tree_tile_bytes(ground, share, &model.contents, &self.tree_palettes[kind as usize], zoom, overhead, if tile.z == infill_zoom { infill_reduction } else { 0.0 }));
                 self.tree_slots.resize((slot as usize + 1) * trees::TREE_TILE_SLOT_BYTES as usize, 0);
                 // A kind with no pictures yet draws its far trees as models too.
                 let (models, sprites) = if model.pictures().is_some() { (runs.models.clone(), runs.sprites.clone()) } else { (runs.models.iter().chain(&runs.sprites).copied().collect(), Vec::new()) };
@@ -2643,7 +2663,8 @@ impl RenderSubsystem for FlatTilesSubsystem {
     }
 
     fn contribute_availability(&self, availability: &mut crate::render_layer::RenderPassAvailability) {
-        availability.shadow_casters = self.casts_shadows();
+        // The trees lay their shadows in the ground's mask, with nothing casting into the light's windows too.
+        availability.shadow_casters = self.casts_shadows() || !self.tree_draws.is_empty();
         availability.shadow_windows = self.caster_passes.map(|pass| pass.is_some());
     }
 

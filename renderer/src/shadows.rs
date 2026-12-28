@@ -708,8 +708,8 @@ mod tests {
             let eye = eye(random(0.0, 75f64.to_radians()), random(0.0, std::f64::consts::TAU), random(0.5, 1.0));
             let light = [random(-1.0, 1.0) as f32, random(-1.0, 1.0) as f32, random(0.15, 1.2) as f32];
             let frame = resolve(&input(&shadows, light, eye, SurfaceMode::Flat, ZOOM)).unwrap();
-            let length = light.iter().map(|value| f64::from(*value).powi(2)).sum::<f64>().sqrt();
-            let toward = light.map(|value| f64::from(value) / length);
+            // A low sun casts along the reach-limited projection, also used by the mask.
+            let toward = frame.projection_direction;
             let inverse = matrix::inverted(&projection_view(eye)).unwrap();
             let windows = [(Some(frame.near), &shadows.near_coverage_meters), (frame.far, &shadows.far_coverage_meters)];
             for (window, coverage) in windows {

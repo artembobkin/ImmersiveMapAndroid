@@ -3317,13 +3317,15 @@ fn the_models_follow_the_darkness() {
         assert!(!engine.is_loading(), "nor by its frame");
         let evening = engine.read_pixels().expect("offscreen");
         keep_frame(&evening, 1080, 1920, "model-tiles-evening");
-        // A wall takes its light by how it is turned: the face toward the sun and the face away from it.
-        let (lit_walls, shaded_walls) = (count(&evening, [143, 43, 37]), count(&evening, [101, 30, 26]));
-        let (windows, signs, walls) = (count(&evening, warm), count(&evening, sign), lit_walls.min(shaded_walls));
-        eprintln!("evening pixels: {windows} of the windows, {signs} of the sign, {lit_walls} and {shaded_walls} of the wall's two faces");
+        // The roof keeps its sun. The wall is darkest at the foot, then lightens with height:
+        // wallBaseShade takes 36% at the ground, weighted by the remaining 60% of daylight.
+        let foot = [101.0_f32, 30.0, 26.0].map(|v| (v * (1.0 - 0.36 * 0.60)).round() as u8);
+        let (roof, base) = (count(&evening, [143, 43, 37]), count(&evening, foot));
+        let (windows, signs) = (count(&evening, warm), count(&evening, sign));
+        eprintln!("evening pixels: {windows} of the windows, {signs} of the sign, {roof} on the roof and {base} at the foot");
         assert!(windows > 1_000, "the whole box burns in its light's colour: {windows}");
         assert!(signs > 1_000, "and the sign in its own: {signs}");
-        assert!(walls > 100, "each face of the wall takes its share of the night's tint: {lit_walls} and {shaded_walls}");
+        assert!(roof > 100 && base > 100, "the roof and the shaded foot take the night's tint: {roof} and {base}");
     }
 
     // The app's darkness holds through a change of the style, until it is given back.
@@ -3345,7 +3347,13 @@ fn the_models_follow_the_darkness() {
 fn the_compact_model_tiles_draw_as_the_textured_ones() {
     // A wall, the light of the code 0 in its own colour, and a sign (17) in the model's.
     let alphas = [255, 5, 175];
-    let archives = [lit_model_archive("textured", &[14], alphas), model_archive_of("compact", &[14], alphas, compact_model_tile_of)];
+    // Version 6 shades every wall as a 150 m tower. Version 7 knows the height.
+    // Give both formats the same towers, tall enough to reach the 45 m falloff cap.
+    let towers = |boxes: &[([f32; 4], f32, [u8; 4])]| boxes.iter().map(|&(plan, height, color)| (plan, height * 3.0, color)).collect::<Vec<_>>();
+    let archives = [
+        model_archive_of("textured", &[14], alphas, |z, x, y, boxes| model_tile_of(z, x, y, &towers(boxes))),
+        model_archive_of("compact", &[14], alphas, |z, x, y, boxes| compact_model_tile_of(z, x, y, &towers(boxes))),
+    ];
     // As in `the_models_follow_the_darkness`: a map's archive that is there, its only tile out of view.
     let ground = archives[0].with_file_name("compact-ground.pmtiles");
     let tile = pmtiles::WriterTile { z: 15, x: 0, y: 0, data: building_tile_of(40) };

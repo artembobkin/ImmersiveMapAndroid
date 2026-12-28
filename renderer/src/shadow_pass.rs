@@ -32,7 +32,8 @@ use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Image, P
 /// mirrored by `kGroundShadowMaskScale` in ground-shadow-receiver.wgsl).
 const MASK_SCALE: f64 = 0.4;
 /// The bytes of the mask pass's uniform (`GroundShadowMaskUniform`).
-const MASK_UNIFORM_BYTES: u64 = 80;
+/// The last three vectors are zero: this pass draws the cascades alone.
+const MASK_UNIFORM_BYTES: u64 = 80 + 3 * 16;
 
 /// The passes and what they draw into.
 pub struct ShadowTargets {
@@ -107,6 +108,8 @@ pub struct GroundShadowMaskSubsystem {
     sampler: Sampler,
     /// Reads the map's depths as they are, for the soft shadow.
     depth_sampler: Sampler,
+    /// The shared shader declares a coverage texture even with ground shade off.
+    empty_coverage: Image,
     /// The group, with the map it reads.
     group: Option<(Image, Group)>,
 }
@@ -114,7 +117,7 @@ pub struct GroundShadowMaskSubsystem {
 impl GroundShadowMaskSubsystem {
     pub fn new(device: &Arc<Device>, targets: &ShadowTargets, shadow: Buffer) -> Result<GroundShadowMaskSubsystem, VulkanError> {
         let shader = Shader::new("ground shadow mask", &map_shaders::module("shadows/shaders/ground-shadow-mask.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
-        let layout = GroupLayout::new(device, "ground shadow mask", &[Binding::Uniform, Binding::Uniform, Binding::Image, Binding::Sampler, Binding::Sampler])?;
+        let layout = GroupLayout::new(device, "ground shadow mask", &[Binding::Uniform, Binding::Uniform, Binding::Image, Binding::Sampler, Binding::Sampler, Binding::Image, Binding::Sampler])?;
         let pipeline = Pipeline::new(
             device,
             targets.mask_pass(),
@@ -136,7 +139,8 @@ impl GroundShadowMaskSubsystem {
             },
         )?;
         let uniform = Buffer::per_frame(device, "ground shadow mask", vk::BufferUsageFlags::UNIFORM_BUFFER, MASK_UNIFORM_BYTES)?;
-        Ok(GroundShadowMaskSubsystem { pipeline, layout, uniform, shadow, sampler: Sampler::comparison(device)?, depth_sampler: Sampler::nearest(device)?, group: None })
+        let empty_coverage = Image::sampled(device, "no roof coverage", vk::Format::R8G8_UNORM, 1, 1, Some(&[0, 0]))?;
+        Ok(GroundShadowMaskSubsystem { pipeline, layout, uniform, shadow, sampler: Sampler::comparison(device)?, depth_sampler: Sampler::nearest(device)?, empty_coverage, group: None })
     }
 }
 
@@ -163,7 +167,12 @@ impl RenderSubsystem for GroundShadowMaskSubsystem {
         }
         frame.write(&self.uniform, 0, &bytes);
         if self.group.as_ref().is_none_or(|(map, _)| map.raw() != context.shadow_map.raw()) {
-            let group = Group::new(&self.layout, "ground shadow mask", &[Resource::Buffer(&self.uniform), Resource::Buffer(&self.shadow), Resource::Image(context.shadow_map), Resource::Sampler(&self.sampler), Resource::Sampler(&self.depth_sampler)])?;
+            let resources = [
+                Resource::Buffer(&self.uniform), Resource::Buffer(&self.shadow), Resource::Image(context.shadow_map),
+                Resource::Sampler(&self.sampler), Resource::Sampler(&self.depth_sampler),
+                Resource::Image(&self.empty_coverage), Resource::Sampler(&self.depth_sampler),
+            ];
+            let group = Group::new(&self.layout, "ground shadow mask", &resources)?;
             self.group = Some((context.shadow_map.clone(), group));
         }
         Ok(())
