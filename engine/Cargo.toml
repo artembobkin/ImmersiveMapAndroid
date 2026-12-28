@@ -28,9 +28,9 @@ assets = ["dep:map-assets", "dep:map-style-file"]
 [dependencies]
 uniffi = "0.33"
 # The files of the core the app ships, for engine-assets alone: the library is handed their bytes.
-map-assets = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "479424cce2fe4b8373696cc59a96b4d24c026bdc", optional = true }
+map-assets = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "1e97a955f86751e7de617e2597c5a07c1d4a69bf", optional = true }
 # The day's and the night's style files the app ships, for engine-assets alone.
-map-style-file = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "479424cce2fe4b8373696cc59a96b4d24c026bdc", optional = true }
+map-style-file = { git = "https://github.com/artembobkin/ImmersiveMapCore", rev = "1e97a955f86751e7de617e2597c5a07c1d4a69bf", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 map-renderer = { path = "../renderer" }
