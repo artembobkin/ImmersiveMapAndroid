@@ -1006,15 +1006,45 @@ class ImmersiveMapSettings private constructor(
      * are for each doubling of their distance from the camera, from 0, the
      * zooms of the map's rings, to 8. It is 1 in the engine's style files,
      * which keeps the detail the same size on the screen.
+     * [buildingHeightColors] colours the standing buildings by the height of
+     * their roofs, each colour mixed into the style's fill by its alpha and
+     * read smoothly between two heights. An empty list leaves the style's fill.
      */
     fun buildingExtrusion(
         buildingsMinimumZoom: Double? = null,
         riseSeconds: Double? = null,
         buildingsDistanceZoomDrop: Double? = null,
+        buildingHeightColors: List<ImmersiveMapBuildingHeightColor>? = null,
     ) = changed(
         "scene.extrusion.buildingsMinimumZoom" to buildingsMinimumZoom?.json(),
         "scene.extrusion.riseSeconds" to riseSeconds?.coerceAtLeast(0.0)?.json(),
         "scene.extrusion.buildingsDistanceZoomDrop" to buildingsDistanceZoomDrop?.coerceIn(0.0, 8.0)?.json(),
+        "scene.extrusion.buildingHeightColors" to buildingHeightColors?.joinToString(",", "[", "]") { (height, color) ->
+            "{\"heightMeters\":${height.coerceAtLeast(0.0)},\"color\":[${color.red},${color.green},${color.blue},${color.alpha}]}"
+        },
+    )
+
+    /**
+     * The daylight of a city on the flat map without relief: the plain
+     * buildings differ a little in tone by [buildingVariation] along
+     * [buildingVariationTint], their roofs are lighter by [roofLight], and
+     * their walls are tinted by [wallTint] along [wallTintAxis] toward the
+     * sun and against it away from it. Each strength is by the zoom, 0 to
+     * 0.1, and zero draws nothing of it. The tones need the theme's
+     * `features.buildingTones`.
+     */
+    fun cityLighting(
+        buildingVariation: ImmersiveMapZoomCurve? = null,
+        buildingVariationTint: ImmersiveMapRGB? = null,
+        roofLight: ImmersiveMapZoomCurve? = null,
+        wallTint: ImmersiveMapZoomCurve? = null,
+        wallTintAxis: ImmersiveMapRGB? = null,
+    ) = changed(
+        "scene.cityLighting.buildingVariation" to buildingVariation?.json,
+        "scene.cityLighting.buildingVariationTint" to buildingVariationTint?.let { "[${it.red},${it.green},${it.blue}]" },
+        "scene.cityLighting.roofLight" to roofLight?.json,
+        "scene.cityLighting.wallTint" to wallTint?.json,
+        "scene.cityLighting.wallTintAxis" to wallTintAxis?.let { "[${it.red},${it.green},${it.blue}]" },
     )
 
     /**

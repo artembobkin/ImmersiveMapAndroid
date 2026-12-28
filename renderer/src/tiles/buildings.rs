@@ -282,11 +282,11 @@ pub struct BuildingLayouts {
 
 impl BuildingLayouts {
     pub fn new(device: &Arc<Device>) -> Result<BuildingLayouts, VulkanError> {
-        use Binding::{Image, Nothing, Sampler, Storage, Uniform};
+        use Binding::{Image, Sampler, Storage, Uniform};
         Ok(BuildingLayouts {
             // The camera, the buildings' fog, the shadows and their map with
             // its sampler, the trees' frame, an unread place, the palette.
-            standing_frame: GroupLayout::new(device, "standing frame", &[Uniform, Uniform, Uniform, Image, Sampler, Uniform, Nothing, Storage])?,
+            standing_frame: GroupLayout::new(device, "standing frame", &[Uniform, Uniform, Uniform, Image, Sampler, Uniform, Uniform, Storage])?,
             styles: GroupLayout::new(device, "extruded styles", &[Storage])?,
             lifts: GroupLayout::new(device, "building lifts", &[Storage, Uniform])?,
         })
@@ -318,19 +318,40 @@ fn extruded_constants(relief: bool) -> [(&'static str, f64); 1] {
     [("kExtrudedRelief", if relief { 1.0 } else { 0.0 })]
 }
 
+/// The bytes of the buildings' look (tile-extruded-look.wgsl `BuildingLook`):
+/// the strengths and the two tints, then the height colours.
+pub const BUILDING_LOOK_BYTES: u64 = 48 + crate::scene::BUILDING_HEIGHT_COLOR_COUNT as u64 * 16;
+
 /// The buildings' pipeline, over the tiles' draw records (`draws`), each
 /// building lifted by its lift (group 3) with `relief`.
 pub fn building_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &BuildingLayouts, draws: &GroupLayout, relief: bool) -> Result<Pipeline, VulkanError> {
-    let shader = Shader::new("tile extruded", &map_shaders::module("tile/shaders/tile-extruded.wgsl").unwrap_or_else(|error| panic!("{error}")))?;
+    building_pipeline_of(device, pass, layouts, draws, relief, false)
+}
+
+/// The buildings' pipeline with the frame's look (tile-extruded-look.wgsl):
+/// the colours by height and the city's daylight. Made when a frame first
+/// asks for a look, as a map without one never does.
+pub fn building_look_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &BuildingLayouts, draws: &GroupLayout, relief: bool) -> Result<Pipeline, VulkanError> {
+    building_pipeline_of(device, pass, layouts, draws, relief, true)
+}
+
+fn building_pipeline_of(device: &Arc<Device>, pass: &FramePass, layouts: &BuildingLayouts, draws: &GroupLayout, relief: bool, look: bool) -> Result<Pipeline, VulkanError> {
+    let file = if look { "tile/shaders/tile-extruded-look.wgsl" } else { "tile/shaders/tile-extruded.wgsl" };
+    let shader = Shader::new(if look { "tile extruded look" } else { "tile extruded" }, &map_shaders::module(file).unwrap_or_else(|error| panic!("{error}")))?;
     Pipeline::new(
         device,
         pass,
         &PipelineDescription {
-            name: if relief { "tile extruded relief" } else { "tile extruded" },
+            name: match (look, relief) {
+                (false, false) => "tile extruded",
+                (false, true) => "tile extruded relief",
+                (true, false) => "tile extruded look",
+                (true, true) => "tile extruded look relief",
+            },
             shader: &shader,
             constants: &extruded_constants(relief),
-            vertex: "tileExtrudedVertex",
-            fragment: "tileExtrudedFragment",
+            vertex: if look { "tileExtrudedLookVertex" } else { "tileExtrudedVertex" },
+            fragment: if look { "tileExtrudedLookFragment" } else { "tileExtrudedFragment" },
             groups: &[&layouts.standing_frame, draws, &layouts.styles, &layouts.lifts],
             buffers: &[EXTRUDED_VERTEX],
             topology: vk::PrimitiveTopology::TRIANGLE_LIST,

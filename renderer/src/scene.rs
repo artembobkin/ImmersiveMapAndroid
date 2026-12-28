@@ -108,7 +108,7 @@ pub struct GroundFogSettings {
 
 /// The buildings of the flat map (the web's `ExtrusionSettings`), which come
 /// in tiles of their own from zoom 13 on (`BuildingTilesSettings`).
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtrusionSettings {
     /// The camera zoom the buildings stand from, short of it they lie flat. Infinity stands none.
@@ -119,6 +119,93 @@ pub struct ExtrusionSettings {
     /// How many zooms coarser the buildings' tiles are for each doubling of
     /// their distance from the eye. 0 leaves the zooms of the map's rings.
     pub buildings_distance_zoom_drop: f64,
+    /// The colours of the standing buildings by the height of their roofs,
+    /// each mixed into the style's fill by its alpha and read smoothly
+    /// between two heights. Empty for the style's fill alone.
+    pub building_height_colors: Vec<BuildingHeightColor>,
+}
+
+/// One stop of the buildings' colour by the height of the roof.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuildingHeightColor {
+    /// The roof's height above the ground in metres, at the end of the rise.
+    pub height_meters: f64,
+    /// RGB and how much of it is mixed into the building's fill, each in 0...1.
+    pub color: [f32; 4],
+}
+
+/// The daylight of a city on the flat map without relief (the web's
+/// `CityLightingSettings`): the plain extruded buildings differ a little in
+/// tone, their roofs are lighter, their walls warmer toward the sun and
+/// cooler away from it. Every strength is a curve of the camera zoom and
+/// zero in the day's file and the night's: at zero nothing of it is drawn.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CityLightingSettings {
+    /// How far a building's brightness may differ from its style's fill, 0
+    /// to 0.1. The tiles carry the tones only when the theme says so
+    /// (`features.buildingTones`).
+    pub building_variation: ZoomCurve,
+    /// The colour the tones run along.
+    pub building_variation_tint: [f32; 3],
+    /// How much lighter a face turned to the sky is, 0 to 0.1.
+    pub roof_light: ZoomCurve,
+    /// How far a wall is tinted by its side, 0 to 0.1.
+    pub wall_tint: ZoomCurve,
+    /// The colour shift of a wall facing the sun at a tint of one.
+    pub wall_tint_axis: [f32; 3],
+}
+
+/// The city's daylight on the buildings at a camera zoom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BuildingLighting {
+    pub variation: f32,
+    pub variation_tint: [f32; 3],
+    pub roof_light: f32,
+    pub wall_tint: f32,
+    pub wall_tint_axis: [f32; 3],
+}
+
+impl CityLightingSettings {
+    /// The buildings' lighting at `zoom`, `None` with every strength zero or
+    /// off the plane: it is the flat map's without relief.
+    pub fn buildings_at(&self, zoom: f64, on_plane: bool) -> Option<BuildingLighting> {
+        if !on_plane {
+            return None;
+        }
+        let at = |curve: &ZoomCurve| { let value = curve.value_f64(zoom); if value.is_finite() { value.clamp(0.0, 0.1) as f32 } else { 0.0 } };
+        let (variation, roof_light, wall_tint) = (at(&self.building_variation), at(&self.roof_light), at(&self.wall_tint));
+        (variation > 0.0 || roof_light > 0.0 || wall_tint > 0.0).then_some(BuildingLighting { variation, variation_tint: self.building_variation_tint, roof_light, wall_tint, wall_tint_axis: self.wall_tint_axis })
+    }
+}
+
+/// The places in the buildings' height colours (tile-extruded-look.wgsl `kHeightColorCount`).
+pub const BUILDING_HEIGHT_COLOR_COUNT: usize = 256;
+
+/// The buildings' height colours as the shader reads them: a ramp from the
+/// ground to the highest stop, a colour and its share a place, and the
+/// places a metre spans. `None` without colours.
+pub fn building_height_ramp(colors: &[BuildingHeightColor]) -> Option<(Vec<f32>, f32)> {
+    let mut stops: Vec<&BuildingHeightColor> = colors.iter().filter(|stop| stop.height_meters.is_finite()).collect();
+    if stops.is_empty() {
+        return None;
+    }
+    stops.sort_by(|a, b| a.height_meters.total_cmp(&b.height_meters));
+    let last = BUILDING_HEIGHT_COLOR_COUNT - 1;
+    let height = stops[stops.len() - 1].height_meters.max(1.0);
+    let mut ramp = Vec::with_capacity(BUILDING_HEIGHT_COLOR_COUNT * 4);
+    let mut upper = 0;
+    for place in 0..=last {
+        let meters = height * place as f64 / last as f64;
+        while upper < stops.len() && stops[upper].height_meters <= meters {
+            upper += 1;
+        }
+        let (a, b) = (stops[upper.saturating_sub(1)], stops[upper.min(stops.len() - 1)]);
+        let t = if std::ptr::eq(a, b) { 0.0 } else { map_geo::ease::smoothstep(a.height_meters, b.height_meters, meters) as f32 };
+        ramp.extend((0..4).map(|channel| a.color[channel] + (b.color[channel] - a.color[channel]) * t));
+    }
+    Some((ramp, (last as f64 / height) as f32))
 }
 
 /// The trees of the woods and the parks on the flat map (the web's
@@ -228,6 +315,8 @@ pub struct SceneSettings {
     pub mountain_ground_fog: Option<GroundFogSettings>,
     pub extrusion: ExtrusionSettings,
     pub trees: TreeSettings,
+    /// The daylight on the plain buildings of the flat map.
+    pub city_lighting: CityLightingSettings,
     /// How the models of a model archive look in the evening and at night.
     pub model_lighting: ModelLightingSettings,
     pub light: SceneLightSettings,

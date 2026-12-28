@@ -52,6 +52,9 @@ class ImmersiveMapRGBCurve private constructor(internal val json: String) {
 /** A colour with its opacity: red, green, blue and alpha, 0 to 1 each. */
 data class ImmersiveMapRGBA(val red: Double, val green: Double, val blue: Double, val alpha: Double = 1.0)
 
+/** One stop of the buildings' colour by the height of the roof: the height in metres and the colour, its alpha the share mixed into the building's fill. */
+data class ImmersiveMapBuildingHeightColor(val heightMeters: Double, val color: ImmersiveMapRGBA)
+
 /** A colour with its opacity by the camera's zoom (the Swift `ImmersiveMapRGBACurve`). */
 class ImmersiveMapRGBACurve private constructor(internal val json: String) {
     constructor(value: ImmersiveMapRGBA) : this(0.0 to value)

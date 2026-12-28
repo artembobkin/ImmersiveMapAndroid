@@ -821,7 +821,8 @@ impl MapEngine {
     pub fn set_scene_settings(&mut self, scene: SceneSettings) {
         self.starfield.set_settings(&self.device, &scene);
         self.horizon.set_settings(&scene);
-        self.flat_tiles.set_extrusion(scene.extrusion);
+        self.flat_tiles.set_extrusion(scene.extrusion.clone());
+        self.flat_tiles.set_city_lighting(scene.city_lighting.clone());
         self.flat_tiles.set_light(scene.light);
         self.flat_tiles.set_globe_light(scene.globe_light.clone());
         if scene.trees != self.scene.trees {

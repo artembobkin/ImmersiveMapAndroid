@@ -84,7 +84,7 @@ use super::trees::{self, TreeClearance, TreeDetail, TreeGround, TreeModels};
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use map_style::style::{TreeKind, TreePalette};
 use super::pipelines::SphereTileClass;
-use crate::scene::{ExtrusionSettings, SceneLightSettings, TreeSettings};
+use crate::scene::{BuildingLighting, CityLightingSettings, ExtrusionSettings, SceneLightSettings, TreeSettings};
 use crate::globe::{self, GlobeFrameConstants, GlobeLight, GlobeLightSettings};
 use map_camera::SurfaceMode;
 use tile_parse::unification::RUN_SPHERE_VEILED;
@@ -466,6 +466,8 @@ struct BuildingDraw {
     stencil: u32,
     /// Its lifts on the relief, `None` on the plane.
     lifts: Option<LiftKey>,
+    /// Whether it draws with the frame's look. A building lying flat keeps its own colour.
+    look: bool,
 }
 
 /// One kind of a tile's trees in the frame: its uniform slot, where the
@@ -646,6 +648,18 @@ pub struct FlatTilesSubsystem {
     building_fog_buffer: Buffer,
     empty_lifts: Group,
     extrusion: ExtrusionSettings,
+    /// The daylight on the plain buildings, and the look of the frame it and
+    /// the height colours make: the pass the look's pipelines are made for,
+    /// the pipelines on the plane and on the relief, made when a frame first
+    /// has a look, its uniform (`BuildingLook`) and the height colours as
+    /// the uniform holds them, with the places a metre spans.
+    city_lighting: CityLightingSettings,
+    world_pass: FramePass,
+    look_pipelines: [Option<Pipeline>; 2],
+    look_buffer: Buffer,
+    height_ramp: Option<(Vec<f32>, f32)>,
+    /// The frame's lighting of the buildings, and whether the frame has a look.
+    building_lighting: Option<BuildingLighting>,
     rise: ExtrusionRise<Slot>,
     building_draws: Vec<BuildingDraw>,
     /// The trees: their pipelines, the kinds' models, their frame, the
@@ -914,7 +928,7 @@ impl FlatTilesSubsystem {
                 Resource::Image(map),
                 Resource::Sampler(&self.samplers.1),
                 Resource::Buffer(&self.tree_frame_buffer),
-                Resource::Nothing,
+                Resource::Buffer(&self.look_buffer),
                 Resource::Buffer(&self.palette_buffer),
             ],
         )?;
@@ -981,6 +995,7 @@ impl FlatTilesSubsystem {
         let caps = [cap(true)?, cap(false)?];
         let (draws_buffer, draws_group) = draws_of(device, &pipelines.layouts.draws, 1024)?;
         let building_fog_buffer = frame_uniform(device, "building fog", pipelines::GROUND_FOG_BYTES)?;
+        let look_buffer = frame_uniform(device, "building look", buildings::BUILDING_LOOK_BYTES)?;
         let tree_frame_buffer = frame_uniform(device, "tree frame", buildings::TREE_FRAME_BYTES)?;
         let no_lifts = Buffer::with_contents(device, "no building lifts", vk::BufferUsageFlags::STORAGE_BUFFER, &[0; 4])?;
         let no_lift = zero_uniform(device, "no building lift", buildings::BUILDING_LIFT_UNIFORM_BYTES)?;
@@ -1068,7 +1083,13 @@ impl FlatTilesSubsystem {
             standing_buildings: SharedStanding::default(),
             building_fog_buffer,
             empty_lifts,
-            extrusion: settings.scene.extrusion,
+            height_ramp: crate::scene::building_height_ramp(&settings.scene.extrusion.building_height_colors),
+            extrusion: settings.scene.extrusion.clone(),
+            city_lighting: settings.scene.city_lighting.clone(),
+            world_pass: pass.clone(),
+            look_pipelines: [None, None],
+            look_buffer,
+            building_lighting: None,
             rise: ExtrusionRise::new(),
             building_draws: Vec::new(),
             tree_pipeline,
@@ -1137,7 +1158,53 @@ impl FlatTilesSubsystem {
     /// style is the one the tiles are in.
     /// The buildings' zoom and rise.
     pub fn set_extrusion(&mut self, extrusion: ExtrusionSettings) {
+        if extrusion.building_height_colors != self.extrusion.building_height_colors {
+            self.height_ramp = crate::scene::building_height_ramp(&extrusion.building_height_colors);
+        }
         self.extrusion = extrusion;
+    }
+
+    /// The daylight on the plain buildings.
+    pub fn set_city_lighting(&mut self, lighting: CityLightingSettings) {
+        self.city_lighting = lighting;
+    }
+
+    /// The buildings' look of the frame: the city's daylight at the camera's
+    /// zoom, on the plane without relief, and the pipelines of a frame that
+    /// has a look, made at the first one. False for a frame with none.
+    fn prepare_building_look(&mut self, context: &FrameContext, on_terrain: bool) -> bool {
+        self.building_lighting = self.city_lighting.buildings_at(context.planning_zoom, !self.sphere && !on_terrain);
+        if self.building_lighting.is_none() && self.height_ramp.is_none() {
+            return false;
+        }
+        for (pipeline, relief) in self.look_pipelines.iter_mut().zip([false, true]) {
+            // The relief's is made when the relief is there to draw by it.
+            if pipeline.is_none() && (!relief || self.relief.is_some()) {
+                match buildings::building_look_pipeline(&self.device, &self.world_pass, &self.building_layouts, &self.pipelines.layouts.draws, relief) {
+                    Ok(made) => *pipeline = Some(made),
+                    Err(error) => {
+                        log::error!("the buildings' look is not drawn: {error:?}");
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// The frame's look into its uniform (`BuildingLook`).
+    fn write_building_look(&self, frame: &Frame) {
+        let mut values = vec![0.0f32; buildings::BUILDING_LOOK_BYTES as usize / 4];
+        if let Some(lighting) = self.building_lighting {
+            values[..3].copy_from_slice(&[lighting.variation, lighting.roof_light, lighting.wall_tint]);
+            values[4..7].copy_from_slice(&lighting.variation_tint);
+            values[8..11].copy_from_slice(&lighting.wall_tint_axis);
+        }
+        if let Some((ramp, _)) = &self.height_ramp {
+            values[12..].copy_from_slice(ramp);
+        }
+        let bytes: Vec<u8> = values.iter().flat_map(|value| value.to_le_bytes()).collect();
+        frame.write(&self.look_buffer, 0, &bytes);
     }
 
     /// Where the building tiles come from and how they are kept.
@@ -1856,6 +1923,8 @@ impl FlatTilesSubsystem {
         let mut signature = std::collections::hash_map::DefaultHasher::new();
         // On the relief each tile's buildings stand on the terrain its ground rises by.
         let on_terrain = !self.sphere && self.relief.as_ref().is_some_and(TileRelief::is_active);
+        let has_look = self.prepare_building_look(context, on_terrain);
+        let color_scale = if has_look { self.height_ramp.as_ref().map_or(0.0, |(_, scale)| *scale) } else { 0.0 };
         for (placement, tile) in &placed {
             let slot = placement.place_in;
             let rise = stands(&slot, tile).then(|| self.rise.height_scale(&slot, context.time_seconds));
@@ -1893,14 +1962,17 @@ impl FlatTilesSubsystem {
             let z_scale = scale * height_scale as f32;
             // A tile lying flat has no height to shade by.
             let depth_cue = if rise.is_some() { meters_to_world_z } else { 0.0 };
-            let values: [f32; 20] = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, z_scale, 0.0, ox as f32, oy as f32, 0.0, 1.0, depth_cue, z_scale, 0.0, 0.0];
+            // The colour is of the finished roof's height, while the tile rises too.
+            let look = has_look && rise.is_some();
+            let height_color_scale = if look && height_scale > 0.0 { color_scale / height_scale as f32 } else { 0.0 };
+            let values: [f32; 20] = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, z_scale, 0.0, ox as f32, oy as f32, 0.0, 1.0, depth_cue, z_scale, height_color_scale, 0.0];
             let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
             for value in values {
                 self.records.extend_from_slice(&value.to_le_bytes());
             }
             // A building lying flat raises a bit of its own, which the app's layers draw over.
             let surface = if rise.is_some() { stencil::SURFACE_MASK_BIT } else { stencil::FLAT_SURFACE_BIT };
-            self.building_draws.push(BuildingDraw { buildings: place, quarters, instance, stencil: stencil::reference(slot.tile.z) | surface, lifts });
+            self.building_draws.push(BuildingDraw { buildings: place, quarters, instance, stencil: stencil::reference(slot.tile.z) | surface, lifts, look });
         }
         roofs.signature = signature.finish();
         self.stats.buildings = standing.len();
@@ -2312,10 +2384,22 @@ impl FlatTilesSubsystem {
         pass.set_group(0, &self.standing_group);
         pass.set_group(1, &self.draws_group);
         let mut lifted: Option<Option<LiftKey>> = None;
+        // The pipeline bound: on the relief or the plane, with the frame's look or plain.
+        let mut shown: Option<(bool, bool)> = None;
         for draw in &self.building_draws {
             let buildings = &self.drawn_buildings[draw.buildings];
             if !self.bind_lifts(pass, &mut lifted, draw.lifts, BuildingPass::World) {
                 continue;
+            }
+            let raised = draw.lifts.is_some() && self.relief.is_some();
+            let look = draw.look && self.look_pipelines[usize::from(raised)].is_some();
+            if shown != Some((raised, look)) {
+                shown = Some((raised, look));
+                match (&self.look_pipelines[usize::from(raised)], &self.relief) {
+                    (Some(pipeline), _) if look => pass.set_pipeline(pipeline),
+                    (_, Some(tiles)) if raised => pass.set_pipeline(&tiles.buildings),
+                    _ => pass.set_pipeline(&self.building_pipeline),
+                }
             }
             pass.set_group(2, &buildings.tile.styles);
             pass.set_stencil_reference(draw.stencil);
@@ -2775,8 +2859,12 @@ impl RenderSubsystem for FlatTilesSubsystem {
         frame.write(&self.camera_buffer, 0, &camera);
         frame.write(&self.fog_buffer, 0, &context.ground_fog.bytes());
         frame.write(&self.building_fog_buffer, 0, &context.building_fog.bytes());
-        // The shadows as the ground and what stands on it read them: none where nothing casts.
-        let shadow = context.shadows.filter(|_| self.casts_shadows()).map_or_else(crate::shadows::no_shadows, |shadows| shadows.uniform());
+        if self.building_draws.iter().any(|draw| draw.look) {
+            self.write_building_look(frame);
+        }
+        // The shadows as the ground and what stands on it read them: none
+        // where nothing casts and no tree lays its shadow in the mask.
+        let shadow = context.shadows.filter(|_| self.casts_shadows() || !self.tree_draws.is_empty()).map_or_else(crate::shadows::no_shadows, |shadows| shadows.uniform());
         frame.write(&self.shadow_buffer, 0, &shadow);
         // The globe: its matrices under the camera the GPU draws with, the
         // sun at the camera's own zoom faded by the semantic transition, and
