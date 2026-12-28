@@ -88,9 +88,14 @@ pub trait ByteRanges: Send + Sync {
     fn version(&self) -> String;
 }
 
-/// The HTTP client the tiles are fetched with, a connection kept for each of the loader's threads.
+/// The HTTP client the tiles are fetched with, keeping a few connections to a host.
 pub(crate) fn http_agent() -> ureq::Agent {
-    let config = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(30))).max_idle_connections_per_host(4).user_agent("ImmersiveMap-Android");
+    http_agent_keeping(4)
+}
+
+/// The same with a connection kept for each of `connections` fetches at once.
+pub(crate) fn http_agent_keeping(connections: usize) -> ureq::Agent {
+    let config = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(30))).max_idle_connections(connections.max(10)).max_idle_connections_per_host(connections).user_agent("ImmersiveMap-Android");
     // A test's host is on this machine, where a proxy named in the environment does not reach.
     #[cfg(test)]
     let config = config.proxy(None);
@@ -111,6 +116,11 @@ impl HttpRanges {
     /// The archive at `url`, every request for it carrying `headers`.
     pub fn new(url: impl Into<String>, headers: Vec<(String, String)>) -> HttpRanges {
         HttpRanges { url: url.into(), headers, agent: http_agent(), etag: Mutex::new(None) }
+    }
+
+    /// The same for as many reads at once as `connections`.
+    pub fn keeping(self, connections: usize) -> HttpRanges {
+        HttpRanges { agent: http_agent_keeping(connections), ..self }
     }
 }
 

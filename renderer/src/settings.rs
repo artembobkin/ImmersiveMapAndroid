@@ -197,7 +197,13 @@ pub struct TileLoadingSettings {
     /// (`tiles.network.tileRequestHeaders`): credentials that travel as
     /// headers. Not part of what tells one source from another.
     pub request_headers: Vec<(String, String)>,
-    /// The most tiles read and parsed at once
+    /// The most tiles fetched from the source at once
+    /// (`tiles.network.maxConcurrentFetches`).
+    pub maximum_concurrent_fetches: usize,
+    /// The most tiles that wait their turn to load
+    /// (`tiles.network.pendingRequestQueueCapacity`), the most needed kept.
+    pub maximum_waiting: usize,
+    /// The most tiles parsed at once
     /// (`tiles.parsing.maximumConcurrentParses`): the device's cores
     /// decide under it.
     pub maximum_concurrent_loads: usize,
@@ -1031,6 +1037,8 @@ struct NetworkRepr {
     tile_archive_url: Option<String>,
     #[serde(rename = "tileRequestHeaders")]
     tile_request_headers: std::collections::BTreeMap<String, String>,
+    max_concurrent_fetches: f64,
+    pending_request_queue_capacity: f64,
 }
 
 #[derive(Deserialize)]
@@ -1284,6 +1292,8 @@ impl MapSettings {
             raster_band_margin_share: repr.tiles.coverage.raster_band_margin_share,
             rasterization: repr.tiles.rasterization,
             tile_loading: TileLoadingSettings {
+                maximum_concurrent_fetches: (network.max_concurrent_fetches as usize).max(1),
+                maximum_waiting: (network.pending_request_queue_capacity as usize).max(1),
                 request_headers: network.tile_request_headers.into_iter().collect(),
                 maximum_concurrent_loads: repr.tiles.parsing.maximum_concurrent_parses,
                 keeps_on_disk: repr.tiles.cache.prepared_tile_cache_enabled,
@@ -1598,6 +1608,8 @@ mod tests {
             ("buildingTiles.requestHeaders", r#"{"Authorization":"Bearer of-a-test"}"#),
             ("buildingTiles.memoryBudgetInBytes", "1048576"),
             ("buildingTiles.diskCacheSizeInBytes", "0"),
+            ("tiles.network.maxConcurrentFetches", "7"),
+            ("tiles.network.pendingRequestQueueCapacity", "0"),
             ("tiles.parsing.maximumConcurrentParses", "2"),
             ("tiles.cache.clearDiskCachesOnLaunch", "true"),
             ("tiles.cache.preparedTileCacheEnabled", "false"),
@@ -1747,6 +1759,7 @@ mod tests {
         assert_eq!((mountains.is_enabled, mountains.veils_buildings, mountains.takes_sky_color, mountains.heights_from_sea_level, mountains.base_altitude_meters), (false, false, true, false, 900.0));
         let loading = &settings.tile_loading;
         assert_eq!(loading.request_headers, [("Authorization".to_owned(), "Bearer of-a-test".to_owned())]);
+        assert_eq!((loading.maximum_concurrent_fetches, loading.maximum_waiting), (7, 1), "one tile may wait at least");
         assert_eq!((loading.maximum_concurrent_loads, loading.keeps_on_disk, loading.clears_disk_on_launch, loading.disk_time_to_live, loading.disk_bytes), (2, false, true, 3600.0, 1_048_576));
         // A colour takes the shape of the one it replaces: with an opacity, without one, or in place of a curve.
         let color = r#"{"$color":[0.25,0.5,0.75,0.5]}"#;

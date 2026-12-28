@@ -8,7 +8,7 @@
 
 use std::io::Read;
 
-use super::archive::{Archive, ArchiveError, http_agent, inflate, retry_after};
+use super::archive::{Archive, ArchiveError, http_agent, http_agent_keeping, inflate, retry_after};
 
 /// What a host answered: its status and the body.
 pub struct Answer {
@@ -45,7 +45,15 @@ pub struct TileAddresses {
 impl TileAddresses {
     /// The tiles at `template` over HTTP, down to `max_zoom`, every request carrying `headers`.
     pub fn new(template: impl Into<String>, max_zoom: u8, headers: Vec<(String, String)>) -> TileAddresses {
-        let agent = http_agent();
+        TileAddresses::by(http_agent(), template, max_zoom, headers)
+    }
+
+    /// The same for as many requests at once as `connections`.
+    pub fn keeping(connections: usize, template: impl Into<String>, max_zoom: u8, headers: Vec<(String, String)>) -> TileAddresses {
+        TileAddresses::by(http_agent_keeping(connections), template, max_zoom, headers)
+    }
+
+    fn by(agent: ureq::Agent, template: impl Into<String>, max_zoom: u8, headers: Vec<(String, String)>) -> TileAddresses {
         TileAddresses::with_fetch(template, max_zoom, move |url, if_none_match| {
             let unreachable = |error: String| ArchiveError::Unreachable(error);
             let mut request = headers.iter().fold(agent.get(url), |request, (name, value)| request.header(name, value));

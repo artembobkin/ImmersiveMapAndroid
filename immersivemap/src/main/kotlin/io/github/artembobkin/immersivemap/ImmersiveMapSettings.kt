@@ -684,7 +684,7 @@ class ImmersiveMapSettings private constructor(
     )
 
     /**
-     * The most tiles read and parsed at once, 4 in the engine's style
+     * The most tiles parsed at once, 4 in the engine's style
      * files. The device's cores decide under it: one is always left to the
      * frames. Lower it when a fast zoom crowds a small device.
      */

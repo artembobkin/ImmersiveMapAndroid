@@ -8,6 +8,14 @@
 //! call the core directly. The render thread hands over what it wants with
 //! `want` and takes what landed with `landed`; it never waits on a worker.
 //!
+//! The network has threads of its own, the fetchers, as many as the fetches
+//! at once (`LoaderLimits::fetches`), and the workers never wait for it: a
+//! worker takes a tile the disk has and parses it, and one it has not goes
+//! to a fetcher, which hands the bytes back to be parsed. So a slow network
+//! holds up no tile that is on the disk, and the parses at once
+//! (`LoaderLimits::parses`) are held apart from the fetches. Every hand-over
+//! takes the tile the last `want` put first, not the first to come.
+//!
 //! The tiles are parsed in a style (`ProtomapsBasemapMapStyle`) and with the label
 //! settings (`LabelSettings`: whether there are labels, their language and
 //! fallback), which `set_parse_settings` changes while the workers run:
@@ -33,7 +41,7 @@
 
 use super::gpu::{GpuTile, TileMaker, label_runs};
 use crate::labels::system_glyphs::{GlyphLease, SystemGlyphAtlas};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -165,11 +173,36 @@ pub struct Landed {
 /// given the disk cache the map's tiles are kept in, when there is one.
 pub type TileJob = Box<dyn FnOnce(Option<&DiskCache>) + Send>;
 
+/// How much the loader does at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoaderLimits {
+    /// The tiles parsed at once: the workers.
+    pub parses: usize,
+    /// The tiles fetched from the source at once: the fetchers.
+    pub fetches: usize,
+    /// The tiles that may wait to be taken, the most needed kept: the frame asks for the others again.
+    pub waiting: usize,
+}
+
+/// A tile's bytes from the source, to be parsed.
+struct Fetched {
+    tile: T,
+    mvt: Vec<u8>,
+    /// How long the fetch took, in seconds.
+    seconds: f64,
+}
+
 struct Queue {
     /// The tiles wanted and not taken yet, most needed first.
     wanted: VecDeque<T>,
-    /// The tiles a worker is on.
+    /// Where each tile stands in the last `want`: the lower, the more needed.
+    order: HashMap<TileKey, usize>,
+    /// The tiles a thread is on, or that wait for one between the stages.
     taken: HashSet<TileKey>,
+    /// The taken tiles the disk has not, waiting for a fetcher.
+    missed: Vec<T>,
+    /// The taken tiles fetched, waiting for a worker.
+    fetched: Vec<Fetched>,
     /// The jobs not taken yet, in the order they were given, and how many a worker is on.
     jobs: VecDeque<TileJob>,
     jobs_running: usize,
@@ -178,19 +211,90 @@ struct Queue {
 
 impl Queue {
     fn new() -> Queue {
-        Queue { wanted: VecDeque::new(), taken: HashSet::new(), jobs: VecDeque::new(), jobs_running: 0, stop: false }
+        Queue { wanted: VecDeque::new(), order: HashMap::new(), taken: HashSet::new(), missed: Vec::new(), fetched: Vec::new(), jobs: VecDeque::new(), jobs_running: 0, stop: false }
+    }
+
+    /// Where a tile stands in the last `want`, last for one it left out.
+    fn rank(&self, tile: T) -> usize {
+        self.order.get(&key(tile)).copied().unwrap_or(usize::MAX)
+    }
+
+    /// The most needed of some tiles, by its place among them, with its rank.
+    fn most_needed(&self, tiles: impl Iterator<Item = T>) -> Option<(usize, usize)> {
+        tiles.enumerate().map(|(index, tile)| (index, self.rank(tile))).min_by_key(|&(_, rank)| rank)
+    }
+
+    /// Takes the tiles of a new frame, most needed first, `waiting` of them
+    /// at the most. What is between two stages and no longer wanted is let
+    /// go of, as the web's loader does: a fast pan over a cold ground does
+    /// not fetch every tile it saw for a frame.
+    fn want(&mut self, tiles: impl IntoIterator<Item = T>, waiting: usize) {
+        let tiles: Vec<T> = tiles.into_iter().collect();
+        self.order = tiles.iter().enumerate().map(|(index, tile)| (key(*tile), index)).collect();
+        let (order, taken) = (&self.order, &mut self.taken);
+        let mut keeps = |tile: T| order.contains_key(&key(tile)) || !taken.remove(&key(tile));
+        self.missed.retain(|tile| keeps(*tile));
+        self.fetched.retain(|fetched| keeps(fetched.tile));
+        self.wanted = tiles.into_iter().filter(|tile| !self.taken.contains(&key(*tile))).take(waiting).collect();
+    }
+
+    /// What a worker takes next: a job while the map's tiles leave it room
+    /// (they keep all but `job_workers`), else the most needed of the tiles
+    /// fetched and the first one wanted.
+    fn next_work(&mut self, job_workers: usize) -> Option<Work> {
+        if (self.wanted.is_empty() && self.fetched.is_empty() || self.jobs_running < job_workers)
+            && let Some(job) = self.jobs.pop_front()
+        {
+            self.jobs_running += 1;
+            return Some(Work::Job(job));
+        }
+        let first_wanted = self.wanted.front().map(|tile| self.rank(*tile));
+        if let Some((index, rank)) = self.most_needed(self.fetched.iter().map(|fetched| fetched.tile))
+            && first_wanted.is_none_or(|first| rank <= first)
+        {
+            return Some(Work::Fetched(self.fetched.swap_remove(index)));
+        }
+        self.take_wanted().map(Work::Tile)
+    }
+
+    /// What a fetcher takes next: the most needed tile the disk has not, or
+    /// the first one wanted, which nobody has looked for on the disk yet.
+    fn next_fetch(&mut self) -> Option<Fetch> {
+        if let Some((index, _)) = self.most_needed(self.missed.iter().copied()) {
+            return Some(Fetch::Missed(self.missed.swap_remove(index)));
+        }
+        self.take_wanted().map(Fetch::Unread)
+    }
+
+    fn take_wanted(&mut self) -> Option<T> {
+        let tile = self.wanted.pop_front()?;
+        self.taken.insert(key(tile));
+        Some(tile)
     }
 }
 
 /// What a worker takes next.
 enum Work {
     Tile(T),
+    Fetched(Fetched),
     Job(TileJob),
+}
+
+/// What a fetcher takes next.
+enum Fetch {
+    /// A tile the disk has not.
+    Missed(T),
+    /// A tile not looked for on the disk yet.
+    Unread(T),
 }
 
 struct Shared {
     queue: Mutex<Queue>,
+    /// Wakes the workers, and the fetchers.
     wake: Condvar,
+    wake_fetchers: Condvar,
+    /// The most tiles that wait to be taken (`LoaderLimits::waiting`).
+    waiting: usize,
     source: TileSource,
     /// The overview laid into the tiles of its zooms (`TileSettings::overview_archive`).
     overview: Option<Archive>,
@@ -285,30 +389,47 @@ pub fn tree_palettes(style: &ProtomapsBasemapMapStyle) -> [map_style::style::Tre
     map_style::style::TreeKind::ALL.map(|kind| style.theme.tree_palette(kind))
 }
 
-/// The tile read and parsed, or what became of it instead.
-fn parse(shared: &Shared, parser: &TileMvtParser, tile: T) -> Result<PreparedTile, Outcome> {
-    let (Ok(z), Ok(x), Ok(y)) = (u8::try_from(tile.z), u32::try_from(tile.x), u32::try_from(tile.y)) else {
-        return Err(Outcome::Missing);
-    };
-    let mvt = match shared.cache.as_ref().and_then(|cache| cache.get(tile)) {
-        Some(bytes) => bytes,
-        None => match shared.source.tile(z, x, y) {
-            Ok(Some(bytes)) => {
-                if let Some(cache) = &shared.cache {
-                    // The header is read now: a cache of an older upload is emptied before it is written to.
-                    shared.cache_checked.call_once(|| cache.check_version(&shared.source.version()));
-                }
-                if let Some(cache) = &shared.cache {
-                    cache.put(tile, &bytes);
-                }
-                bytes
+/// The tile's address, `None` for one no source has.
+fn address(tile: T) -> Option<(u8, u32, u32)> {
+    Some((u8::try_from(tile.z).ok()?, u32::try_from(tile.x).ok()?, u32::try_from(tile.y).ok()?))
+}
+
+/// The tile's bytes from the disk cache.
+fn cached(shared: &Shared, tile: T) -> Option<Vec<u8>> {
+    shared.cache.as_ref()?.get(tile)
+}
+
+/// The tile's bytes from the source, kept on the disk, or what became of it instead.
+fn fetch(shared: &Shared, tile: T) -> Result<Vec<u8>, Outcome> {
+    let (z, x, y) = address(tile).ok_or(Outcome::Missing)?;
+    match shared.source.tile(z, x, y) {
+        Ok(Some(bytes)) => {
+            if let Some(cache) = &shared.cache {
+                // The header is read now: a cache of an older upload is emptied before it is written to.
+                shared.cache_checked.call_once(|| cache.check_version(&shared.source.version()));
+                cache.put(tile, &bytes);
             }
-            Ok(None) => return Err(Outcome::Missing),
-            Err(error) => return Err(Outcome::Failed(error)),
-        },
-    };
+            Ok(bytes)
+        }
+        Ok(None) => Err(Outcome::Missing),
+        Err(error) => Err(Outcome::Failed(error)),
+    }
+}
+
+/// The tile parsed from its bytes, or what became of it instead.
+fn parse(shared: &Shared, parser: &TileMvtParser, tile: T, mvt: Vec<u8>) -> Result<PreparedTile, Outcome> {
+    let (z, x, y) = address(tile).ok_or(Outcome::Missing)?;
     let mvt = lay_overview(shared, z, x, y, mvt);
     parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, &mvt).map_err(|error| Outcome::Failed(ArchiveError::Unreadable(format!("{error:?}"))))
+}
+
+/// Hands a tile over to the render thread and lets go of it: false when nobody is there to take it.
+fn land(shared: &Shared, sender: &Sender<Landed>, landed: Landed) -> bool {
+    let tile = key(landed.tile);
+    shared.unclaimed.fetch_add(1, Ordering::SeqCst);
+    let sent = sender.send(landed).is_ok();
+    shared.queue.lock().expect("not poisoned").taken.remove(&tile);
+    sent
 }
 
 /// A parsed tile made one the GPU draws, its glyphs in the atlas.
@@ -356,6 +477,44 @@ pub fn merge_tiles(mut map: Vec<u8>, overview: &[u8]) -> Vec<u8> {
     map
 }
 
+/// A fetcher: brings the tiles the disk has not from the source, and hands their bytes to the workers.
+fn fetch_tiles(shared: Arc<Shared>, landed: Sender<Landed>) {
+    loop {
+        let next = {
+            let mut queue = shared.queue.lock().expect("not poisoned");
+            loop {
+                if queue.stop {
+                    return;
+                }
+                if let Some(next) = queue.next_fetch() {
+                    break next;
+                }
+                queue = shared.wake_fetchers.wait(queue).expect("not poisoned");
+            }
+        };
+        let started = std::time::Instant::now();
+        let (tile, bytes) = match next {
+            Fetch::Missed(tile) => (tile, None),
+            Fetch::Unread(tile) => (tile, cached(&shared, tile)),
+        };
+        let fetched = bytes.map_or_else(|| fetch(&shared, tile), Ok);
+        let seconds = started.elapsed().as_secs_f64();
+        match fetched {
+            Ok(mvt) => {
+                shared.queue.lock().expect("not poisoned").fetched.push(Fetched { tile, mvt, seconds });
+                shared.wake.notify_one();
+            }
+            Err(outcome) => {
+                let style_revision = shared.settings.lock().expect("not poisoned").0;
+                if !land(&shared, &landed, Landed { tile, outcome, style_revision, seconds }) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// A worker: parses the tiles, and runs the jobs beside them.
 fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
     let (mut revision, mut settings) = shared.settings.lock().expect("not poisoned").clone();
     let mut deepest = deepest_zoom(&shared);
@@ -367,22 +526,23 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
                 if queue.stop {
                     return;
                 }
-                // A job while the map's tiles leave it room: they keep half the workers.
-                if !queue.jobs.is_empty() && (queue.wanted.is_empty() || queue.jobs_running < shared.job_workers)
-                    && let Some(job) = queue.jobs.pop_front()
-                {
-                    queue.jobs_running += 1;
-                    break Work::Job(job);
-                }
-                if let Some(tile) = queue.wanted.pop_front() {
-                    queue.taken.insert(key(tile));
-                    break Work::Tile(tile);
+                if let Some(work) = queue.next_work(shared.job_workers) {
+                    break work;
                 }
                 queue = shared.wake.wait(queue).expect("not poisoned");
             }
         };
-        let tile = match work {
-            Work::Tile(tile) => tile,
+        let mut started = std::time::Instant::now();
+        let (tile, mvt, fetch_seconds) = match work {
+            Work::Fetched(fetched) => (fetched.tile, fetched.mvt, fetched.seconds),
+            Work::Tile(tile) => match cached(&shared, tile) {
+                Some(mvt) => (tile, mvt, 0.0),
+                None => {
+                    shared.queue.lock().expect("not poisoned").missed.push(tile);
+                    shared.wake_fetchers.notify_one();
+                    continue;
+                }
+            },
             Work::Job(job) => {
                 job(shared.cache.as_ref());
                 shared.queue.lock().expect("not poisoned").jobs_running -= 1;
@@ -396,9 +556,9 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
             (revision, settings) = shared.settings.lock().expect("not poisoned").clone();
             deepest = deepest_zoom(&shared);
             parser = self::parser(&settings, shared.labels.as_ref(), deepest);
+            started = std::time::Instant::now();
         }
-        let started = std::time::Instant::now();
-        let parsed = parse(&shared, &parser, tile);
+        let parsed = parse(&shared, &parser, tile, mvt);
         // Held until the tile is the loader's: it goes with the loader, not with this thread.
         let gpu = shared.gpu.read().expect("not poisoned");
         let outcome = match (gpu.as_ref(), parsed) {
@@ -407,10 +567,7 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
             (None, Ok(_)) if shared.has_gpu => return,
             (None, Ok(_)) => Outcome::Failed(ArchiveError::Unreadable("a loader without a GPU makes no tiles".to_owned())),
         };
-        shared.unclaimed.fetch_add(1, Ordering::SeqCst);
-        let sent = landed.send(Landed { tile, outcome, style_revision: revision, seconds: started.elapsed().as_secs_f64() });
-        shared.queue.lock().expect("not poisoned").taken.remove(&key(tile));
-        if sent.is_err() {
+        if !land(&shared, &landed, Landed { tile, outcome, style_revision: revision, seconds: fetch_seconds + started.elapsed().as_secs_f64() }) {
             return;
         }
     }
@@ -418,27 +575,29 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
 
 impl TileLoader {
     /// A loader over a tile source, with the overview laid in and a disk cache
-    /// when there are, on `threads` threads, made for the GPU by `maker`, parsing with `settings`, the
+    /// when there are, doing as much at once as `limits`, made for the GPU by `maker`, parsing with `settings`, the
     /// labels set with `labels` when there is a layout (their images are
     /// there) and the settings say.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(source: TileSource, overview: Option<Archive>, cache: Option<DiskCache>, threads: usize, settings: ParseSettings, labels: Option<Arc<TextLayout>>, maker: TileMaker) -> TileLoader {
-        TileLoader::start(source, overview, cache, threads, settings, labels, Some(maker))
+    pub fn new(source: TileSource, overview: Option<Archive>, cache: Option<DiskCache>, limits: LoaderLimits, settings: ParseSettings, labels: Option<Arc<TextLayout>>, maker: TileMaker) -> TileLoader {
+        TileLoader::start(source, overview, cache, limits, settings, labels, Some(maker))
     }
 
     /// A loader with nothing of the GPU, for its jobs (`jobs`) where there
     /// is no device, as in a test of the terrain's loads: a map tile asked
     /// of it is read and parsed, and lands as failed.
     pub fn without_gpu(source: TileSource, cache: Option<DiskCache>, threads: usize, settings: ParseSettings) -> TileLoader {
-        TileLoader::start(source, None, cache, threads, settings, None, None)
+        TileLoader::start(source, None, cache, LoaderLimits { parses: threads, fetches: threads, waiting: usize::MAX }, settings, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start(source: TileSource, overview: Option<Archive>, cache: Option<DiskCache>, threads: usize, settings: ParseSettings, labels: Option<Arc<TextLayout>>, maker: Option<TileMaker>) -> TileLoader {
-        let threads = threads.max(1);
+    fn start(source: TileSource, overview: Option<Archive>, cache: Option<DiskCache>, limits: LoaderLimits, settings: ParseSettings, labels: Option<Arc<TextLayout>>, maker: Option<TileMaker>) -> TileLoader {
+        let threads = limits.parses.max(1);
         let shared = Arc::new(Shared {
             queue: Mutex::new(Queue::new()),
             wake: Condvar::new(),
+            wake_fetchers: Condvar::new(),
+            waiting: limits.waiting.max(1),
             source,
             overview,
             overview_warned: std::sync::Once::new(),
@@ -469,12 +628,13 @@ impl TileLoader {
             }));
         }
         let (sender, landed) = channel();
-        let workers = (0..threads)
-            .map(|index| {
-                let (shared, sender) = (shared.clone(), sender.clone());
-                std::thread::Builder::new().name(format!("tile loader {index}")).spawn(move || work(shared, sender)).expect("a thread")
-            })
-            .collect();
+        let start = |name: String, run: fn(Arc<Shared>, Sender<Landed>)| {
+            let (shared, sender) = (shared.clone(), sender.clone());
+            std::thread::Builder::new().name(name).spawn(move || run(shared, sender)).expect("a thread")
+        };
+        let parsing = (0..threads).map(|index| start(format!("tile loader {index}"), work));
+        let fetching = (0..limits.fetches.max(1)).map(|index| start(format!("tile fetcher {index}"), fetch_tiles));
+        let workers = parsing.chain(fetching).collect();
         TileLoader { shared, landed, workers }
     }
 
@@ -492,15 +652,15 @@ impl TileLoader {
     }
 
     /// The tiles to load, most needed first. Replaces what was wanted
-    /// before: a tile the camera has left is dropped before a worker takes
-    /// it. The tiles a worker is on already are left out.
+    /// before: a tile the camera has left is dropped before a thread takes
+    /// it, and between the fetch and the parse. The tiles a thread is on
+    /// already are left out.
     pub fn want(&self, tiles: impl IntoIterator<Item = T>) {
         let mut queue = self.shared.queue.lock().expect("not poisoned");
-        let taken = std::mem::take(&mut queue.taken);
-        queue.wanted = tiles.into_iter().filter(|tile| !taken.contains(&key(*tile))).collect();
-        queue.taken = taken;
+        queue.want(tiles, self.shared.waiting);
         if !queue.wanted.is_empty() {
             self.shared.wake.notify_all();
+            self.shared.wake_fetchers.notify_all();
         }
     }
 
@@ -528,7 +688,7 @@ impl TileLoader {
         self.shared.settings.lock().expect("not poisoned").0
     }
 
-    /// Whether a worker is on the tile.
+    /// Whether the tile is on its way: a thread is on it, or it waits between two stages.
     pub fn is_loading(&self, tile: T) -> bool {
         self.shared.queue.lock().expect("not poisoned").taken.contains(&key(tile))
     }
@@ -607,9 +767,12 @@ impl Drop for TileLoader {
             let mut queue = self.shared.queue.lock().expect("not poisoned");
             queue.stop = true;
             queue.wanted.clear();
+            queue.missed.clear();
+            queue.fetched.clear();
             queue.jobs.clear();
         }
         self.shared.wake.notify_all();
+        self.shared.wake_fetchers.notify_all();
         // Waits for a tile being made, and leaves the ones after it nothing to be made with.
         *self.shared.gpu.write().expect("not poisoned") = None;
         // A worker in the middle of a fetch finishes it first: the threads are let go, not waited for.
@@ -625,5 +788,46 @@ mod tests {
     fn the_draws_take_the_grid_the_tile_was_cut_to() {
         let flattening = GroundFlatteningSettings { grid: 0, grid_by_tile_zoom: [(12, 128), (13, 512), (14, 1000)].into(), ..GroundFlatteningSettings::off() };
         assert_eq!([11, 12, 13, 14].map(|zoom| flattening.grid_for_tile_zoom(zoom)), [1, 128, 512, 512]);
+    }
+
+    fn tile(x: i32) -> T {
+        T { x, y: 0, z: 14 }
+    }
+
+    /// The queue keeps the most needed of what may wait, and a tile left between two stages goes with the demand for it.
+    #[test]
+    fn what_waits_is_bounded_and_goes_with_the_demand() {
+        let mut queue = Queue::new();
+        queue.want([tile(1), tile(2), tile(3), tile(4)], 3);
+        assert_eq!(queue.wanted, [tile(1), tile(2), tile(3)]);
+        for _ in 0..2 {
+            let Some(Work::Tile(missed)) = queue.next_work(1) else { panic!("a tile") };
+            queue.missed.push(missed);
+        }
+        let Some(Fetch::Missed(first)) = queue.next_fetch() else { panic!("a missed tile") };
+        assert_eq!(first, tile(1));
+        queue.fetched.push(Fetched { tile: first, mvt: Vec::new(), seconds: 0.0 });
+        // The camera left the first two: neither the fetched one nor the missed one is held.
+        queue.want([tile(4), tile(3)], 3);
+        assert!(queue.missed.is_empty() && queue.fetched.is_empty() && queue.taken.is_empty());
+        assert_eq!(queue.wanted, [tile(4), tile(3)]);
+    }
+
+    /// Each stage takes the tile the last frame put first, not the first to come.
+    #[test]
+    fn the_most_needed_tile_goes_first_at_every_stage() {
+        let mut queue = Queue::new();
+        queue.want([tile(1), tile(2), tile(3)], 8);
+        while let Some(tile) = queue.take_wanted() {
+            queue.missed.push(tile);
+        }
+        queue.want([tile(3), tile(5), tile(2), tile(1)], 8);
+        assert!(matches!(queue.next_fetch(), Some(Fetch::Missed(first)) if first == tile(3)));
+        assert!(matches!(queue.next_fetch(), Some(Fetch::Missed(second)) if second == tile(2)));
+        queue.fetched.push(Fetched { tile: tile(2), mvt: Vec::new(), seconds: 0.0 });
+        assert!(matches!(queue.next_work(1), Some(Work::Tile(first)) if first == tile(5)), "wanted before the one fetched");
+        assert!(matches!(queue.next_work(1), Some(Work::Fetched(fetched)) if fetched.tile == tile(2)));
+        assert!(queue.next_work(1).is_none());
+        assert!(matches!(queue.next_fetch(), Some(Fetch::Missed(last)) if last == tile(1)));
     }
 }

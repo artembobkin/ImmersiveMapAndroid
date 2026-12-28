@@ -84,7 +84,7 @@ use map_style::style::{Attribution, AttributionCredit, BaseColors};
 
 use crate::tiles::archive::{Archive, ArchiveFile, FileRanges, HttpRanges, MemoryRanges};
 use crate::tiles::cache::DiskCache;
-use crate::tiles::loader::{LabelSettings, ParseSettings, TileLoader};
+use crate::tiles::loader::{LabelSettings, LoaderLimits, ParseSettings, TileLoader};
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use crate::tiles::source::{TileAddresses, TileSource};
 use crate::tiles::gpu::TileMaker;
@@ -282,15 +282,16 @@ impl TileSettings {
     fn loader(&self, settings: &MapSettings, labels: Option<Arc<text_layout::TextLayout>>, maker: TileMaker) -> TileLoader {
         let loading = &settings.tile_loading;
         let source = match &settings.tile_source {
-            TileArchiveLocation::Addresses { template, max_zoom } => TileSource::Addresses(TileAddresses::new(template.clone(), *max_zoom, loading.request_headers.clone())),
-            TileArchiveLocation::Url(url) => TileSource::Archive(Box::new(Archive::new(Box::new(HttpRanges::new(url.clone(), loading.request_headers.clone()))))),
+            TileArchiveLocation::Addresses { template, max_zoom } => TileSource::Addresses(TileAddresses::keeping(loading.maximum_concurrent_fetches, template.clone(), *max_zoom, loading.request_headers.clone())),
+            TileArchiveLocation::Url(url) => TileSource::Archive(Box::new(Archive::new(Box::new(HttpRanges::new(url.clone(), loading.request_headers.clone()).keeping(loading.maximum_concurrent_fetches))))),
             TileArchiveLocation::File(file) => TileSource::Archive(Box::new(Archive::new(Box::new(FileRanges::of(file.clone()))))),
         };
         // Named by the source's identity alone: made without the network, read offline.
         let time_to_live = std::time::Duration::try_from_secs_f64(loading.disk_time_to_live).unwrap_or(std::time::Duration::MAX);
         let cache = self.cache_dir.as_ref().filter(|_| loading.keeps_on_disk).and_then(|dir| DiskCache::open(dir, &source.identity(), loading.disk_bytes, time_to_live, loading.clears_disk_on_launch).map_err(|why| log::warn!("no tile cache in {}: {why}", dir.display())).ok());
         let overview = self.overview(&settings.overview);
-        TileLoader::new(source, overview, cache, self.loader_threads.unwrap_or_else(|| TileLoader::default_threads(loading.maximum_concurrent_loads)), ParseSettings { style: settings.style.clone(), labels: LabelSettings { is_enabled: true, ..settings.labels.clone() }, trees_maximum_per_tile: 0, ground_flattening: settings.ground_flattening.clone(), ground_relief_tile_zoom: crate::relief::settings::ground_relief_parse_tile_zoom(&settings.ground_relief) }, labels, maker)
+        let limits = LoaderLimits { parses: self.loader_threads.unwrap_or_else(|| TileLoader::default_threads(loading.maximum_concurrent_loads)), fetches: loading.maximum_concurrent_fetches, waiting: loading.maximum_waiting };
+        TileLoader::new(source, overview, cache, limits, ParseSettings { style: settings.style.clone(), labels: LabelSettings { is_enabled: true, ..settings.labels.clone() }, trees_maximum_per_tile: 0, ground_flattening: settings.ground_flattening.clone(), ground_relief_tile_zoom: crate::relief::settings::ground_relief_parse_tile_zoom(&settings.ground_relief) }, labels, maker)
     }
 }
 
