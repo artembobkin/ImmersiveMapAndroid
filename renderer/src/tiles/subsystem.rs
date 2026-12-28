@@ -1929,9 +1929,10 @@ impl FlatTilesSubsystem {
         self.rise.advance(&standing, context.time_seconds, self.extrusion.rise_seconds, buildings::squares_overlap);
         let flat = &context.view.presentation.flat;
         // World units per metre along z for the depth cue: the tile zoom
-        // cancels between the vertices' metres and the tile's matrix (the
+        // cancels between the vertices' heights and the tile's matrix (the
         // style's anchor zoom of 16), so one constant serves every tile.
-        let meters_to_world_z = (flat.render_map_size / (4096.0 * 65536.0)) as f32;
+        // The style packs `EXTRUSION_UNITS_PER_METRE` tile units a metre.
+        let meters_to_world_z = (f64::from(EXTRUSION_UNITS_PER_METRE) * flat.render_map_size / (4096.0 * 65536.0)) as f32;
         let ceiling = buildings::standing_ceiling(flat.render_map_size);
         let mut roofs = FrameRoofs::default();
         let mut signature = std::collections::hash_map::DefaultHasher::new();
@@ -1978,10 +1979,7 @@ impl FlatTilesSubsystem {
             let depth_cue = if rise.is_some() { meters_to_world_z } else { 0.0 };
             // The colour is of the finished roof's height, while the tile rises too.
             let look = has_look && rise.is_some();
-            // The shader counts a building's height by `meters_to_world_z`,
-            // which takes a tile unit of z for a metre where the style packs
-            // `EXTRUSION_UNITS_PER_METRE` of them: the ramp's places are by true metres.
-            let height_color_scale = if look && height_scale > 0.0 { color_scale / (height_scale as f32 * EXTRUSION_UNITS_PER_METRE) } else { 0.0 };
+            let height_color_scale = if look && height_scale > 0.0 { color_scale / height_scale as f32 } else { 0.0 };
             let values: [f32; 20] = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, z_scale, 0.0, ox as f32, oy as f32, 0.0, 1.0, depth_cue, z_scale, height_color_scale, 0.0];
             let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
             for value in values {
