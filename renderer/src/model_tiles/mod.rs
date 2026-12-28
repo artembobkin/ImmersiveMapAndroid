@@ -414,8 +414,9 @@ impl Pipelines {
             is_per_instance: false,
             attributes: &[(0, vk::Format::R16G16B16A16_UNORM, 0), (1, vk::Format::R8G8_SNORM, CompactTile::NORMAL_OFFSET as u32), (2, vk::Format::R8G8B8A8_UNORM, CompactTile::COLOUR_OFFSET as u32), (3, vk::Format::R16G16_UINT, CompactTile::WALL_OFFSET as u32), (4, vk::Format::R8G8B8A8_UINT, CompactTile::WINDOW_OFFSET as u32)],
         };
-        let compact_standing = PipelineDescription { name: "compact model tiles", vertex: "compactModelTileVertex", fragment: "compactModelTileFragment", groups: &[standing_frame, draws, nothing, lighting], buffers: &[compact], ..standing };
-        let compact_rising = PipelineDescription { name: "compact model tiles rising", constants: rising.constants, ..compact_standing };
+        // The compact fragment filters its daytime windows by how many of them a pixel holds (`kAdaptiveWindowDetail`).
+        let compact_standing = PipelineDescription { name: "compact model tiles", constants: &[("kAdaptiveWindowDetail", 1.0)], vertex: "compactModelTileVertex", fragment: "compactModelTileFragment", groups: &[standing_frame, draws, nothing, lighting], buffers: &[compact], ..standing };
+        let compact_rising = PipelineDescription { name: "compact model tiles rising", constants: &[("kModelTileClipsBelowGround", 1.0), ("kAdaptiveWindowDetail", 1.0)], ..compact_standing };
         let mut world = Pipeline::all(device, pass, &[standing, rising, compact_standing, compact_rising])?.into_iter();
         // A shadow vertex: the position in three of four shorts, and nothing else.
         let shadow = VertexBuffer { stride: CompactTile::SHADOW_VERTEX_STRIDE as u32, is_per_instance: false, attributes: &[(0, vk::Format::R16G16B16A16_UNORM, 0)] };
