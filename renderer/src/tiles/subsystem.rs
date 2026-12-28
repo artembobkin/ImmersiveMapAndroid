@@ -325,6 +325,9 @@ fn picture_sizes(placements: &[Placement]) -> HashMap<TileKey, u32> {
 
 /// The cells a side of the grid a picture is drawn on, on the plane.
 const RASTER_GRID_CELLS: u32 = 16;
+/// The tile units of z the basemap's style packs a metre of a building's
+/// height into at its anchor zoom (`ExtrusionStyle::height_scale`).
+const EXTRUSION_UNITS_PER_METRE: f32 = 8.0;
 
 /// A group that is made again, as those that read it find it each frame.
 /// What a window's map was drawn of: the name of the window's fit
@@ -1975,7 +1978,10 @@ impl FlatTilesSubsystem {
             let depth_cue = if rise.is_some() { meters_to_world_z } else { 0.0 };
             // The colour is of the finished roof's height, while the tile rises too.
             let look = has_look && rise.is_some();
-            let height_color_scale = if look && height_scale > 0.0 { color_scale / height_scale as f32 } else { 0.0 };
+            // The shader counts a building's height by `meters_to_world_z`,
+            // which takes a tile unit of z for a metre where the style packs
+            // `EXTRUSION_UNITS_PER_METRE` of them: the ramp's places are by true metres.
+            let height_color_scale = if look && height_scale > 0.0 { color_scale / (height_scale as f32 * EXTRUSION_UNITS_PER_METRE) } else { 0.0 };
             let values: [f32; 20] = [scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, z_scale, 0.0, ox as f32, oy as f32, 0.0, 1.0, depth_cue, z_scale, height_color_scale, 0.0];
             let instance = (self.records.len() as u64 / pipelines::TILE_DRAW_BYTES) as u32;
             for value in values {
