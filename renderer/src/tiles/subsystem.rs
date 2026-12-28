@@ -54,7 +54,9 @@
 //! The trees stand from a zoom the relief has collapsed by.
 //!
 //! The buildings from zoom 13 on are in none of these tiles: they come in
-//! tiles of their own (`building_tiles`), placed over the same targets, and
+//! tiles of their own (`building_tiles`) with the models of their places,
+//! placed over the same targets before the frame's subsystems update
+//! (`place_buildings`), since the models draw from them too. The buildings
 //! draw here before the ground. A map without a source of them draws none.
 
 use std::collections::{BTreeSet, HashMap};
@@ -63,10 +65,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ash::vk;
-use map_frame::buildings::coverage::coarsest_raised_zoom;
+use map_frame::buildings::coverage::{BuildingPlacement, coarsest_raised_zoom};
 use map_frame::planner::{self, NoRelief, Placement, PlannerInput, Rules, Slot, T};
 use map_frame::pyramid::Distance;
 use map_frame::view::View;
+use map_visibility::Target;
 
 use super::relief::{self, LiftKey, ReliefPasses, TileRelief};
 use crate::relief::frame::ground_relief_gpu::ReliefBinding;
@@ -76,7 +79,7 @@ use tile_loading::retry::TileRetryController;
 use tile_parse::options::TileParseOptions;
 use tile_parse::unification::{GroundStyleRun, RUN_ALPHA_OPAQUE, RUN_FLATTENED, RUN_LINES_CLASS};
 
-use super::building_tiles::{BuildingTile, BuildingTileMaker, BuildingTiles};
+use super::building_tiles::{BuildingTile, BuildingTileMaker, BuildingTiles, PlacedBuildings};
 use super::buildings::{self, BuildingLayouts, ExtrusionRise, FrameRoofs, SharedRoofs, SharedStanding, StandingBuildings};
 use super::hidden_buildings::{HiddenBuildingIndexBuffers, HiddenIndices};
 use super::tree_coverage::{self, TreeSource};
@@ -1231,8 +1234,13 @@ impl FlatTilesSubsystem {
         self.building_tiles.set_local_tiles(local);
     }
 
+    /// The building tiles asked for again, the drawn ones staying meanwhile (`BuildingTiles::refresh`).
+    pub fn refresh_building_tiles(&mut self) {
+        self.building_tiles.refresh();
+    }
+
     /// The building tiles at these addresses asked for again, alone.
-    pub fn refresh_building_tiles(&mut self, tiles: &[crate::versioned_tiles::Tile]) {
+    pub fn refresh_building_tiles_at(&mut self, tiles: &[crate::versioned_tiles::Tile]) {
         self.building_tiles.refresh_tiles(tiles);
     }
 
@@ -1896,21 +1904,37 @@ impl FlatTilesSubsystem {
         }
     }
 
+    /// The building tiles of the frame over the map's targets, and what
+    /// stands in for the ones on their way (`FrameContext::buildings`). Called
+    /// once a frame, before the subsystems update: the models draw from them
+    /// before the buildings do. `draws_models` is whether the map draws the
+    /// models in them.
+    pub fn place_buildings(&mut self, view: &View, planning_zoom: f64, draws_models: bool) -> Vec<PlacedBuildings> {
+        let targets: Vec<Slot> = self.targets(view).map(|target| Slot { tile: T { z: target.tile.z, x: target.tile.x, y: target.tile.y }, wrap: target.tile.wrap }).collect();
+        // Far buildings come from coarser tiles, but none so coarse that they would lie flat.
+        let distance = Distance { eye: view.camera.eye, flat: view.presentation.flat, zoom_drop: self.extrusion.buildings_distance_zoom_drop, coarsest: coarsest_raised_zoom(self.extrusion.buildings_minimum_zoom) };
+        self.building_tiles.place(&targets, view, planning_zoom, &distance, view.presentation.surface_mode == SurfaceMode::Flat, draws_models)
+    }
+
+    /// The tiles of the view the frame draws the ground in.
+    fn targets<'a>(&self, view: &View<'a>) -> impl Iterator<Item = &'a Target> + use<'a> {
+        let draws_far_rings = self.draws_far_rings;
+        view.content.targets.iter().filter(move |target| draws_far_rings || target.raster_size.is_none())
+    }
+
     /// The buildings of the frame on the plane (the Swift
-    /// `BuildingExtrusionRenderSubsystem.update`): the building tiles over
-    /// `targets` and what stands in for the ones on their way, each tile's
-    /// rise in its record's z scale, the quarters in the camera's view. They
-    /// stand from the buildings' zoom on, in the tiles of that zoom and
+    /// `BuildingExtrusionRenderSubsystem.update`): the building tiles placed
+    /// for it (`place_buildings`) that hold buildings, each tile's rise in its
+    /// record's z scale, the quarters in the camera's view. They stand from the buildings' zoom on, in the tiles of that zoom and
     /// finer. The others lie flat on the ground and cast nothing.
-    fn record_buildings(&mut self, context: &FrameContext, targets: &[Slot], placements: &[Placement]) {
+    fn record_buildings(&mut self, context: &FrameContext, placements: &[Placement]) {
         self.building_draws.clear();
         self.caster_sources.clear();
         self.drawn_buildings.clear();
         self.stats.hidden_building_tiles = 0;
         let coarsest = coarsest_raised_zoom(self.extrusion.buildings_minimum_zoom);
-        // Far buildings come from coarser tiles, but none so coarse that they would lie flat.
-        let distance = Distance { eye: context.view.camera.eye, flat: context.view.presentation.flat, zoom_drop: self.extrusion.buildings_distance_zoom_drop, coarsest };
-        let placed = self.building_tiles.place(targets, context.view.target_zoom, context.planning_zoom, &distance, !self.sphere);
+        // A tile of models alone has no buildings to stand.
+        let placed: Vec<(&BuildingPlacement, &Arc<BuildingTile>)> = context.buildings.iter().filter_map(|(placement, tile)| Some((placement, tile.buildings.as_ref()?))).collect();
         // The models updated before the tiles: the buildings they stand in for go from the same frame.
         {
             let models = self.drawn_models.lock().expect("the drawn models");
@@ -1965,7 +1989,7 @@ impl FlatTilesSubsystem {
             let quarters = buildings::visible_quarters(&context.view.camera.projection_view, ox, oy, size, heights, placement.quarters, tile.by_quarters());
             let height_scale = rise.unwrap_or(0.0).max(buildings::FLAT_HEIGHT_SCALE);
             let place = self.drawn_buildings.len();
-            self.drawn_buildings.push(DrawnBuildings { tile: tile.clone(), indices, caster_indices });
+            self.drawn_buildings.push(DrawnBuildings { tile: (*tile).clone(), indices, caster_indices });
             // Out of view it may still cast into it.
             if let Some(rise) = rise {
                 self.caster_sources.push(CasterSource { buildings: place, wrap: slot.wrap, square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, rise_step: buildings::rise_shadow_step(rise), quarters: placement.quarters, lifts, heights });
@@ -2848,11 +2872,8 @@ impl RenderSubsystem for FlatTilesSubsystem {
         // The relief the frame draws by was settled before the frame's drawing began (`settle_relief`).
         let on_terrain = on_plane && self.relief.as_ref().is_some_and(TileRelief::is_active);
         let pictured = self.pictures_far_rings;
-        let targets: Vec<(Slot, Rules)> = view
-            .content
-            .targets
-            .iter()
-            .filter(|target| self.draws_far_rings || target.raster_size.is_none())
+        let targets: Vec<(Slot, Rules)> = self
+            .targets(view)
             .map(|target| {
                 let tile = T { z: target.tile.z, x: target.tile.x, y: target.tile.y };
                 // A far ring's ground is a picture of this size.
@@ -2860,7 +2881,6 @@ impl RenderSubsystem for FlatTilesSubsystem {
                 (Slot { tile, wrap: target.tile.wrap }, Rules { lines: target.lines, labels: target.labels, raster })
             })
             .collect();
-        let target_slots: Vec<Slot> = targets.iter().map(|(slot, _)| *slot).collect();
         let flat = on_plane && self.lays_backdrop;
         // The plane's horizon backdrop wants the world tile too.
         let backdrop_slot = (Slot { tile: HORIZON_BACKDROP_TILE, wrap: 0 }, HORIZON_BACKDROP_RULES);
@@ -2923,7 +2943,7 @@ impl RenderSubsystem for FlatTilesSubsystem {
         self.raster_textures.end_frame();
         self.stats.raster_tiles = self.raster_textures.count();
         self.stats.raster_bakes = self.raster_bakes.len();
-        self.record_buildings(context, &target_slots, &placements);
+        self.record_buildings(context, &placements);
         // Before the casters: a new map holds none of them.
         self.take_shadow_images(context)?;
         self.record_casters(context);

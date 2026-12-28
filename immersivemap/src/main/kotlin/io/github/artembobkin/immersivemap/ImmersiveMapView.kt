@@ -247,7 +247,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
 
     /**
-     * How dark it is for the models of the model archive, the style file's
+     * How dark it is for the models of the map's buildings, the style file's
      * with null: the app sets it through the controller. Main thread.
      */
     var darkness: ImmersiveMapDarknessController? = null
@@ -926,7 +926,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     }
 
     /**
-     * The models of the model tiles the app hides by their ids, none with
+     * The models of the building tiles the app hides by their ids, none with
      * null: the app sets them through the controller. Main thread.
      */
     var modelTiles: ImmersiveMapModelTilesController? = null
@@ -982,9 +982,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Gives the engine the tiles the app gave as they are now. `done` hears once they are drawn. Render thread. */
     private fun giveLocalTiles(done: ((ImmersiveMapModelTilesRefreshOutcome) -> Unit)?) {
         val engine = engine ?: return done?.invoke(ImmersiveMapModelTilesRefreshOutcome.Incomplete) ?: Unit
-        val (models, buildings) = shownModelTiles?.localTiles ?: (emptyList<ImmersiveMapLocalTile>() to emptyList())
-        val given = { tiles: List<ImmersiveMapLocalTile> -> tiles.map { EngineLocalTile(it.z, it.x, it.y, it.bytes) } }
-        val ticket = engine.setLocalTiles(given(models), given(buildings))
+        val buildings = shownModelTiles?.localBuildingTiles.orEmpty()
+        val ticket = engine.setLocalTiles(buildings.map { EngineLocalTile(it.z, it.x, it.y, it.bytes) })
         // The tiles given before: there is nothing to wait for.
         if (ticket == null) done?.invoke(ImmersiveMapModelTilesRefreshOutcome.Current)
         else tileRefreshes[ticket] = done ?: {}
@@ -1058,7 +1057,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                     frameIndex, (System.nanoTime() - woke).nanoseconds, frameTimeNanos + refresh, tiles.coerceAtLeast(0),
                     engine.pendingTileCount().toInt(), engine.pendingTerrainTileCount().toInt(),
                     engine.pendingSceneModelMeshCount().toInt(), engine.modelTileCount().toInt(),
-                    engine.pendingModelTileCount().toInt(), engine.pendingLayerMeshes().toInt(),
+                    pendingLayerMeshCount = engine.pendingLayerMeshes().toInt(),
                 )
                 main.post { listener(frame) }
             }

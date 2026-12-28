@@ -328,7 +328,7 @@ struct Index {
     max_zoom: u8,
 }
 
-/// A PMTiles archive of vector tiles, or of model tiles.
+/// A PMTiles archive of vector tiles, or of tiles of the engine's own formats.
 pub struct Archive {
     ranges: Box<dyn ByteRanges>,
     contents: ArchiveContents,
@@ -353,8 +353,9 @@ impl Archive {
         Archive { ranges, contents: ArchiveContents::VectorTiles, index: Mutex::new(None) }
     }
 
-    /// An archive of model tiles (`model_tiles`).
-    pub fn of_model_tiles(ranges: Box<dyn ByteRanges>) -> Archive {
+    /// An archive of road tiles (`road_tiles`), which says it holds tiles of
+    /// no known type, as one of model tiles does.
+    pub fn of_road_tiles(ranges: Box<dyn ByteRanges>) -> Archive {
         Archive { ranges, contents: ArchiveContents::ModelTiles, index: Mutex::new(None) }
     }
 

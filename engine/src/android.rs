@@ -561,7 +561,7 @@ pub struct FrameReport {
     pub resident_megabytes: f64,
     pub labels: u32,
     pub pins: u32,
-    /// The app's 3D models and the model archive's tiles the frame draws.
+    /// The app's 3D models the frame draws, and the tiles whose models it draws.
     pub scene_models: u32,
     pub model_tiles: u32,
     pub is_spherical: bool,
@@ -1305,7 +1305,7 @@ impl ImmersiveMapEngine {
         self.engine().label_settings().language.code().to_owned()
     }
 
-    /// How dark it is for the models of the model archive, 0 for the day
+    /// How dark it is for the models of the map's buildings, 0 for the day
     /// and 1 for the night, over the style file's and through a change of
     /// it, until none gives it back to the file. A uniform of the next
     /// frame: nothing is loaded again (`MapEngine::set_darkness`).
@@ -1313,27 +1313,26 @@ impl ImmersiveMapEngine {
         self.engine().set_darkness(darkness);
     }
 
-    /// Leaves the models of `ids` out of the model tiles, their shadows
+    /// Leaves the models of `ids` out of the tiles, their shadows
     /// too, and draws every other, from the next frame on: nothing is
     /// loaded (`MapEngine::set_hidden_model_ids`).
     pub fn set_hidden_model_ids(&self, ids: Vec<String>) {
         self.engine().set_hidden_model_ids(ids);
     }
 
-    /// Reads the model tiles again, the ones in view drawn until their new
+    /// Reads the building tiles again, which carry the models, the ones in view drawn until their new
     /// contents are in. The ticket `take_tile_refreshes` names once it is
     /// done (`MapEngine::refresh_model_tiles`).
     pub fn refresh_model_tiles(&self) -> u64 {
         self.engine().refresh_model_tiles()
     }
 
-    /// Draws tiles of the app's own in place of the sources' at the same
+    /// Draws building tiles of the app's own, which may carry models, in place of the source's at the same
     /// addresses, these in place of all given before. A ticket as
     /// `refresh_model_tiles` gives, none when the tiles are the ones given
     /// before (`MapEngine::set_local_tiles`).
-    pub fn set_local_tiles(&self, models: Vec<EngineLocalTile>, buildings: Vec<EngineLocalTile>) -> Option<u64> {
-        let tiles = |given: Vec<EngineLocalTile>| given.into_iter().map(|tile| (map_renderer::versioned_tiles::Tile { z: tile.z, x: tile.x, y: tile.y }, tile.bytes));
-        self.engine().set_local_tiles(tiles(models), tiles(buildings))
+    pub fn set_local_tiles(&self, buildings: Vec<EngineLocalTile>) -> Option<u64> {
+        self.engine().set_local_tiles(buildings.into_iter().map(|tile| (map_renderer::versioned_tiles::Tile { z: tile.z, x: tile.x, y: tile.y }, tile.bytes)))
     }
 
     /// The refreshes that ended since the last call (`MapEngine::take_tile_refreshes`).
@@ -1435,35 +1434,22 @@ impl ImmersiveMapEngine {
         self.engine().scene_model_at(x, y).map(|hit| EngineSceneModelHit { id: hit.id, latitude: hit.coordinate[0], longitude: hit.coordinate[1] })
     }
 
-    /// The app's models whose mesh is not in, and the model archive's
-    /// tiles the last frame wanted that are not in yet: what a still of
-    /// the map waits for beside its tiles.
-    pub fn pending_model_count(&self) -> u32 {
-        let engine = self.engine();
-        (engine.pending_scene_models() + engine.pending_model_tiles()) as u32
-    }
-
     /// The files of the app's models the last frame showed whose mesh has
-    /// not finished loading (the Swift `pendingSceneModelMeshCount`): the
-    /// model archive's tiles are counted apart.
+    /// not finished loading (the Swift `pendingSceneModelMeshCount`): what a
+    /// still of the map waits for beside its tiles. The models of the
+    /// building tiles come with those, which `pending_tile_count` counts.
     pub fn pending_scene_model_mesh_count(&self) -> u32 {
         self.engine().pending_scene_models() as u32
     }
 
-    /// The model archive's tiles the last frame wanted: those under the
-    /// map tiles in view, each of its ground's zoom, and the ones next to
-    /// them. Zero without a source of models, on the globe and below the zoom the models appear at.
+    /// The building tiles whose models stand in the last frame: those over
+    /// the ground in view and the ones next to them. Zero with the models
+    /// off, on the globe and below the zoom the models appear at.
     pub fn model_tile_count(&self) -> u32 {
-        self.engine().wanted_model_tiles() as u32
+        self.engine().standing_model_tiles() as u32
     }
 
-    /// Those of `model_tile_count` that are not loaded yet: the buildings
-    /// their models stand in for are drawn until they are.
-    pub fn pending_model_tile_count(&self) -> u32 {
-        self.engine().pending_model_tiles() as u32
-    }
-
-    /// Lets go of the models and the model tiles the last frame did not draw: the system is short of memory.
+    /// Lets go of the app's models, the building tiles and the road tiles the last frame did not draw: the system is short of memory.
     pub fn trim_models(&self) {
         self.engine().trim_models();
     }

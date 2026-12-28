@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Tiles that change under their addresses, loaded apart from the map's own
-//! (the Swift engine's `Tile/Loading/Versioned`): the models' (`model_tiles`)
-//! and the buildings' (`tiles::building_tiles`). Where their bytes come from
+//! (the Swift engine's `Tile/Loading/Versioned`): the buildings' with the
+//! models in them (`tiles::building_tiles`) and the roads' (`road_tiles`). Where their bytes come from
 //! and how they are kept on disk is `source`, which tiles are loaded and
 //! which are let go is `store`. What a tile is made into is its layer's.
 //! The tiles the app gives in place of a source's are `local`.
@@ -11,6 +11,10 @@
 pub mod local;
 pub mod source;
 pub mod store;
+
+use std::ops::RangeInclusive;
+
+use map_visibility::rules::FlatRingBand;
 
 use crate::tiles::archive::{Archive, ByteRanges};
 
@@ -51,6 +55,13 @@ pub fn children(tile: Tile) -> [Tile; 4] {
 pub fn share_ground(a: Tile, b: Tile) -> bool {
     let (coarse, fine) = if a.z <= b.z { (a, b) } else { (b, a) };
     tile_over(fine, coarse.z) == Some(coarse)
+}
+
+/// How far round the tile the camera looks at a layer whose tiles are of
+/// `zooms` stands, in tiles of the frame's finest zoom: to the end of the
+/// last ring that has tiles of it. `None` where no ring has any.
+pub fn reach(zooms: &RangeInclusive<i32>, bands: &[FlatRingBand]) -> Option<i32> {
+    bands.iter().rev().find(|band| band.zoom >= *zooms.start()).map(|band| band.distance as i32)
 }
 
 #[cfg(test)]

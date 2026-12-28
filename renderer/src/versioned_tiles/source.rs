@@ -7,8 +7,8 @@
 //!
 //! An archive is read by the same client the map's is: the header and the
 //! directory once, then one range request a tile. A tile the directory does
-//! not list costs no request, which matters for the models, which most of
-//! the map has none of.
+//! not list costs no request, which matters for a layer most of the map has
+//! none of.
 //!
 //! Tiles by address are ones a CDN keeps close to whoever asks: a tile of a
 //! zoom the layer has (`Kind::zooms`) is asked of its address, HTTP 204 is
@@ -427,9 +427,9 @@ pub mod tests {
     use super::*;
     use crate::tiles::archive::MemoryRanges;
 
-    const KIND: Kind = crate::model_tiles::KIND;
+    const KIND: Kind = crate::road_tiles::KIND;
 
-    /// A PMTiles archive of model tiles holding `tiles`.
+    /// A PMTiles archive of tiles of the engine's own holding `tiles`.
     pub fn archive_of(tiles: &[(Tile, Vec<u8>)]) -> Vec<u8> {
         let tiles = tiles.iter().map(|(tile, bytes)| pmtiles::WriterTile { z: tile.z as u8, x: tile.x as u32, y: tile.y as u32, data: bytes.clone() }).collect();
         pmtiles::write_archive(tiles, pmtiles::Compression::None, pmtiles::TileType::Unknown).expect("an archive")
@@ -437,7 +437,7 @@ pub mod tests {
 
     fn source(archive: Vec<u8>, cache: Option<&Path>) -> VersionedTileSource {
         let bytes: Arc<[u8]> = archive.into();
-        VersionedTileSource::with(KIND, Box::new(move || Archive::of_model_tiles(Box::new(MemoryRanges::new("models", bytes.clone())))), "memory://models", None, cache, 1 << 20, false)
+        VersionedTileSource::with(KIND, Box::new(move || Archive::of_road_tiles(Box::new(MemoryRanges::new("models", bytes.clone())))), "memory://models", None, cache, 1 << 20, false)
     }
 
     const HELD: Tile = Tile { z: 14, x: 9904, y: 5120 };
@@ -452,7 +452,7 @@ pub mod tests {
     }
 
     #[test]
-    fn what_is_no_archive_of_model_tiles_is_an_error_worth_no_tile() {
+    fn what_is_no_archive_of_tiles_is_an_error_worth_no_tile() {
         let source = source(b"not an archive".to_vec(), None);
         assert!(matches!(source.tile(HELD), Err(ArchiveError::Unreadable(_))));
     }
@@ -466,7 +466,7 @@ pub mod tests {
         let kept = first.file(HELD).expect("a file");
         assert_eq!(std::fs::read(&kept).ok().as_deref(), Some(&b"models"[..]));
         // The disk answers for an archive that no longer does.
-        let offline = VersionedTileSource::with(KIND, Box::new(|| Archive::of_model_tiles(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))), "memory://models", None, Some(&cache), 1 << 20, false);
+        let offline = VersionedTileSource::with(KIND, Box::new(|| Archive::of_road_tiles(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))), "memory://models", None, Some(&cache), 1 << 20, false);
         assert_eq!(offline.tile(HELD).ok(), Some(Outcome::Tile(b"models".to_vec())));
         assert!(offline.tile(Tile { z: 14, x: 1, y: 1 }).is_err(), "what the disk lacks waits for the archive");
         // A tile that turned out unreadable is dropped.
@@ -484,7 +484,7 @@ pub mod tests {
     type TileAndETag = Option<(Vec<u8>, String)>;
     type Asked = Vec<(String, Option<String>)>;
 
-    /// A host of one tile by address, `None` for a tile with no models, and the ETags it was asked with.
+    /// A host of one tile by address, `None` for a tile with nothing in it, and the ETags it was asked with.
     #[derive(Clone, Default)]
     struct Host {
         tile: Shared<TileAndETag>,
@@ -510,7 +510,7 @@ pub mod tests {
         }
 
         fn source(&self, cache: &Path) -> VersionedTileSource {
-            VersionedTileSource::with(KIND, Box::new(|| Archive::of_model_tiles(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))), "memory://models", Some(self.addresses()), Some(cache), 1 << 20, false)
+            VersionedTileSource::with(KIND, Box::new(|| Archive::of_road_tiles(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))), "memory://models", Some(self.addresses()), Some(cache), 1 << 20, false)
         }
 
         fn set(&self, tile: Option<(&[u8], &str)>) {
@@ -541,7 +541,7 @@ pub mod tests {
         assert_eq!(source.tile(Tile { z: 12, x: 1, y: 1 }).ok(), Some(Outcome::ZoomMissing));
         assert_eq!(source.tile(Tile { z: 17, x: 1, y: 1 }).ok(), Some(Outcome::ZoomMissing));
         assert_eq!(host.asked.lock().expect("the log").len(), 1);
-        // 204 is a tile with no models.
+        // 204 is a tile with nothing in it.
         host.set(None);
         assert_eq!(source.tile(Tile { z: 15, x: 1, y: 1 }).ok(), Some(Outcome::Missing));
         let _ = std::fs::remove_dir_all(&cache);

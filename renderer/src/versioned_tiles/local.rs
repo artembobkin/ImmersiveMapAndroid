@@ -112,7 +112,7 @@ mod tests {
                 Ok(crate::versioned_tiles::source::Outcome::Tile(b"source".to_vec()))
             }
         }
-        let kind = crate::model_tiles::KIND;
+        let kind = crate::road_tiles::KIND;
         let tiles = LocalTiles::default();
         tiles.set([(tile(1), b"local".to_vec()), (tile(2), Vec::new())]);
         let tag = tiles.tile(tile(1)).expect("given").tag;

@@ -133,14 +133,13 @@ pub fn standing_ceiling(render_map_size: f64) -> f64 {
     render_map_size * 2000.0 / 40_075_016.686
 }
 
-/// Whether a box may show: false only when its eight corners lie past one
-/// plane of the clip volume. `m` is column-major.
-fn box_in_view(m: &[f64; 16], x0: f64, y0: f64, side: f64, [floor, ceiling]: [f64; 2]) -> bool {
+/// Whether the box from `minimum` to `maximum` may show: false only when its
+/// eight corners lie past one plane of the clip volume. The depth is not
+/// tested. `m` is column-major.
+pub fn box_may_show(m: &[f64; 16], minimum: [f64; 3], maximum: [f64; 3]) -> bool {
     let (mut left, mut right, mut below, mut above, mut behind) = (0, 0, 0, 0, 0);
     for corner in 0..8 {
-        let x = x0 + f64::from(corner & 1) * side;
-        let y = y0 + f64::from((corner >> 1) & 1) * side;
-        let z = if corner >> 2 == 0 { floor } else { ceiling };
+        let [x, y, z] = [0, 1, 2].map(|axis| if (corner >> axis) & 1 == 0 { minimum[axis] } else { maximum[axis] });
         let cx = m[0] * x + m[4] * y + m[8] * z + m[12];
         let cy = m[1] * x + m[5] * y + m[9] * z + m[13];
         let cw = m[3] * x + m[7] * y + m[11] * z + m[15];
@@ -166,9 +165,10 @@ pub fn visible_quarters(projection_view: &[f64; 16], origin_x: f64, origin_y: f6
 /// `visible_quarters` with a margin on the ground around each square: the
 /// crowns and the shadows that hang over a quarter's edges.
 #[allow(clippy::too_many_arguments)]
-pub fn visible_quarters_within(projection_view: &[f64; 16], origin_x: f64, origin_y: f64, size: f64, heights: [f64; 2], mask: u8, by_quarters: bool, margin: f64) -> u8 {
+pub fn visible_quarters_within(projection_view: &[f64; 16], origin_x: f64, origin_y: f64, size: f64, [floor, ceiling]: [f64; 2], mask: u8, by_quarters: bool, margin: f64) -> u8 {
+    let may_show = |x: f64, y: f64, side: f64| box_may_show(projection_view, [x - margin, y - margin, floor], [x + side + margin, y + side + margin, ceiling]);
     if !by_quarters {
-        return if box_in_view(projection_view, origin_x - margin, origin_y - margin, size + 2.0 * margin, heights) { mask } else { 0 };
+        return if may_show(origin_x, origin_y, size) { mask } else { 0 };
     }
     let half = size / 2.0;
     let mut visible = 0;
@@ -178,7 +178,7 @@ pub fn visible_quarters_within(projection_view: &[f64; 16], origin_x: f64, origi
         }
         let x = origin_x + (quarter & 1) as f64 * half;
         let y = origin_y + if quarter >> 1 == 0 { half } else { 0.0 };
-        if box_in_view(projection_view, x - margin, y - margin, half + 2.0 * margin, heights) {
+        if may_show(x, y, half) {
             visible |= 1 << quarter;
         }
     }

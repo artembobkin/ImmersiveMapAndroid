@@ -234,7 +234,7 @@ pub struct TreeSettings {
     pub infill_growth_zooms: f64,
 }
 
-/// The evening and the night of the models of a model archive (the Swift
+/// The evening and the night of the models of the map's buildings (the Swift
 /// `ModelLightingSettings`): their walls darken evenly with `darkness`, and
 /// the lights in their windows and signs switch on and off at thresholds of
 /// it. Only those models: the extruded buildings, the ground, the roads and
@@ -317,7 +317,7 @@ pub struct SceneSettings {
     pub trees: TreeSettings,
     /// The daylight on the plain buildings of the flat map.
     pub city_lighting: CityLightingSettings,
-    /// How the models of a model archive look in the evening and at night.
+    /// How the models of the map's buildings look in the evening and at night.
     pub model_lighting: ModelLightingSettings,
     pub light: SceneLightSettings,
     /// The shadows the light casts on the flat map.

@@ -9,9 +9,8 @@
 //! shadows the buildings and the models draw under. The roads draw on the
 //! flat map only.
 //!
-//! Which tiles those are follows the map's rings as the model tiles do, and
-//! which draw while some are on their way is the same planner's answer
-//! (`model_tiles::planner`): a tile on its way is drawn as the loaded tile
+//! Which tiles those are follows the map's rings, and which draw while some
+//! are on their way is `planner`'s answer: a tile on its way is drawn as the loaded tile
 //! of another zoom over its ground, or not at all.
 //!
 //! The tiles a frame draws are named for the map's own flat roads
@@ -32,6 +31,8 @@
 //! The format, the layout for the GPU and the shader are the core's
 //! (`road-tile`, `road-tile.wgsl`).
 
+mod planner;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
@@ -46,8 +47,9 @@ use map_frame::pyramid::Distance;
 use map_geo::matrix::{self, Mat4};
 use road_tile::RoadTile;
 
+use planner::TileState;
+
 use crate::frame::{FrameContext, RenderSubsystem};
-use crate::model_tiles::planner::{self, Tile, TileState};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::scene_models::math::Volume;
 use crate::settings::RoadArchiveSettings;
@@ -57,14 +59,14 @@ use crate::tiles::pipelines::{globe_shader, stencil};
 use crate::tiles::subsystem::{SharedCasters, SharedGroup};
 use crate::versioned_tiles::source::{Location, TileBytes, VersionedTileSource};
 use crate::versioned_tiles::store::{Fetched, Loaded, VersionedTileStore};
-use crate::versioned_tiles::{Kind, tile_over};
+use crate::versioned_tiles::{self, Kind, Tile, tile_over};
 use crate::vulkan::passes::{FramePass, Subpass};
 use crate::vulkan::pipeline::{Color, Cull, VertexBuffer};
 use crate::vulkan::shader::Shader;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Pass, Pipeline, PipelineDescription, Resource, VulkanError};
 
 /// The zooms there are road tiles of, a pyramid over the same ground as the
-/// model tiles', lighter in the coarser ones (the core's `COARSEST_ZOOM` and
+/// building tiles', lighter in the coarser ones (the core's `COARSEST_ZOOM` and
 /// `DEEPEST_ZOOM`). A camera closer than the deepest zoom sees the deepest
 /// zoom's tiles, and one farther than the coarsest sees the map's own flat
 /// roads.
@@ -75,8 +77,8 @@ pub const ZOOMS: RangeInclusive<i32> = road_tile::tile::COARSEST_ZOOM as i32..=r
 /// draw under it.
 pub const EVERY_ROAD_ZOOM: i32 = road_tile::tile::EVERY_ROAD_ZOOM as i32;
 
-/// The road tiles as they are loaded. An archive of them is read as one of model tiles is.
-pub const KIND: Kind = Kind { name: "road tiles", folder: "immersivemap-road-tiles", layout: "v1", extension: "imrd", zooms: &[14, 15, 16], archive: Archive::of_model_tiles, loads: 4 };
+/// The road tiles as they are loaded.
+pub const KIND: Kind = Kind { name: "road tiles", folder: "immersivemap-road-tiles", layout: "v1", extension: "imrd", zooms: &[14, 15, 16], archive: Archive::of_road_tiles, loads: 4 };
 
 /// What to check when the source does not answer.
 const SOURCE_HINT: &str = "Check that roadArchive names the addresses or a PMTiles archive of road tiles.";
@@ -650,7 +652,7 @@ impl RoadTilesSubsystem {
             coverage_version: view.content.coverage_version,
             base_zoom: view.target_zoom,
             center: (center_x, center_y),
-            reach: planner::reach_of(&ZOOMS, &view.content.bands),
+            reach: versioned_tiles::reach(&ZOOMS, &view.content.bands),
             distance: [eye_x, eye_y, eye_z, pan_x, pan_y, distance.flat.render_map_size, context.planning_zoom, distance.zoom_drop].map(f64::to_bits),
         };
         if self.wanted_of != Some(wanted_of) {
@@ -659,7 +661,7 @@ impl RoadTilesSubsystem {
             // Below the roads' zoom nothing is loaded ahead.
             if draws {
                 let targets: Vec<Slot> = view.content.targets.iter().map(|target| Slot { tile: Tile { z: target.tile.z, x: target.tile.x, y: target.tile.y }, wrap: target.tile.wrap }).collect();
-                self.wanted = planner::wanted_tiles_of(&ZOOMS, &targets, wanted_of.base_zoom, context.planning_zoom, wanted_of.center, wanted_of.reach, &distance, &last);
+                self.wanted = planner::wanted_tiles(&targets, wanted_of.base_zoom, context.planning_zoom, wanted_of.center, wanted_of.reach, &distance, &last);
             }
             self.wanted_tiles.clear();
             for wanted in &self.wanted {
@@ -677,7 +679,7 @@ impl RoadTilesSubsystem {
             self.states.clear();
             self.states.extend(self.wanted_tiles.iter().map(|tile| (*tile, if ready.contains_key(tile) { TileState::Ready } else if pending.contains(tile) { TileState::Pending } else { TileState::Absent })));
             let states = &self.states;
-            planned = planner::plan_of(&ZOOMS, &self.wanted, |tile| states.get(&tile).copied().unwrap_or(TileState::Absent), |tile| store.is_resident(tile), &self.shown);
+            planned = planner::plan(&self.wanted, |tile| states.get(&tile).copied().unwrap_or(TileState::Absent), |tile| store.is_resident(tile), &self.shown);
         }
         self.shown.clear();
         self.shown.extend(&planned);

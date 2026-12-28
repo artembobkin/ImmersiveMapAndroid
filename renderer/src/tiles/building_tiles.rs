@@ -8,12 +8,19 @@
 //! stretched under a closer camera. With no source the map draws no
 //! buildings there: nothing of the map's own tiles takes their place.
 //!
+//! A tile carries the models of its place too (`model_tile::building_tile`):
+//! one tile, one request and one store for both, so a building and the model
+//! that stands in for it come and go together. A tile of models alone is
+//! placed as any other. The models are decoded in the same load, whether the
+//! map draws them or not, and `model_tiles` draws them.
+//!
 //! The core reads a tile's bytes into an arena, metadata and roofs
-//! (`tile_parse::buildings::tile_parser`) on the store's threads, and this
-//! uploads them. Each frame it names the tiles the map's rings show
-//! (`map_frame::pyramid`), coarser far from the eye, takes the ones that
-//! are in and what stands in for the rest (`map_frame::buildings::coverage`),
-//! so tiles of two zooms change places with no frame between them.
+//! (`tile_parse::buildings::tile_parser`) and into the models' mesh
+//! (`CompactTile`) on the store's threads, and this uploads them. Each frame
+//! it names the tiles the map's rings show (`map_frame::pyramid`), coarser
+//! far from the eye, takes the ones that are in and what stands in for the rest (`map_frame::buildings::coverage`),
+//! so tiles of two zooms change places with no frame between them. Where the
+//! models draw it asks for the tiles next to those as well.
 //!
 //! The disk keeps a tile's bytes as its source sent them
 //! (`versioned_tiles::source`), and a tile is parsed as it loads: another
@@ -21,7 +28,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -29,8 +36,11 @@ use ash::vk;
 use map_frame::buildings::coverage::{self, BuildingPlacement, TileState};
 use map_frame::planner::Slot;
 use map_frame::pyramid::{self, Distance};
+use map_frame::view::View;
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use map_style::style::{AnyMapStyle, MapStyleRuntime, TilePolygonStyle};
+use model_tile::CompactTile;
+use model_tile::building_tile::models_of;
 use tile_parse::buildings::packing::ModelRanges;
 use tile_parse::buildings::roofs::BuildingRoofs;
 use tile_parse::buildings::tile_parser::{BuildingTileParser, PreparedBuildingTile};
@@ -38,11 +48,12 @@ use tile_parse::buildings::{COARSEST_ZOOM, DEEPEST_ZOOM};
 
 use super::archive::Archive;
 use super::buildings::{EXTRUDED_VERTEX_STRIDE, QUARTER_COUNT};
+use crate::model_tiles::ModelTileMesh;
 use crate::settings::BuildingTilesSettings;
 use crate::versioned_tiles::source::{TileBytes, VersionedTileSource};
 use crate::versioned_tiles::local::LocalTiles;
 use crate::versioned_tiles::store::{Loaded, Refreshed, VersionedTileStore};
-use crate::versioned_tiles::{Kind, Tile};
+use crate::versioned_tiles::{self, Kind, Tile};
 use crate::vulkan::{Buffer, Device, Group, GroupLayout, Resource};
 
 /// The building tiles as they are loaded.
@@ -51,7 +62,18 @@ pub const KIND: Kind = Kind { name: "building tiles", folder: "immersivemap-buil
 /// What to check when the source does not answer.
 const SOURCE_HINT: &str = "Check that buildingTiles names the addresses or a PMTiles archive of building tiles.";
 
-/// A building tile on the GPU.
+/// What a building tile holds on the GPU. One of the two is there: a tile
+/// with neither is empty.
+pub struct BuildingTileContents {
+    pub buildings: Option<Arc<BuildingTile>>,
+    /// The models of the tile's place.
+    pub models: Option<Arc<ModelTileMesh>>,
+}
+
+/// A building tile a frame draws, and where.
+pub type PlacedBuildings = (BuildingPlacement, Arc<BuildingTileContents>);
+
+/// The buildings of a building tile on the GPU.
 pub struct BuildingTile {
     pub tile: Tile,
     /// One for each tile made: the same tile loaded again has another.
@@ -85,7 +107,30 @@ impl BuildingTile {
     }
 }
 
-/// What puts a parsed tile on the GPU, from any thread.
+/// What a building tile's bytes hold, before the GPU has any of it.
+struct ReadTile {
+    buildings: Option<PreparedBuildingTile>,
+    models: Option<CompactTile>,
+}
+
+/// Reads a tile's bytes, its buildings and its models. Why they cannot be
+/// read is the error: broken bytes, models of another version of the format,
+/// or models that say they are another tile's.
+fn read(parser: &BuildingTileParser, tile: Tile, data: &[u8]) -> Result<ReadTile, String> {
+    let buildings = parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, data).map_err(|error| error.to_string())?;
+    let models = models_of(data).and_then(|models| models.map(CompactTile::decode).transpose()).map_err(|error| error.to_string())?;
+    if let Some(models) = &models {
+        if [models.zoom, models.x, models.y].map(i64::from) != [tile.z, tile.x, tile.y].map(i64::from) {
+            return Err(format!("its models say they are of {}/{}/{}", models.zoom, models.x, models.y));
+        }
+        if models.vertices.is_empty() || models.indices.is_empty() {
+            return Err("its models have no geometry".to_owned());
+        }
+    }
+    Ok(ReadTile { buildings, models })
+}
+
+/// What puts a tile that was read on the GPU, from any thread.
 #[derive(Clone)]
 pub struct BuildingTileMaker {
     pub device: Arc<Device>,
@@ -127,21 +172,24 @@ impl BuildingTileMaker {
     }
 
     /// The tile of its bytes, as a thread of the store makes it.
-    fn load(&self, parser: &BuildingTileParser, bytes: &dyn TileBytes, tile: Tile, data: &[u8]) -> Loaded<BuildingTile> {
-        let prepared = match parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, data) {
-            Ok(Some(prepared)) => prepared,
-            Ok(None) => return Loaded::Empty,
+    fn load(&self, parser: &BuildingTileParser, bytes: &dyn TileBytes, tile: Tile, data: &[u8]) -> Loaded<BuildingTileContents> {
+        let ReadTile { buildings, models } = match read(parser, tile, data) {
+            Ok(ReadTile { buildings: None, models: None }) => return Loaded::Empty,
+            Ok(read) => read,
             Err(error) => {
                 // The bytes may be a kept file cut short: without it the source is read again.
                 bytes.discard(tile);
-                log::warn!("building tile {}/{}/{} cannot be read ({error}). Its buildings are not drawn.", tile.z, tile.x, tile.y);
+                log::warn!("building tile {}/{}/{} cannot be read ({error}). Its buildings and its models are not drawn.", tile.z, tile.x, tile.y);
                 return Loaded::Unreadable;
             }
         };
-        match self.make(tile, prepared) {
-            Ok(made) => {
-                let cost = made.buffer.size();
-                Loaded::Mesh { mesh: made, cost }
+        let buildings = buildings.map(|prepared| self.make(tile, prepared)).transpose();
+        let models = models.map(|models| ModelTileMesh::new(&self.device, tile, models)).transpose().map_err(|error| error.to_string());
+        match buildings.and_then(|buildings| Ok((buildings, models?))) {
+            Ok((buildings, models)) => {
+                // The memory budget holds both.
+                let cost = buildings.as_ref().map_or(0, |buildings| buildings.buffer.size()) + models.as_ref().map_or(0, ModelTileMesh::cost);
+                Loaded::Mesh { mesh: BuildingTileContents { buildings: buildings.map(Arc::new), models: models.map(Arc::new) }, cost }
             }
             Err(why) => {
                 log::warn!("building tile {}/{}/{} was not put on the GPU: {why}", tile.z, tile.x, tile.y);
@@ -154,7 +202,7 @@ impl BuildingTileMaker {
 /// What the building tiles did in the last frame.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BuildingTileStats {
-    /// The tiles that draw, a world copy each.
+    /// The tiles whose buildings draw, a world copy each.
     pub drawn: usize,
     /// The wanted tiles on their way.
     pub pending: usize,
@@ -169,14 +217,15 @@ pub struct BuildingTiles {
     clears_disk: bool,
     settings: BuildingTilesSettings,
     /// Kept while the settings name it, whatever the style: a tile asked once in a session is not asked again.
-    source: Option<Arc<VersionedTileSource>>,
+    /// Other headers alone put another in its place.
+    source: Option<Arc<RwLock<Arc<VersionedTileSource>>>>,
     /// `None` without a source.
-    store: Option<VersionedTileStore<BuildingTile>>,
+    store: Option<VersionedTileStore<BuildingTileContents>>,
     /// The building tiles the app gave the map (`MapEngine::set_local_tiles`).
     local: LocalTiles,
     /// The squares the last frame drew, for what stands in for a tile on its way.
     shown: HashSet<Slot>,
-    /// The squares the last frame wanted (`pyramid::squares`).
+    /// The squares over the ground in view the last frame wanted (`pyramid::squares`).
     wanted: Vec<Slot>,
     stats: BuildingTileStats,
 }
@@ -192,15 +241,35 @@ impl BuildingTiles {
         tiles
     }
 
-    /// Takes new settings. Another source, other headers or another disk
-    /// quota is another store, whose tiles come in over the ones drawn. No
-    /// source takes the buildings off the map.
+    /// Takes new settings. Another source or another disk quota is another
+    /// store, whose tiles come in over the ones drawn. Other headers alone
+    /// ask the same source again, as `refresh` does. No source takes the
+    /// buildings off the map, and the models with them.
     pub fn set_settings(&mut self, settings: &BuildingTilesSettings) {
         let held = std::mem::replace(&mut self.settings, settings.clone());
-        if (&held.source, &held.request_headers, held.disk_cache_size_in_bytes) != (&settings.source, &settings.request_headers, settings.disk_cache_size_in_bytes) {
+        if (&held.source, held.disk_cache_size_in_bytes) != (&settings.source, settings.disk_cache_size_in_bytes) {
             self.remake_source();
-        } else if let Some(store) = &mut self.store {
+        } else if let (Some(source), Some(store)) = (&self.source, &mut self.store) {
             store.set_cost_limit(settings.memory_budget_in_bytes);
+            if held.request_headers != settings.request_headers {
+                let headed = settings.source.as_ref().map(|location| Arc::new(VersionedTileSource::new(KIND, location, &settings.request_headers, self.cache_dir.as_deref(), settings.disk_cache_size_in_bytes, false)));
+                if let Some(headed) = headed {
+                    *source.write().expect("the tiles' source") = headed;
+                    store.refresh();
+                }
+            }
+        }
+    }
+
+    /// Reads the tiles again, for a source whose tiles may have changed.
+    /// The ones in view draw as they are until their new contents are on
+    /// the GPU, and give way to them between two frames. Each is asked for
+    /// by its ETag. One the source has no more goes, and the tiles out of
+    /// view are let go of. `refreshed` says when it is done.
+    pub fn refresh(&mut self) {
+        if let (Some(source), Some(store)) = (&self.source, &mut self.store) {
+            source.read().expect("the tiles' source").refresh();
+            store.refresh();
         }
     }
 
@@ -231,7 +300,7 @@ impl BuildingTiles {
 
     fn remake_source(&mut self) {
         let settings = &self.settings;
-        self.source = settings.source.as_ref().map(|location| Arc::new(VersionedTileSource::new(KIND, location, &settings.request_headers, self.cache_dir.as_deref(), settings.disk_cache_size_in_bytes, self.clears_disk)));
+        self.source = settings.source.as_ref().map(|location| Arc::new(RwLock::new(Arc::new(VersionedTileSource::new(KIND, location, &settings.request_headers, self.cache_dir.as_deref(), settings.disk_cache_size_in_bytes, self.clears_disk)))));
         self.remake_store();
     }
 
@@ -242,8 +311,9 @@ impl BuildingTiles {
             return;
         };
         let (maker, parser, fetched, read, local) = (self.maker.clone(), self.parser.clone(), source.clone(), source.clone(), self.local.clone());
-        let fetcher = Arc::new(move |tile, held: Option<&_>| local.fetch(fetched.as_ref(), tile, held, KIND, SOURCE_HINT));
-        let store = VersionedTileStore::new(KIND, fetcher, Box::new(move |tile, data| maker.load(&parser, read.as_ref(), tile, data)), self.settings.memory_budget_in_bytes);
+        let of = |source: &RwLock<Arc<VersionedTileSource>>| source.read().expect("the tiles' source").clone();
+        let fetcher = Arc::new(move |tile, held: Option<&_>| local.fetch(of(&fetched).as_ref(), tile, held, KIND, SOURCE_HINT));
+        let store = VersionedTileStore::new(KIND, fetcher, Box::new(move |tile, data| maker.load(&parser, of(&read).as_ref(), tile, data)), self.settings.memory_budget_in_bytes);
         self.store = Some(match previous {
             Some(previous) => store.following(previous),
             None => store,
@@ -251,19 +321,27 @@ impl BuildingTiles {
     }
 
     /// The frame's building tiles over the map's `targets`, nearest first:
-    /// asks for the ones in view and places what is in. `base_zoom` is the
-    /// zoom of the frame's finest targets, which the map stretches under a
-    /// closer camera, and `distance` how the tiles get coarser far from the
-    /// eye. None off the flat map.
-    pub fn place(&mut self, targets: &[Slot], base_zoom: i32, camera_zoom: f64, distance: &Distance, on_flat_map: bool) -> Vec<(BuildingPlacement, Arc<BuildingTile>)> {
+    /// asks for the ones in view and places what is in. Where the map draws
+    /// the models it wants the tiles next to those too: a model reaches over
+    /// its tile's edge, and its shadow further still. `view` is the frame's, whose
+    /// finest targets the map stretches under a closer camera, and `distance`
+    /// how the tiles get coarser far from the eye. None off the flat map.
+    pub fn place(&mut self, targets: &[Slot], view: &View, camera_zoom: f64, distance: &Distance, on_flat_map: bool, draws_models: bool) -> Vec<PlacedBuildings> {
         self.stats = BuildingTileStats::default();
         let Some(store) = &mut self.store else { return Vec::new() };
         let now = Instant::now();
         store.take_landed(now);
-        self.wanted = if on_flat_map { pyramid::squares(targets, base_zoom, camera_zoom, &(COARSEST_ZOOM..=DEEPEST_ZOOM), distance, &self.wanted) } else { Vec::new() };
-        let (placed, pending) = place(store, &mut self.shown, &self.wanted, now);
+        let zooms = COARSEST_ZOOM..=DEEPEST_ZOOM;
+        self.wanted = if on_flat_map { pyramid::squares(targets, view.target_zoom, camera_zoom, &zooms, distance, &self.wanted) } else { Vec::new() };
+        let mut wanted = self.wanted.clone();
+        if draws_models {
+            // They end with the last ring that has building tiles.
+            let [center_x, center_y] = view.center_in_tiles.map(|place| place.floor() as i32);
+            wanted.extend(pyramid::neighbours(&self.wanted, view.target_zoom, (center_x, center_y), versioned_tiles::reach(&zooms, &view.content.bands)));
+        }
+        let (placed, pending) = place(store, &mut self.shown, &wanted, now);
         store.evict();
-        self.stats = BuildingTileStats { drawn: placed.len(), pending };
+        self.stats = BuildingTileStats { drawn: placed.iter().filter(|(_, tile)| tile.buildings.is_some()).count(), pending };
         placed
     }
 
@@ -327,6 +405,7 @@ fn place<M: Send + Sync + 'static>(store: &mut VersionedTileStore<M>, shown: &mu
 
 #[cfg(test)]
 mod tests {
+    use model_tile::building_tile::with_models;
     use tile_parse::tile::quarters;
 
     use super::*;
@@ -356,6 +435,61 @@ mod tests {
 
     fn drawn(placed: &[(BuildingPlacement, Arc<i32>)]) -> Vec<(Slot, u8)> {
         placed.iter().map(|(placement, _)| (placement.place_in, placement.quarters)).collect()
+    }
+
+    const HELD: Tile = Tile { z: 14, x: 9904, y: 5120 };
+
+    /// A building tile of one block ten metres tall.
+    fn one_building() -> Vec<u8> {
+        fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
+            [&[number << 3 | 2, bytes.len() as u8], bytes].concat()
+        }
+        // The square from (500, 500), 800 units a side: the move, three lines, the close.
+        let geometry = field(4, &[9, 0xE8, 0x07, 0xE8, 0x07, 26, 0xC0, 0x0C, 0, 0, 0xC0, 0x0C, 0xBF, 0x0C, 0, 15]);
+        let feature = [vec![1 << 3, 1], field(2, &[0, 0, 1, 1]), vec![3 << 3, 3], geometry].concat();
+        let (kind, height) = (field(1, b"building"), [5 << 3, 10]);
+        let layer = [field(1, b"buildings"), field(2, &feature), field(3, b"kind"), field(3, b"height"), field(4, &kind), field(4, &height), vec![5 << 3, 0x80, 0x20, 15 << 3, 2]].concat();
+        field(3, &layer)
+    }
+
+    /// A model tile of `tile` holding one triangle.
+    fn one_model(tile: Tile) -> Vec<u8> {
+        use model_tile::{CompactModel, CompactVertex};
+        let vertex = |x: f32, y: f32, z: f32| CompactVertex { position: [x, y, z], normal: [0.0, -1.0, 0.0], colour: 0, shade: 255, light: CompactTile::UNLIT, wall: [0; 2], window: 0, glass: [0; 3] };
+        let model = CompactModel { id: "way/1".to_owned(), latitude: 55.8, longitude: 37.62, altitude_meters: 0.0, replaced_buildings: Vec::new(), colours: vec![[200, 60, 50]], vertices: vec![vertex(10.0, 10.0, 0.0), vertex(20.0, 10.0, 0.0), vertex(20.0, 10.0, 30.0)], indices: vec![0, 1, 2], shadow: None };
+        let piece = model.piece().expect("a model's piece");
+        model_tile::compact::assemble(tile.z as u32, tile.x as u32, tile.y as u32, [piece.as_slice()])
+    }
+
+    /// What a tile's bytes read as: whether it has buildings, and the ids of its models.
+    fn read_as(data: &[u8]) -> Result<(bool, Vec<String>), String> {
+        let read = read(&parser(&crate::settings::MapSettings::day("en").style), HELD, data)?;
+        Ok((read.buildings.is_some(), read.models.map_or_else(Vec::new, |models| models.models.into_iter().map(|model| model.id).collect())))
+    }
+
+    #[test]
+    fn a_tile_is_read_with_its_models_or_without_or_as_models_alone() {
+        let (buildings, models) = (one_building(), one_model(HELD));
+        let with = |buildings: &[u8], models: &[u8]| with_models(buildings, models).expect("a tile");
+        assert_eq!(read_as(&buildings), Ok((true, Vec::new())));
+        assert_eq!(read_as(&with(&buildings, &models)), Ok((true, vec!["way/1".to_owned()])));
+        assert_eq!(read_as(&with(&[], &models)), Ok((false, vec!["way/1".to_owned()])), "a tile of models alone is a tile");
+        assert_eq!(read_as(&[]), Ok((false, Vec::new())), "a tile of neither is empty");
+    }
+
+    /// The buildings of a tile whose models cannot be read are not drawn either: the tile is one.
+    #[test]
+    fn a_tile_whose_models_cannot_be_read_is_unreadable() {
+        let tile = |models: &[u8]| read_as(&with_models(&one_building(), models).expect("a tile"));
+        for other in [Tile { x: HELD.x + 1, ..HELD }, Tile { y: HELD.y + 1, ..HELD }, Tile { z: 15, ..HELD }] {
+            assert!(tile(&one_model(other)).is_err(), "models of {other:?}");
+        }
+        let models = one_model(HELD);
+        assert!(tile(&models[..models.len() - 1]).is_err(), "cut short");
+        // The version follows the four bytes a model tile starts with.
+        let mut older = models;
+        older[4..8].copy_from_slice(&6u32.to_le_bytes());
+        assert!(tile(&older).is_err(), "models of version 6");
     }
 
     #[test]

@@ -218,22 +218,20 @@ pub struct TileLoadingSettings {
 }
 
 /// The 3D models drawn over the map in place of some of its buildings,
-/// and how they are loaded and drawn: the style file's `modelArchive`.
-/// The models are streamed as tiles of the zooms 13 to 16, lighter in the
-/// coarser ones (`model_tiles`).
+/// whether they draw and how: the style file's `modelArchive`. The models
+/// come in the building tiles (`BuildingTilesSettings`), lighter in the
+/// coarser ones, so a source here says only that the models draw: no store
+/// reads its address, its headers, its memory budget or its disk quota.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelArchiveSettings {
-    /// Where the tiles are: a PMTiles archive (`archiveURL`), or a tile by
-    /// its address (`tileURLTemplate`) where no archive is named. `None` is
-    /// a map without models.
+    /// Turns the models on (`archiveURL`, `tileURLTemplate`): `None` is a map
+    /// that draws the buildings' boxes in their place. The address is not read.
     pub source: Option<Location>,
-    /// What every request carries, for a tile by address or for the archive (`requestHeaders`).
+    /// Not read (`requestHeaders`).
     pub request_headers: Vec<(String, String)>,
-    /// The GPU memory the loaded tiles may hold (`memoryBudgetInBytes`).
-    /// The tiles in view stay whatever they cost, and the ones left behind
-    /// stay until the total passes this, the longest unused going first.
+    /// Not read (`memoryBudgetInBytes`).
     pub memory_budget_in_bytes: u64,
-    /// The bytes of model tiles kept on disk (`diskCacheSizeInBytes`), zero for none.
+    /// Not read (`diskCacheSizeInBytes`).
     pub disk_cache_size_in_bytes: u64,
     /// How much nearer in depth than it stands a model is drawn, a share
     /// of its distance from the eye, by the camera's zoom (`depthBias`):
@@ -243,9 +241,11 @@ pub struct ModelArchiveSettings {
     pub depth_bias: ZoomCurve,
     /// The zoom the models are drawn from (`minimumZoom`).
     pub minimum_zoom: f64,
-    /// How many zooms coarser the models' tiles are for each doubling of
-    /// their distance from the eye (`distanceZoomDrop`). 0 leaves the zooms
-    /// of the map's rings.
+    /// How many zooms coarser the models wanted are for each doubling of
+    /// their distance from the eye (`distanceZoomDrop`): past the distance
+    /// that wants them coarser than any there are, the buildings stand as
+    /// plain boxes. The zooms of the tiles themselves are the buildings'
+    /// (`ExtrusionSettings::buildings_distance_zoom_drop`).
     pub distance_zoom_drop: f64,
 }
 
@@ -402,16 +402,19 @@ impl From<RoadArchiveRepr> for RoadArchiveSettings {
 
 /// The map's buildings from zoom 13 on and how their tiles are kept: the
 /// settings file's `buildingTiles`. The buildings come in tiles of their
-/// own, at zooms 13 to 16 (`tiles::building_tiles`).
+/// own, at zooms 13 to 16, with the 3D models of the tile's place in the
+/// same tile (`tiles::building_tiles`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildingTilesSettings {
     /// Where the tiles are: a PMTiles archive (`archiveURL`), or a tile by
     /// its address (`tileURLTemplate`) where no archive is named. `None`
-    /// draws no buildings from zoom 13 on.
+    /// draws no buildings from zoom 13 on, and no models.
     pub source: Option<Location>,
     /// The headers sent with each request.
     pub request_headers: Vec<(String, String)>,
-    /// The memory the tiles left behind may keep.
+    /// The GPU memory the loaded tiles may hold, their buildings and their
+    /// models. The tiles in view stay whatever they cost, and the ones left
+    /// behind stay until the total passes this, the longest unused going first.
     pub memory_budget_in_bytes: u64,
     /// The disk the tiles read may take.
     pub disk_cache_size_in_bytes: u64,
@@ -1859,7 +1862,7 @@ mod tests {
     fn the_shipped_files_draw_the_hosted_buildings() {
         for settings in [MapSettings::day("en"), MapSettings::night("en")] {
             let buildings = settings.building_tiles;
-            assert_eq!(buildings.source, Some(Location::Addresses("https://tiles.immersivemap.dev/buildings/1/{z}/{x}/{y}.mvt".to_owned())));
+            assert_eq!(buildings.source, Some(Location::Addresses("https://tiles.immersivemap.dev/buildings/2/{z}/{x}/{y}.mvt".to_owned())));
             assert_eq!((buildings.memory_budget_in_bytes, buildings.disk_cache_size_in_bytes), (64 << 20, 128 << 20));
             assert!(buildings.request_headers.is_empty());
             assert_eq!((settings.scene.extrusion.buildings_minimum_zoom, settings.scene.extrusion.buildings_distance_zoom_drop), (13.0, 1.0));

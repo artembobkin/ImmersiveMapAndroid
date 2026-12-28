@@ -1,70 +1,47 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
-//! Which model tiles a frame asks for and which it draws (the Swift
-//! engine's `ModelTilePlanner` and `ModelTileRenderSubsystem.wantedTiles`).
+//! Which road tiles a frame asks for and which it draws (the Swift
+//! engine's `ModelTilePlanner`).
 //!
 //! The wanted tiles are of the zooms the map's rings and the distance from
 //! the eye give their ground (`map_frame::pyramid`), and a wanted tile that is loaded draws itself.
-//! Until it is, the ground keeps the models it had: a loaded coarser tile
+//! Until it is, the ground keeps the roads it had: a loaded coarser tile
 //! stands in for the tiles in it, or the loaded finer ones for the tile they
 //! lie in, and the swap is one frame. Nothing is loaded for a stand-in, and
 //! none stands in for a tile the source does not have: ground with no tile
-//! of its own zoom has no models.
+//! of its own zoom has no roads.
 //!
 //! No ground is drawn twice because the tiles are a pyramid: a tile holds
-//! the models of the tiles under it and no others. So a coarser tile standing
+//! the roads of the tiles under it and no others. So a coarser tile standing
 //! in for one wanted tile stands in for every wanted tile under it, the
 //! loaded ones among them, until all of them are in.
 
 use std::collections::{HashMap, HashSet};
-use std::ops::RangeInclusive;
 
 use map_frame::planner::Slot;
 use map_frame::pyramid::{self, Distance};
-use map_visibility::rules::FlatRingBand;
 
-pub use crate::versioned_tiles::Tile;
-use crate::versioned_tiles::{children, tile_over};
+use super::ZOOMS;
+use crate::versioned_tiles::{Tile, children, tile_over};
 
-/// The zooms there are model tiles of. A closer camera sees the
-/// deepest zoom's tiles.
-pub const ZOOMS: RangeInclusive<i32> = 13..=16;
-
-/// How many zooms past the coarsest model tiles the distance may want
-/// before the models give way to the buildings' boxes: the coarsest models
-/// still draw where they are up to twice too fine for the screen.
+/// How many zooms past the coarsest road tiles the distance may want before
+/// the meshes give way to the map's own flat roads: the coarsest tiles still
+/// draw where they are up to twice too fine for the screen.
 const ZOOMS_PAST_COARSEST_DRAWN: f64 = 1.0;
 
-/// How far round the tile the camera looks at the models stand, in tiles of
-/// the frame's finest zoom: to the end of the last ring that has model
-/// tiles. `None` where no ring has any.
-pub fn reach(bands: &[FlatRingBand]) -> Option<i32> {
-    reach_of(&ZOOMS, bands)
-}
-
-/// `reach` for a layer whose tiles are of `zooms`.
-pub fn reach_of(zooms: &RangeInclusive<i32>, bands: &[FlatRingBand]) -> Option<i32> {
-    bands.iter().rev().find(|band| band.zoom >= *zooms.start()).map(|band| band.distance as i32)
-}
-
-/// The model tiles a frame wants: the ones over the ground in view, in the
+/// The road tiles a frame wants: the ones over the ground in view, in the
 /// coverage's own order (finest first, which is nearest first), and after
-/// them the ones next to those, since a model reaches over its tile's edge
-/// and its shadow further still. `base_zoom` is the zoom of the frame's
-/// finest targets, `center` the tile of it the camera looks at, and the
-/// neighbours end at `reach`. Far from the eye the tiles are coarser than
-/// the rings' (`distance`), and `last` are the tiles the last frame wanted.
-/// Past the distance that wants models coarser than any there are, none is
-/// wanted, and the buildings stand there as plain boxes.
-pub fn wanted_tiles(targets: &[Slot], base_zoom: i32, camera_zoom: f64, center: (i32, i32), reach: Option<i32>, distance: &Distance, last: &[Slot]) -> Vec<Slot> {
-    wanted_tiles_of(&ZOOMS, targets, base_zoom, camera_zoom, center, reach, distance, last)
-}
-
-/// `wanted_tiles` for a layer whose tiles are of `zooms`, a pyramid over the same ground.
+/// them the ones next to those, since a road's shadow reaches over its
+/// tile's edge. `base_zoom` is the zoom of the frame's finest targets,
+/// `center` the tile of it the camera looks at, and the neighbours end at
+/// `reach` (`versioned_tiles::reach`). Far from the eye the tiles are
+/// coarser than the rings' (`distance`), and `last` are the tiles the last
+/// frame wanted. Past the distance that wants tiles coarser than any there
+/// are, none is wanted, and the map's flat roads draw there.
 #[allow(clippy::too_many_arguments)]
-pub fn wanted_tiles_of(zooms: &RangeInclusive<i32>, targets: &[Slot], base_zoom: i32, camera_zoom: f64, center: (i32, i32), reach: Option<i32>, distance: &Distance, last: &[Slot]) -> Vec<Slot> {
-    let mut wanted = pyramid::squares(targets, base_zoom, camera_zoom, zooms, distance, last);
+pub fn wanted_tiles(targets: &[Slot], base_zoom: i32, camera_zoom: f64, center: (i32, i32), reach: Option<i32>, distance: &Distance, last: &[Slot]) -> Vec<Slot> {
+    let mut wanted = pyramid::squares(targets, base_zoom, camera_zoom, &ZOOMS, distance, last);
     let neighbours = pyramid::neighbours(&wanted, base_zoom, center, reach);
     wanted.extend(neighbours);
     pyramid::without_past_coarsest(&wanted, ZOOMS_PAST_COARSEST_DRAWN, camera_zoom, distance, last)
@@ -159,13 +136,8 @@ impl<S: Fn(Tile) -> TileState, H: Fn(Tile) -> bool> Planner<'_, S, H> {
 /// another tile is on the GPU: nothing is loaded for a stand-in. `shown` is
 /// what the last frame drew.
 pub fn plan(wanted: &[Slot], state: impl Fn(Tile) -> TileState, is_loaded: impl Fn(Tile) -> bool, shown: &HashSet<Slot>) -> Vec<Slot> {
-    plan_of(&ZOOMS, wanted, state, is_loaded, shown)
-}
-
-/// `plan` for a layer whose tiles are of `zooms`.
-pub fn plan_of(zooms: &RangeInclusive<i32>, wanted: &[Slot], state: impl Fn(Tile) -> TileState, is_loaded: impl Fn(Tile) -> bool, shown: &HashSet<Slot>) -> Vec<Slot> {
-    let mut planner = Planner { wanted: wanted.iter().copied().collect(), state, is_loaded, shown, deepest: *zooms.end(), drawn: Vec::new() };
-    for (root, members) in groups(wanted, *zooms.start()) {
+    let mut planner = Planner { wanted: wanted.iter().copied().collect(), state, is_loaded, shown, deepest: *ZOOMS.end(), drawn: Vec::new() };
+    for (root, members) in groups(wanted, *ZOOMS.start()) {
         planner.draw(root, &members);
     }
     planner.drawn
@@ -198,18 +170,18 @@ mod tests {
         plan(&slots(wanted), state, |tile| loaded.contains(&tile), &slots(shown).into_iter().collect())
     }
 
-    /// The near ring's models in zoom 16, the far ring's in zoom 14, the ones
-    /// in view first, and none past the last ring with model tiles.
+    /// The near ring's roads in zoom 16, the far ring's in zoom 14, the ones
+    /// in view first, and none past the last ring with road tiles.
     #[test]
-    fn the_models_follow_the_rings() {
+    fn the_roads_follow_the_rings() {
         let near = middle()[0];
         let far = Tile { x: COARSE.x + 1, ..COARSE };
         let beyond = Tile { z: 11, x: 1240, y: 640 };
-        let band = |zoom, distance| FlatRingBand { zoom, distance, tile_count: 1, terrain_zoom: zoom };
-        let reach = reach(&[band(15, 1.0), band(14, 3.0), band(11, 13.0)]);
+        let band = |zoom, distance| map_visibility::rules::FlatRingBand { zoom, distance, tile_count: 1, terrain_zoom: zoom };
+        let reach = crate::versioned_tiles::reach(&ZOOMS, &[band(15, 1.0), band(14, 3.0), band(11, 13.0)]);
         assert_eq!(reach, Some(3));
         // The distance takes nothing.
-        let rings_alone = Distance { eye: [0.0, 0.0, 1.0], flat: map_geo::FlatRenderState { pan: [0.0, 0.0], render_map_size: 1.0 }, zoom_drop: 0.0, coarsest: 13 };
+        let rings_alone = Distance { eye: [0.0, 0.0, 1.0], flat: map_geo::FlatRenderState { pan: [0.0, 0.0], render_map_size: 1.0 }, zoom_drop: 0.0, coarsest: *ZOOMS.start() };
         let wanted = wanted_tiles(&slots(&[near, far, beyond]), 15, 16.2, (near.x, near.y), reach, &rings_alone, &[]);
         assert_eq!(wanted[..5], slots(&[&fine()[..], &[far]].concat()));
         assert_eq!(wanted.iter().collect::<HashSet<_>>().len(), wanted.len());
@@ -225,7 +197,7 @@ mod tests {
     }
 
     /// Zooming in: the coarser tile stays over all the wanted tiles under it,
-    /// the loaded ones too, so no model draws twice.
+    /// the loaded ones too, so no road draws twice.
     #[test]
     fn a_coarser_tile_stands_in_until_every_tile_under_it_is_in() {
         let fine = fine();
@@ -276,7 +248,7 @@ mod tests {
         assert_eq!(drawn(&mixed, &mixed[..6], &mixed[6..], &[COARSE], &[]), slots(&[COARSE]));
     }
 
-    /// Ground whose own tile has no models shows no other zoom's.
+    /// Ground whose own tile has no roads shows no other zoom's.
     #[test]
     fn nothing_stands_in_for_a_tile_the_source_does_not_have() {
         assert!(drawn(&middle()[..1], &[], &[], &[COARSE, fine()[0]], &[]).is_empty());

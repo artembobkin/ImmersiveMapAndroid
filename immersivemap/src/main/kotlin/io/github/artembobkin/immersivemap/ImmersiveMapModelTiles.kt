@@ -7,9 +7,9 @@ import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
- * How a refresh of the model tiles ended
- * ([ImmersiveMapModelTilesController.refresh]): [Current] when every model
- * tile in view is as the server has it, and [Incomplete] when some could
+ * How a refresh of the building tiles, which carry the models, ended
+ * ([ImmersiveMapModelTilesController.refresh]): [Current] when every
+ * building tile in view is as the server has it, and [Incomplete] when some could
  * not be read and stay as they were.
  */
 enum class ImmersiveMapModelTilesRefreshOutcome { Current, Incomplete }
@@ -22,7 +22,7 @@ enum class ImmersiveMapModelTilesRefreshOutcome { Current, Incomplete }
 class ImmersiveMapLocalTile(val z: Int, val x: Int, val y: Int, val bytes: ByteArray)
 
 /**
- * The app's handle on the 3D models of the model tiles, as the Swift
+ * The app's handle on the 3D models of the building tiles, as the Swift
  * engine's `ImmersiveMapModelTilesController`. Given to the map as
  * [ImmersiveMap]'s `modelTiles` or [ImmersiveMapView.modelTiles], it hides
  * single models by their ids:
@@ -37,7 +37,7 @@ class ImmersiveMapLocalTile(val z: Int, val x: Int, val y: Int, val bytes: ByteA
  * it: hide the old one by its id and stand the new one in its place as a
  * scene model ([ImmersiveMapSceneModelsController]).
  *
- * The ids are the ones the model tiles carry (`way/123`), and they hold for
+ * The ids are the ones the tiles carry (`way/123`), and they hold for
  * every tile of every zoom, loaded or yet to load. A change applies to the
  * next frame, which the map draws by itself, and loads nothing: a model is
  * a range of its tile's indices, and the frame draws the others, in the
@@ -49,7 +49,8 @@ class ImmersiveMapLocalTile(val z: Int, val x: Int, val y: Int, val bytes: ByteA
  * refresh of the tiles. A still and a tour's video are drawn by renderers
  * of their own with no controller, and draw every model.
  *
- * When the server's tiles may have changed, [refresh] reads them again
+ * The models come in the building tiles, the models of a place in the tile
+ * of the place. When the server's tiles may have changed, [refresh] reads them again
  * with the ones drawn staying until the new ones are in, and
  * [setLocalTiles] draws tiles the app put together itself before the
  * server has them.
@@ -60,7 +61,6 @@ class ImmersiveMapModelTilesController {
     private val lock = Any()
     private var hiddenIds: Set<String> = emptySet()
     private var listener: Listener? = null
-    private var localModels: List<ImmersiveMapLocalTile> = emptyList()
     private var localBuildings: List<ImmersiveMapLocalTile> = emptyList()
 
     /** The ids of the models hidden ([setHiddenModelIds]). */
@@ -68,7 +68,7 @@ class ImmersiveMapModelTilesController {
         get() = synchronized(lock) { hiddenIds }
 
     /**
-     * Leaves the models of [ids] out of the model tiles, their shadows
+     * Leaves the models of [ids] out of the tiles, their shadows
      * too, and draws every other: the set takes the place of the last one,
      * and an empty one brings every model back.
      */
@@ -83,19 +83,19 @@ class ImmersiveMapModelTilesController {
     }
 
     /**
-     * Reads the model tiles again, for a server whose tiles may have
-     * changed. The tiles in view draw as they are until their new contents
+     * Reads the building tiles again, their buildings and their models, for
+     * a server whose tiles may have changed. The tiles in view draw as they are until their new contents
      * are on the GPU, and give way to them between two frames, with no
      * rise out of the ground. Each is asked for by its ETag, so one that
      * has not changed is an HTTP 304 and is not loaded again. One the
      * server has no more goes. The tiles out of view are let go of and
      * come back as the server has them.
      *
-     * Other headers for the requests are set as the source is, in the
-     * map's settings: a change of the headers alone reads the tiles again
+     * Other headers for the requests are set as the source is, in the map's
+     * settings ([ImmersiveMapSettings.buildingTiles]): a change of the headers alone reads the tiles again
      * in this way by itself.
      *
-     * Returns once every model tile in view has its answer and the new
+     * Returns once every building tile in view has its answer and the new
      * ones have been drawn: [ImmersiveMapModelTilesRefreshOutcome.Current],
      * or `Incomplete` when a tile could not be read or the controller is
      * given to no map. A tile that could not be read stays and is asked
@@ -113,22 +113,24 @@ class ImmersiveMapModelTilesController {
     }
 
     /**
-     * Draws tiles of the app's own in place of the ones the sources have
-     * at the same addresses: the model tiles' and the building tiles', of
-     * the same formats. For an app that puts a tile together itself and
-     * shows it before its server has it.
+     * Draws building tiles of the app's own in place of the ones the source
+     * has at the same addresses, of the same format, with the models of the
+     * place in them or without. For an app that puts a tile together itself
+     * and shows it before its server has it.
      *
-     * The tiles given take the place of all those given before, and a
-     * layer left out has none. An address no longer given is the source's
-     * again. What is drawn at an address stays until its new tile is on
+     * [buildings] are the tiles. [models] are not read: a tile of models is
+     * given inside the building tile of its place.
+     *
+     * The tiles given take the place of all those given before. An address
+     * no longer given is the source's again. What is drawn at an address stays until its new tile is on
      * the GPU, and no other tile is asked for. The tiles stay through a
      * change of the settings and a refresh, and are not kept on disk. A
-     * map without a source of a layer draws none of that layer's.
+     * map without a source of buildings draws none of them.
      *
      * To go over to the server's own tiles without the old ones in
      * between, have them read anew first:
      *
-     *     modelTiles.setLocalTiles(models = listOf(ImmersiveMapLocalTile(16, x, y, bytes)))
+     *     modelTiles.setLocalTiles(buildings = listOf(ImmersiveMapLocalTile(16, x, y, bytes)))
      *     // The server has the tile now.
      *     modelTiles.refresh()
      *     modelTiles.setLocalTiles()
@@ -137,12 +139,12 @@ class ImmersiveMapModelTilesController {
      * map the tiles are kept for the map to come, and the answer is
      * `Incomplete`.
      */
+    @Suppress("UNUSED_PARAMETER")
     suspend fun setLocalTiles(
         models: List<ImmersiveMapLocalTile> = emptyList(),
         buildings: List<ImmersiveMapLocalTile> = emptyList(),
     ): ImmersiveMapModelTilesRefreshOutcome = suspendCancellableCoroutine { continuation ->
         val listener = synchronized(lock) {
-            localModels = models.toList()
             localBuildings = buildings.toList()
             listener
         }
@@ -152,15 +154,15 @@ class ImmersiveMapModelTilesController {
 
     // The map view's side
 
-    /** The model tiles and the building tiles the app gave ([setLocalTiles]). */
-    internal val localTiles: Pair<List<ImmersiveMapLocalTile>, List<ImmersiveMapLocalTile>>
-        get() = synchronized(lock) { localModels to localBuildings }
+    /** The building tiles the app gave ([setLocalTiles]). */
+    internal val localBuildingTiles: List<ImmersiveMapLocalTile>
+        get() = synchronized(lock) { localBuildings }
 
     /** The map that draws by the controller: told of every change, on the thread that made it. */
     internal interface Listener {
         fun hiddenModelsChanged()
 
-        /** Reads the model tiles again, and tells how it ended, once. */
+        /** Reads the building tiles again, and tells how it ended, once. */
         fun refresh(done: (ImmersiveMapModelTilesRefreshOutcome) -> Unit)
 
         /** Takes the local tiles as they are now, and tells once they are drawn. */

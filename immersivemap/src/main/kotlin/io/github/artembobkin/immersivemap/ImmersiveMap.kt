@@ -110,14 +110,13 @@ fun rememberImmersiveMapState(): ImmersiveMapState = remember { ImmersiveMapStat
  * all, so the ground is empty where terrain waits.
  * [pendingSceneModelMeshCount] is the scene models whose mesh has not
  * finished loading: the models the app placed itself
- * ([ImmersiveMapSceneModelsController]). The model tiles are counted
- * apart: [modelTileCount] is the model tiles the frame wants, those under
- * the map tiles in view, each of its ground's zoom, and the ones next to
- * them (zero on a map without a source of models, on the globe and below
- * the zoom the models appear at), and [pendingModelTileCount] those of them
- * not loaded yet. The buildings their models stand in for are drawn until
- * they are, so the frame has no hole there, but the city is not yet the
- * one the tiles hold. [pendingLayerMeshCount] is the app's layers
+ * ([ImmersiveMapSceneModelsController]). The models of the map's buildings
+ * come in the building tiles, which [pendingTileCount] counts with the
+ * map's own: [modelTileCount] is the building tiles whose models stand in
+ * the frame, those over the ground in view and the ones next to them (zero
+ * on a map with the models off, on the globe and below the zoom the models
+ * appear at), and [pendingModelTileCount] is always zero, since no models
+ * are on their way apart from their tile. [pendingLayerMeshCount] is the app's layers
  * whose mesh is not built yet.
  */
 data class ImmersiveMapRenderedFrame(
@@ -135,7 +134,7 @@ data class ImmersiveMapRenderedFrame(
 ) {
     /**
      * Whether anything the frame wants is still on its way: map tiles,
-     * terrain, scene model meshes, model tiles or layer meshes. A frame
+     * terrain, scene model meshes or layer meshes. A frame
      * with no tiles yet is not a drawn map either: check [visibleTileCount] too.
      */
     val hasPendingWork: Boolean
@@ -166,9 +165,9 @@ data class ImmersiveMapRenderedFrame(
  * [sceneModels] are the 3D models the map shows, changed through their
  * controller ([ImmersiveMapSceneModelsController]), and [onSceneModelTap]
  * is called for a tap on one. [darkness] is how dark it is for the
- * models of the model archive, from day to night, set by the app at any
+ * models of the map's buildings, from day to night, set by the app at any
  * time ([ImmersiveMapDarknessController]). [modelTiles] hides single
- * models of the model tiles by their ids
+ * models of the building tiles by their ids
  * ([ImmersiveMapModelTilesController]). [onTerrainSurroundingsChange] is called when
  * the country around the point the camera looks at changes between
  * mountains and a plain, or in how mountainous it reads

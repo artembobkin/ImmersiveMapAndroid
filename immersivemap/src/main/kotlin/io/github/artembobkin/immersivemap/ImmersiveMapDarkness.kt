@@ -15,7 +15,7 @@ package io.github.artembobkin.immersivemap
  *     darkness.setDarkness(0.4)      // the evening
  *     darkness.useStyleDarkness()    // back to the style file's
  *
- * The 3D models of the model archive follow it: their walls darken evenly,
+ * The 3D models of the map's buildings follow it: their walls darken evenly,
  * and their windows and signs light up and go out at the thresholds of the
  * style's table ([ImmersiveMapSettings.modelLighting]). The extruded
  * buildings, the ground, the roads and the app's own 3D models take the

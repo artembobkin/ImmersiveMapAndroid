@@ -2846,7 +2846,7 @@ fn frame_with_models(engine: &mut MapEngine) -> map_renderer::FrameStats {
     let started = Instant::now();
     loop {
         let stats = validated_frame(engine);
-        if !engine.is_loading() && !engine.is_fading() && engine.pending_scene_models() == 0 && engine.pending_model_tiles() == 0 && stats.tile_stats.landed == 0 {
+        if !engine.is_loading() && !engine.is_fading() && engine.pending_scene_models() == 0 && stats.tile_stats.landed == 0 {
             return stats;
         }
         assert!(started.elapsed() < Duration::from_secs(60), "the models did not land in a minute: {stats:?}");
@@ -2971,77 +2971,44 @@ fn the_apps_models_stand_on_the_globe_and_through_the_unroll() {
     }
 }
 
+/// Red Square: where the tests' models stand.
+const RED_SQUARE: [f64; 2] = [55.7539, 37.6208];
+
 /// A model tile of `zoom` holding boxes of the given footprints (in tile
 /// units, x east and y north from the tile's south west) and heights, each
-/// with a layer of the texture array of its own colour, the alpha the code of its light.
+/// of its own colour, the alpha ten times the code of its light, from 240 on none.
 fn model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])]) -> Vec<u8> {
-    use model_tile::writer::{Model, ModelTile, Texture};
-    use model_tile::ModelTileVertex;
-    let corners = |[x0, y0, x1, y1]: [f32; 4], height: f32| [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0], [x0, y0, height], [x1, y0, height], [x1, y1, height], [x0, y1, height]];
-    let (mut minimum, mut maximum) = ([f32::MAX; 3], [f32::MIN; 3]);
-    for (footprint, height, _) in boxes {
-        for corner in corners(*footprint, *height) {
-            for axis in 0..3 {
-                minimum[axis] = minimum[axis].min(corner[axis]);
-                maximum[axis] = maximum[axis].max(corner[axis]);
-            }
-        }
-    }
-    let (mut vertices, mut indices, mut models) = (Vec::new(), Vec::new(), Vec::new());
-    for (layer, (footprint, height, _)) in boxes.iter().enumerate() {
-        let corners = corners(*footprint, *height);
-        // The four walls and the roof, each wound counter-clockwise seen from outside.
-        let faces: [([usize; 4], [f32; 3]); 5] = [([0, 1, 5, 4], [0.0, -1.0, 0.0]), ([1, 2, 6, 5], [1.0, 0.0, 0.0]), ([2, 3, 7, 6], [0.0, 1.0, 0.0]), ([3, 0, 4, 7], [-1.0, 0.0, 0.0]), ([4, 5, 6, 7], [0.0, 0.0, 1.0])];
-        let (first_index, first_vertex) = (indices.len() as u32, (vertices.len() / 16) as u32);
-        for (face, normal) in faces {
-            let base = (vertices.len() / 16) as u32;
-            for (corner, coordinate) in face.into_iter().zip([[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]) {
-                let mut vertex = ModelTileVertex::new(normal, layer as u8, coordinate);
-                vertex.place(corners[corner], minimum, maximum);
-                vertex.append_to(&mut vertices);
-            }
-            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
-        models.push(Model { id: format!("box {layer}"), latitude: 0.0, longitude: 0.0, altitude_meters: 0.0, replaced_buildings: Vec::new(), first_index, index_count: 30, first_vertex, vertex_count: 20, bounds_minimum: corners[0], bounds_maximum: corners[6] });
-    }
-    // A layer a box, every block of one colour (ASTC's void extent), in two levels.
-    let block = |color: [u8; 4]| {
-        let mut block = vec![0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
-        for channel in color {
-            block.extend((u16::from(channel) * 257).to_le_bytes());
-        }
-        block
-    };
-    let level = |blocks: usize| boxes.iter().map(|(_, _, color)| block(*color).repeat(blocks)).collect::<Vec<_>>();
-    let texture = Texture { width: 8, height: 8, block_edge: 4, layer_count: boxes.len(), levels: vec![level(4), level(1)] };
-    ModelTile { zoom, x, y, models, bounds_minimum: minimum, bounds_maximum: maximum, vertices, indices, texture }.serialized()
-}
-
-/// The same boxes in a tile of version 7 of the format: no texture, the colour and the light in the vertices.
-fn compact_model_tile_of(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])]) -> Vec<u8> {
-    compact_model_tile_casting(zoom, x, y, boxes, |_, _, _| None)
+    model_tile_casting(zoom, x, y, boxes, |_, _, _| None)
 }
 
 /// The same tile, the boxes `shadow_of` gives a mesh for standing in for no
 /// building: each casts a shadow of its own by the mesh, which is given the
 /// box's place in the archive, its square and its height.
-fn compact_model_tile_casting(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])], shadow_of: impl Fn(usize, [f32; 4], f32) -> Option<model_tile::CompactShadow>) -> Vec<u8> {
+fn model_tile_casting(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])], shadow_of: impl Fn(usize, [f32; 4], f32) -> Option<model_tile::CompactShadow>) -> Vec<u8> {
     use model_tile::{CompactModel, CompactTile, CompactVertex};
+    let [latitude, longitude] = RED_SQUARE;
     let pieces: Vec<Vec<u8>> = boxes
         .iter()
         .enumerate()
         .map(|(at, &([x0, y0, x1, y1], height, [red, green, blue, alpha]))| {
             let corners = [[x0, y0, 0.0], [x1, y0, 0.0], [x1, y1, 0.0], [x0, y1, 0.0], [x0, y0, height], [x1, y0, height], [x1, y1, height], [x0, y1, height]];
+            // The four walls and the roof, each wound counter-clockwise seen from outside.
             let faces: [([usize; 4], [f32; 3]); 5] = [([0, 1, 5, 4], [0.0, -1.0, 0.0]), ([1, 2, 6, 5], [1.0, 0.0, 0.0]), ([2, 3, 7, 6], [0.0, 1.0, 0.0]), ([3, 0, 4, 7], [-1.0, 0.0, 0.0]), ([4, 5, 6, 7], [0.0, 0.0, 1.0])];
-            // The light the texture of version 6 names by its alpha.
             let light = if alpha >= 240 { CompactTile::UNLIT } else { alpha / 10 };
             let vertices = faces.iter().flat_map(|(face, normal)| face.map(|corner| CompactVertex { position: corners[corner], normal: *normal, colour: 1, shade: 255, light, wall: [0, 0], window: 0, glass: [0; 3] })).collect();
             let indices = (0..5).flat_map(|face| [0, 1, 2, 0, 2, 3].map(|corner| face * 4 + corner)).collect();
             let shadow = shadow_of(at, [x0, y0, x1, y1], height);
-            CompactModel { id: format!("box {at}"), latitude: 0.0, longitude: 0.0, altitude_meters: 0.0, replaced_buildings: Vec::new(), colours: vec![[0; 3], [red, green, blue]], vertices, indices, shadow }.piece().expect("a model's piece")
+            CompactModel { id: format!("box {at}"), latitude, longitude, altitude_meters: 0.0, replaced_buildings: Vec::new(), colours: vec![[0; 3], [red, green, blue]], vertices, indices, shadow }.piece().expect("a model's piece")
         })
         .collect();
     model_tile::compact::assemble(zoom, x, y, pieces.iter().map(Vec::as_slice))
+}
+
+/// Has the map read the building tiles of `archive` and draw the models in
+/// them: any source of models turns them on, and its address is not read.
+fn read_models(settings: &mut MapSettings, archive: &Path) {
+    settings.building_tiles.source = Some(building_archive(archive.to_owned()));
+    settings.model_archive.source = Some(Location::Archive("/nonexistent/models.pmtiles".to_owned()));
 }
 
 /// A model that stands in for no building has no building's box to cast its
@@ -3066,8 +3033,8 @@ fn a_model_that_stands_in_for_no_building_casts_a_shadow_of_its_own() {
         CompactShadow { positions: vec![[west - reach, south - reach, height], [east + reach, south - reach, height], [east + reach, north + reach, height], [west - reach, north + reach, height]], indices: vec![0, 1, 2, 0, 2, 3] }
     };
     let archives = [
-        model_archive_of("speck", &[14], alphas, |zoom, x, y, boxes| compact_model_tile_casting(zoom, x, y, boxes, |at, square, _| (at == 0).then(|| speck(square)))),
-        model_archive_of("canopy", &[14], alphas, |zoom, x, y, boxes| compact_model_tile_casting(zoom, x, y, boxes, |at, square, _| match at { 0 => Some(speck(square)), 1 => Some(canopy(square)), _ => None })),
+        model_archive_of("speck", &[14], alphas, |zoom, x, y, boxes| model_tile_casting(zoom, x, y, boxes, |at, square, _| (at == 0).then(|| speck(square)))),
+        model_archive_of("canopy", &[14], alphas, |zoom, x, y, boxes| model_tile_casting(zoom, x, y, boxes, |at, square, _| match at { 0 => Some(speck(square)), 1 => Some(canopy(square)), _ => None })),
     ];
     // As in `the_models_follow_the_darkness`: a map's archive that is there, its only tile out of view.
     let ground = archives[0].with_file_name("canopy-ground.pmtiles");
@@ -3077,8 +3044,7 @@ fn a_model_that_stands_in_for_no_building_casts_a_shadow_of_its_own() {
     for (archive, name) in archives.iter().zip(["speck", "canopy"]) {
         let mut settings = day();
         settings.tile_source = TileArchiveLocation::File(ground.clone().into());
-        settings.building_tiles.source = None;
-        settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
+        read_models(&mut settings, archive);
         settings.scene.extrusion.rise_seconds = 0.0;
         let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
         starless(&mut engine);
@@ -3090,7 +3056,7 @@ fn a_model_that_stands_in_for_no_building_casts_a_shadow_of_its_own() {
             std::thread::sleep(Duration::from_millis(10));
         }
         let stats = frame_with_models(&mut engine);
-        assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (1, 0), "{stats:?}");
+        assert_eq!(stats.model_tiles.drawn, 1, "{stats:?}");
         let standing = engine.read_pixels().expect("offscreen");
         keep_frame(&standing, 1080, 1920, &format!("model-tiles-shadow-{name}"));
         validated_frame(&mut engine);
@@ -3119,20 +3085,21 @@ fn tile_at(zoom: u32, latitude: f64, longitude: f64) -> (u32, u32) {
     (((longitude + 180.0) / 360.0 * side) as u32, y as u32)
 }
 
-/// An archive of model tiles written where the tests keep their files:
-/// boxes of thirty metres round Red Square, at the zooms named.
+/// An archive of building tiles with models alone, written where the tests
+/// keep their files: boxes of thirty metres round Red Square, at the zooms named.
 fn model_archive(name: &str, zooms: &[u32]) -> PathBuf {
-    lit_model_archive(name, zooms, [255; 3])
+    model_archive_of(name, zooms, [255; 3], model_tile_of)
 }
 
-/// The same archive, its boxes in turn with these alphas, the codes of their lights.
-fn lit_model_archive(name: &str, zooms: &[u32], alphas: [u8; 3]) -> PathBuf {
-    model_archive_of(name, zooms, alphas, model_tile_of)
-}
-
-/// The same archive, its tiles written by `tile_of`: of a version of the format, or damaged.
+/// The same archive, its boxes in turn with these alphas, the codes of their
+/// lights, and its models written by `tile_of`.
 fn model_archive_of(name: &str, zooms: &[u32], alphas: [u8; 3], tile_of: impl Fn(u32, u32, u32, &[([f32; 4], f32, [u8; 4])]) -> Vec<u8>) -> PathBuf {
-    let (latitude, longitude) = (55.7539f64, 37.6208f64);
+    archive_with_models(name, zooms, alphas, &[], tile_of)
+}
+
+/// The same archive, every tile of it with `buildings` beside its models.
+fn archive_with_models(name: &str, zooms: &[u32], alphas: [u8; 3], buildings: &[u8], tile_of: impl Fn(u32, u32, u32, &[([f32; 4], f32, [u8; 4])]) -> Vec<u8>) -> PathBuf {
+    let [latitude, longitude] = RED_SQUARE;
     let mut tiles = Vec::new();
     for &zoom in zooms {
         let side = f64::from(1u32 << zoom);
@@ -3151,23 +3118,25 @@ fn model_archive_of(name: &str, zooms: &[u32], alphas: [u8; 3], tile_of: impl Fn
                 ([west, south, west + unit, south + unit], unit * (1.0 + at as f32 * 0.4), [red, green, blue, alphas[at % 3]])
             })
             .collect();
-        tiles.push(pmtiles::WriterTile { z: zoom as u8, x, y, data: tile_of(zoom, x, y, &boxes) });
+        let data = model_tile::building_tile::with_models(buildings, &tile_of(zoom, x, y, &boxes)).expect("a building tile");
+        tiles.push(pmtiles::WriterTile { z: zoom as u8, x, y, data });
     }
     let folder = std::env::temp_dir().join(format!("immersivemap-model-archives-{}", std::process::id()));
     std::fs::create_dir_all(&folder).expect("a folder");
     let path = folder.join(format!("{name}.pmtiles"));
-    std::fs::write(&path, pmtiles::write_archive(tiles, pmtiles::Compression::None, pmtiles::TileType::Unknown).expect("an archive")).expect("the archive written");
+    std::fs::write(&path, pmtiles::write_archive(tiles, pmtiles::Compression::None, pmtiles::TileType::Mvt).expect("an archive")).expect("the archive written");
     path
 }
 
+/// The models a building tile carries draw over the map, a tile a draw,
+/// from a tile that holds no building.
 #[test]
-fn the_model_archives_tiles_draw_their_models_over_the_map() {
+fn the_building_tiles_draw_their_models_over_the_map() {
     let archive = model_archive("levels", &[14, 15]);
     let mut settings = day();
-    settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
+    // No building stands in the tiles, whose shadows would be taken for the models'.
+    read_models(&mut settings, &archive);
     settings.scene.extrusion.rise_seconds = 0.0;
-    // No building of the map stands, whose shadows would be taken for the models'.
-    settings.building_tiles.source = None;
     let mut without = settings.clone();
     without.model_archive.source = None;
     let Some(mut engine) = engine_drawing(&tile_settings(), &without) else { return };
@@ -3176,16 +3145,16 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     // Red Square tilted, at the archive's coarser zoom.
     engine.set_camera_position(55.7539, 37.6208, 14.6, 0.4, 0.9).expect("Moscow");
     let stats = frame_with_models(&mut engine);
-    assert_eq!(stats.model_tiles.wanted, 0, "no archive, no tiles: {stats:?}");
+    assert_eq!((stats.model_tiles.standing, stats.model_tiles.drawn), (0, 0), "the models are off: {stats:?}");
+    assert_eq!(stats.tile_stats.building_tiles, 0, "a tile of models alone has no building to draw: {stats:?}");
     let bare = engine.read_pixels().expect("offscreen");
 
-    // The archive set on the open map: its tile loads and its boxes stand.
+    // The models turned on on the open map: the tile is in already, and its boxes stand.
     engine.set_settings(&settings);
-    validated_frame(&mut engine);
-    assert!(engine.is_loading() || engine.pending_model_tiles() == 0, "the tiles load off the render thread");
+    assert_eq!(validated_frame(&mut engine).model_tiles.standing, 1, "nothing is loaded for them");
     let stats = frame_with_models(&mut engine);
-    assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (1, 0), "{stats:?}");
-    assert!(stats.model_tiles.wanted >= 9 && stats.model_tiles.resident_bytes > 0, "{stats:?}");
+    assert_eq!(stats.model_tiles.drawn, 1, "{stats:?}");
+    assert_eq!((stats.model_tiles.standing, stats.model_tiles.draw_calls), (1, 1), "a tile is a draw: {stats:?}");
     let coarse = engine.read_pixels().expect("offscreen");
     keep_frame(&coarse, 1080, 1920, "model-tiles-low");
     let changed = differing_pixels(&bare, &coarse);
@@ -3194,13 +3163,6 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     // The same camera draws the same frame.
     validated_frame(&mut engine);
     assert!(coarse == engine.read_pixels().expect("offscreen"), "a frame of the same tiles is the same frame");
-
-    // The textures decoded as the tile loads, as on a GPU without ASTC, draw the same colours.
-    engine.model_tiles_mut().expect("the tiles").set_decodes_textures(true);
-    frame_with_models(&mut engine);
-    let decoded = engine.read_pixels().expect("offscreen");
-    let apart = coarse.chunks(4).zip(decoded.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3)).count();
-    assert!(apart < 500, "decoded or sampled, the same picture: {apart}");
 
     // They cast no shadow of their own: the map's buildings they stand in for do, and this map has none.
     let mut scene = engine.scene_settings();
@@ -3213,7 +3175,7 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     engine.set_scene_settings(scene);
     let stats = frame_with_models(&mut engine);
     // Closer, the finer zoom's tile draws in the coarser one's place.
-    assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (1, 0), "{stats:?}");
+    assert_eq!(stats.model_tiles.drawn, 1, "{stats:?}");
     let fine = engine.read_pixels().expect("offscreen");
     keep_frame(&fine, 1080, 1920, "model-tiles-medium");
     let light = |pixel: &[u8]| pixel[..3].iter().map(|&value| u32::from(value)).sum::<u32>();
@@ -3224,15 +3186,15 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     // The archive has no tiles of zoom 16 and none of 13: no other zoom's stand in for them.
     engine.set_camera_position(55.7539, 37.6208, 16.4, 0.4, 0.9).expect("closer still");
     let stats = frame_with_models(&mut engine);
-    assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (0, 0), "{stats:?}");
+    assert_eq!((stats.model_tiles.drawn, stats.tile_stats.pending_building_tiles), (0, 0), "{stats:?}");
     engine.set_camera_position(55.7539, 37.6208, 13.2, 0.4, 0.9).expect("farther");
     let stats = frame_with_models(&mut engine);
-    assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (0, 0), "{stats:?}");
+    assert_eq!((stats.model_tiles.drawn, stats.tile_stats.pending_building_tiles), (0, 0), "{stats:?}");
 
-    // Below their zoom and on the globe they draw nothing, and ask for nothing.
+    // Below their zoom they draw nothing.
     engine.set_camera_position(55.7539, 37.6208, 12.9, 0.4, 0.9).expect("farther still");
     let stats = frame_with_models(&mut engine);
-    assert_eq!((stats.model_tiles.drawn, stats.model_tiles.wanted), (0, 0), "{stats:?}");
+    assert_eq!((stats.model_tiles.drawn, stats.model_tiles.standing), (0, 0), "{stats:?}");
 
     // A tile comes up out of the ground over the rise's time.
     settings.scene.extrusion.rise_seconds = 2.0;
@@ -3261,7 +3223,7 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     let apart = coarse.chunks(4).zip(risen.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3)).count();
     assert!(apart < 500, "risen, they stand as before: {apart}");
 
-    // The archive taken away, the map is as it was.
+    // The models turned off, the map is as it was.
     engine.set_settings(&without);
     let stats = frame_with_models(&mut engine);
     assert_eq!(stats.model_tiles.drawn, 0);
@@ -3269,12 +3231,14 @@ fn the_model_archives_tiles_draw_their_models_over_the_map() {
     let _ = std::fs::remove_file(archive);
 }
 
-/// The darkness lights the boxes whose texture names a light and darkens
+/// The darkness lights the boxes whose colour names a light and darkens
 /// the others, with no tile loaded again, and by day the codes change nothing.
 #[test]
 fn the_models_follow_the_darkness() {
-    // A wall, the light of the code 0 in its own colour, and a sign (17) in the texture's.
-    let (plain, coded) = (model_archive("unlit", &[14]), lit_model_archive("lit", &[14], [255, 5, 175]));
+    // Towers of 150 metres and more, whose walls darken the most toward the ground.
+    let towers = |zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4])]| model_tile_of(zoom, x, y, &boxes.iter().map(|&(plan, height, color)| (plan, height * 5.0, color)).collect::<Vec<_>>());
+    // A wall, the light of the code 0 in its own colour, and a sign (17) in the wall's.
+    let (plain, coded) = (model_archive_of("unlit", &[14], [255; 3], towers), model_archive_of("lit", &[14], [255, 5, 175], towers));
     // A missing basemap archive schedules retries on the wall clock. A retry
     // during the evening frame would look like a load caused by the lighting.
     // Give this test a real archive with its only tile outside the view.
@@ -3285,8 +3249,7 @@ fn the_models_follow_the_darkness() {
     let settings = |base: MapSettings, archive: &Path| {
         let mut settings = base;
         settings.tile_source = TileArchiveLocation::File(ground.clone().into());
-        settings.building_tiles.source = None;
-        settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
+        read_models(&mut settings, archive);
         settings.scene.extrusion.rise_seconds = 0.0;
         settings.scene.ground_fog.is_enabled = false;
         settings.scene.mountain_ground_fog = None;
@@ -3307,26 +3270,23 @@ fn the_models_follow_the_darkness() {
 
     let count = |pixels: &[u8], color: [u8; 3]| pixels.chunks(4).filter(|pixel| pixel.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 2)).count();
     let (warm, sign) = ([138, 107, 66], [230, 190, 60]);
-    for decodes in [false, true] {
-        engine.model_tiles_mut().expect("the tiles").set_decodes_textures(decodes);
-        engine.set_darkness(None);
-        assert!(count(&drawn(&mut engine), warm) < 100, "no light burns by day");
-        engine.set_darkness(Some(0.4));
-        assert!(!engine.is_loading(), "nothing is loaded for the darkness");
-        validated_frame(&mut engine);
-        assert!(!engine.is_loading(), "nor by its frame");
-        let evening = engine.read_pixels().expect("offscreen");
-        keep_frame(&evening, 1080, 1920, "model-tiles-evening");
-        // The roof keeps its sun. The wall is darkest at the foot, then lightens with height:
-        // wallBaseShade takes 36% at the ground, weighted by the remaining 60% of daylight.
-        let foot = [101.0_f32, 30.0, 26.0].map(|v| (v * (1.0 - 0.36 * 0.60)).round() as u8);
-        let (roof, base) = (count(&evening, [143, 43, 37]), count(&evening, foot));
-        let (windows, signs) = (count(&evening, warm), count(&evening, sign));
-        eprintln!("evening pixels: {windows} of the windows, {signs} of the sign, {roof} on the roof and {base} at the foot");
-        assert!(windows > 1_000, "the whole box burns in its light's colour: {windows}");
-        assert!(signs > 1_000, "and the sign in its own: {signs}");
-        assert!(roof > 100 && base > 100, "the roof and the shaded foot take the night's tint: {roof} and {base}");
-    }
+    engine.set_darkness(None);
+    assert!(count(&drawn(&mut engine), warm) < 100, "no light burns by day");
+    engine.set_darkness(Some(0.4));
+    assert!(!engine.is_loading(), "nothing is loaded for the darkness");
+    validated_frame(&mut engine);
+    assert!(!engine.is_loading(), "nor by its frame");
+    let evening = engine.read_pixels().expect("offscreen");
+    keep_frame(&evening, 1080, 1920, "model-tiles-evening");
+    // The roof keeps its sun. The wall is darkest at the foot, then lightens with height:
+    // wallBaseShade takes 36% at the ground, weighted by the remaining 60% of daylight.
+    let foot = [101.0_f32, 30.0, 26.0].map(|v| (v * (1.0 - 0.36 * 0.60)).round() as u8);
+    let (roof, base) = (count(&evening, [143, 43, 37]), count(&evening, foot));
+    let (windows, signs) = (count(&evening, warm), count(&evening, sign));
+    eprintln!("evening pixels: {windows} of the windows, {signs} of the sign, {roof} on the roof and {base} at the foot");
+    assert!(windows > 1_000, "the whole box burns in its light's colour: {windows}");
+    assert!(signs > 1_000, "and the sign in its own: {signs}");
+    assert!(roof > 100 && base > 100, "the roof and the shaded foot take the night's tint: {roof} and {base}");
 
     // The app's darkness holds through a change of the style, until it is given back.
     assert_eq!(engine.darkness(), 0.4);
@@ -3340,104 +3300,23 @@ fn the_models_follow_the_darkness() {
     let _ = (std::fs::remove_file(plain), std::fs::remove_file(coded), std::fs::remove_file(ground));
 }
 
-/// The tiles of version 7 of the format draw the picture of the same
-/// models in version 6: by day, by the evening's lights, coming up out of the
-/// ground, and with a model hidden.
+/// A tile whose models are damaged, or say they are another tile's, draws nothing and stops nothing, its buildings with them.
 #[test]
-fn the_compact_model_tiles_draw_as_the_textured_ones() {
-    // A wall, the light of the code 0 in its own colour, and a sign (17) in the model's.
-    let alphas = [255, 5, 175];
-    // Version 6 shades every wall as a 150 m tower. Version 7 knows the height.
-    // Give both formats the same towers, tall enough to reach the 45 m falloff cap.
-    let towers = |boxes: &[([f32; 4], f32, [u8; 4])]| boxes.iter().map(|&(plan, height, color)| (plan, height * 3.0, color)).collect::<Vec<_>>();
-    let archives = [
-        model_archive_of("textured", &[14], alphas, |z, x, y, boxes| model_tile_of(z, x, y, &towers(boxes))),
-        model_archive_of("compact", &[14], alphas, |z, x, y, boxes| compact_model_tile_of(z, x, y, &towers(boxes))),
-    ];
-    // As in `the_models_follow_the_darkness`: a map's archive that is there, its only tile out of view.
-    let ground = archives[0].with_file_name("compact-ground.pmtiles");
-    let tile = pmtiles::WriterTile { z: 15, x: 0, y: 0, data: building_tile_of(40) };
-    std::fs::write(&ground, pmtiles::write_archive(vec![tile], pmtiles::Compression::None, pmtiles::TileType::Mvt).expect("an archive")).expect("the archive written");
-    let settings = |archive: &Path| {
-        let mut settings = day();
-        settings.tile_source = TileArchiveLocation::File(ground.clone().into());
-        settings.building_tiles.source = None;
-        settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
-        settings
-    };
-    let mut pictures = Vec::new();
-    for (archive, version) in archives.iter().zip(["textured", "compact"]) {
-        let Some(mut engine) = engine_drawing(&tile_settings(), &settings(archive)) else { return };
-        starless(&mut engine);
-        let mut scene = engine.scene_settings();
-        scene.extrusion.rise_seconds = 2.0;
-        engine.set_scene_settings(scene);
-        engine.set_frame_time(Some(10.0));
-        engine.set_camera_position(55.7539, 37.6208, 14.6, 0.4, 0.9).expect("Moscow");
-        let mut taken = Vec::new();
-        let mut keep = |engine: &mut MapEngine, name: &str| {
-            let pixels = engine.read_pixels().expect("offscreen");
-            keep_frame(&pixels, 1080, 1920, &format!("model-tiles-{version}-{name}"));
-            taken.push((name.to_owned(), pixels));
-        };
-        // The rise starts with the frame that first draws the tile.
-        let started = Instant::now();
-        while validated_frame(&mut engine).model_tiles.drawn == 0 {
-            assert!(started.elapsed() < Duration::from_secs(60), "the {version} tile did not land in a minute");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        engine.set_frame_time(Some(11.0));
-        validated_frame(&mut engine);
-        assert!(engine.is_fading(), "rising");
-        keep(&mut engine, "rising");
-        engine.set_frame_time(Some(14.0));
-        let stats = frame_with_models(&mut engine);
-        assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending), (1, 0), "{stats:?}");
-        if version == "compact" {
-            assert_eq!(stats.model_tiles.resident_bytes, 3 * (20 * 20 + 30 * 2), "20 vertices of 20 bytes and 30 indices of 2 a box: {stats:?}");
-        }
-        keep(&mut engine, "day");
-        engine.set_darkness(Some(0.4));
-        validated_frame(&mut engine);
-        assert!(!engine.is_loading(), "nothing is loaded for the darkness");
-        keep(&mut engine, "evening");
-        engine.set_hidden_model_ids(["box 1".to_owned()]);
-        validated_frame(&mut engine);
-        keep(&mut engine, "hidden");
-        pictures.push(taken);
-    }
-    let [textured, compact] = &pictures[..] else { panic!("two versions") };
-    for ((name, textured), (_, compact)) in textured.iter().zip(compact) {
-        let apart = textured.chunks(4).zip(compact.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 3)).count();
-        eprintln!("{name}: {apart} pixels apart");
-        assert!(apart < 500, "{name}: the same picture of both versions: {apart}");
-    }
-    // Told apart from each other, each picture shows the models at all.
-    for pair in compact.windows(2) {
-        assert!(differing_pixels(&pair[0].1, &pair[1].1) > 1_000, "{} and {} are two pictures", pair[0].0, pair[1].0);
-    }
-    for path in archives.iter().chain([&ground]) {
-        let _ = std::fs::remove_file(path);
-    }
-}
-
-/// A damaged tile of version 7, or one that says it is another, draws nothing and stops nothing.
-#[test]
-fn a_damaged_compact_tile_draws_nothing() {
+fn a_tile_of_damaged_models_draws_nothing() {
     type Damage = fn(&mut Vec<u8>);
     let damages: [(&str, Damage); 3] = [("cut", |tile| tile.truncate(tile.len() - 1)), ("elsewhere", |tile| tile[12] ^= 1), ("index", |tile| *tile.last_mut().expect("a byte") = 0xFF)];
     for (name, damage) in damages {
-        let archive = model_archive_of(&format!("damaged-{name}"), &[14], [255; 3], |zoom, x, y, boxes| {
-            let mut tile = compact_model_tile_of(zoom, x, y, boxes);
+        let archive = archive_with_models(&format!("damaged-{name}"), &[14], [255; 3], &building_tile_of(40), |zoom, x, y, boxes| {
+            let mut tile = model_tile_of(zoom, x, y, boxes);
             damage(&mut tile);
             tile
         });
         let mut settings = day();
-        settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
+        read_models(&mut settings, &archive);
         let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
         engine.set_camera_position(55.7539, 37.6208, 14.6, 0.4, 0.9).expect("Moscow");
         let stats = frame_with_models(&mut engine);
-        assert_eq!((stats.model_tiles.drawn, stats.model_tiles.pending, stats.model_tiles.resident_bytes), (0, 0, 0), "{name}: {stats:?}");
+        assert_eq!((stats.model_tiles.standing, stats.tile_stats.building_tiles, stats.tile_stats.pending_building_tiles), (0, 0, 0), "{name}: {stats:?}");
         let _ = std::fs::remove_file(archive);
     }
 }
@@ -3490,16 +3369,12 @@ fn building_tile_of(height: u64) -> Vec<u8> {
 /// drawn the building is not, whichever zoom its tile is of. Then back.
 #[test]
 fn a_drawn_model_hides_the_buildings_that_name_it_at_every_zoom() {
-    let models = model_archive("hiding", &[13, 14, 15, 16]);
-    let at = |zoom: u32| tile_at(zoom, 55.7539, 37.6208);
-    let tiles = (13..=16).map(|zoom| pmtiles::WriterTile { z: zoom as u8, x: at(zoom).0, y: at(zoom).1, data: building_tile_of(40) }).collect();
-    let buildings = models.with_file_name("buildings.pmtiles");
-    std::fs::write(&buildings, pmtiles::write_archive(tiles, pmtiles::Compression::None, pmtiles::TileType::Mvt).expect("an archive")).expect("the archive written");
-    let mut without = day();
-    without.building_tiles.source = Some(building_archive(buildings.clone()));
-    without.scene.extrusion.rise_seconds = 0.0;
-    let mut with = without.clone();
-    with.model_archive.source = Some(Location::Archive(models.to_string_lossy().into_owned()));
+    let archive = archive_with_models("hiding", &[13, 14, 15, 16], [255; 3], &building_tile_of(40), model_tile_of);
+    let mut with = day();
+    read_models(&mut with, &archive);
+    with.scene.extrusion.rise_seconds = 0.0;
+    let mut without = with.clone();
+    without.model_archive.source = None;
     let Some(mut engine) = engine_drawing(&tile_settings(), &without) else { return };
     for zoom in [13.2, 14.2, 15.2, 16.5] {
         engine.set_camera_position(55.7539, 37.6208, zoom, 0.0, 0.0).expect("Moscow");
@@ -3517,65 +3392,52 @@ fn a_drawn_model_hides_the_buildings_that_name_it_at_every_zoom() {
     engine.set_settings(&none);
     let tiles = frame_with_models(&mut engine).tile_stats;
     assert_eq!((tiles.building_tiles, tiles.buildings, tiles.pending_building_tiles), (0, 0, 0));
-    let _ = std::fs::remove_file(buildings);
-    let _ = std::fs::remove_file(models);
+    let _ = std::fs::remove_file(archive);
 }
 
 #[test]
 fn an_archive_that_is_not_there_leaves_the_map_drawing_and_is_asked_again() {
     let mut settings = day();
-    settings.model_archive.source = Some(Location::Archive("/nonexistent/models.pmtiles".to_owned()));
+    read_models(&mut settings, Path::new("/nonexistent/buildings.pmtiles"));
     let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
     engine.set_camera_position(55.7539, 37.6208, 15.0, 0.0, 0.0).expect("Moscow");
     let stats = frame_with_models(&mut engine);
     // Every tile failed: none is on its way, and the engine says when to draw again.
-    assert!(stats.model_tiles.wanted > 0 && stats.model_tiles.pending == 0 && stats.model_tiles.drawn == 0, "{stats:?}");
+    assert_eq!((stats.tile_stats.pending_building_tiles, stats.tile_stats.building_tiles, stats.model_tiles.standing), (0, 0, 0), "{stats:?}");
     let pause = engine.retry_after().expect("a tile waits to be asked for again");
     // Five seconds after a first failure, and longer where the map's own tiles took so long that the pause passed once already.
     assert!(pause <= Duration::from_secs(60), "{pause:?}");
     assert!(engine.network_returned(), "the network's return asks at once");
-    validated_frame(&mut engine);
-    assert!(engine.pending_model_tiles() > 0);
+    assert!(validated_frame(&mut engine).tile_stats.pending_building_tiles > 0);
     frame_with_models(&mut engine);
 }
 
-/// The model archive of the fixtures, beside the map's.
-fn fixture_model_archive() -> Option<PathBuf> {
-    let path = fixture_archive()?.with_file_name("models.pmtiles");
+/// The building tiles of the fixtures, which carry their models, beside the map's.
+fn fixture_buildings() -> Option<PathBuf> {
+    let path = fixture_archive()?.with_file_name("buildings.pmtiles");
     path.is_file().then_some(path)
 }
 
 #[test]
 fn the_fixture_models_of_moscow_stand_among_its_buildings() {
-    let Some(archive) = fixture_model_archive() else {
-        eprintln!("no fixture models, the test is skipped");
+    let Some(archive) = fixture_buildings() else {
+        eprintln!("no fixture building tiles, the test is skipped");
         return;
     };
     let mut settings = day();
-    settings.model_archive.source = Some(Location::Archive(archive.to_string_lossy().into_owned()));
+    read_models(&mut settings, &archive);
     let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
     starless(&mut engine);
     // The largest model of the fixture's tile 14/9904/5120, tilted.
     use map_renderer::tiles::archive::{Archive, FileRanges};
-    let tile = Archive::of_model_tiles(Box::new(FileRanges::new(&archive))).tile(14, 9904, 5120).expect("the archive reads").expect("the fixture's tile");
-    let contents = model_tile::ModelTileContents::decode(&tile).expect("a model tile");
+    let tile = Archive::new(Box::new(FileRanges::new(&archive))).tile(14, 9904, 5120).expect("the archive reads").expect("the fixture's tile");
+    let models = model_tile::building_tile::models_of(&tile).expect("a building tile").expect("models in it");
+    let contents = model_tile::CompactTile::decode(models).expect("a model tile");
     let model = contents.models.iter().max_by_key(|model| model.index_count).expect("a model");
-    eprintln!("the fixture's tile: {} models, {} vertices, textures {}x{} in {} layers of ASTC {}", contents.models.len(), contents.vertex_count, contents.texture.width, contents.texture.height, contents.texture.layer_count, contents.texture.block_edge);
-    // The middle of its box, from the tile's units: x east and y north of the tile's south west corner.
-    let side = f64::from(1u32 << 14);
-    let middle = |axis: usize| f64::from(model.bounds_minimum[axis] + model.bounds_maximum[axis]) * 0.5 / 4096.0;
-    let longitude = (9904.0 + middle(0)) / side * 360.0 - 180.0;
-    let latitude = (std::f64::consts::PI * (1.0 - 2.0 * (5121.0 - middle(1)) / side)).sinh().atan().to_degrees();
-    // The fixture has models of zoom 14 alone, which a camera at 14 shows.
-    engine.set_camera_position(latitude, longitude, 14.6, 0.4, 0.9).expect("the fixture's model");
-    let started = Instant::now();
-    let stats = loop {
-        let stats = frame_with_tiles(&mut engine);
-        if engine.pending_model_tiles() == 0 {
-            break stats;
-        }
-        assert!(started.elapsed() < Duration::from_secs(60), "{stats:?}");
-    };
+    eprintln!("the fixture's tile: {} models, {} indices", contents.models.len(), contents.indices.len());
+    // The fixture has building tiles of zoom 14 alone, which a camera at 14 shows.
+    engine.set_camera_position(model.latitude, model.longitude, 14.6, 0.4, 0.9).expect("the fixture's model");
+    let stats = frame_with_models(&mut engine);
     keep_frame(&engine.read_pixels().expect("offscreen"), 1080, 1920, "model-tiles-fixture");
     eprintln!("the fixture's model tiles: {:?}", stats.model_tiles);
     assert!(stats.model_tiles.drawn > 0, "the fixture's models stand: {stats:?}");

@@ -1,7 +1,7 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
-//! What the models of the model tiles are lit by in a frame (the Swift
+//! What the models of the building tiles are lit by in a frame (the Swift
 //! `ModelTileLightingUniform`): the factor of the walls and the state of
 //! every light at the frame's darkness. Which lights burn is decided here,
 //! once a frame, so the shader only looks its texel's code up.

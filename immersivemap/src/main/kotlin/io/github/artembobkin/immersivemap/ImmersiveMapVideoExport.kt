@@ -456,7 +456,7 @@ class ImmersiveMapTourVideoRecorder {
      * ground missing there.
      */
     private fun waitsForTiles(engine: ImmersiveMapEngine): Boolean =
-        engine.pendingTileCount() > 0u || engine.pendingTerrainTileCount() > 0u || engine.pendingModelCount() > 0u
+        engine.pendingTileCount() > 0u || engine.pendingTerrainTileCount() > 0u || engine.pendingSceneModelMeshCount() > 0u
 
     /** The annotations' pictures at the video's scale, each with its corner's place from its coordinate. */
     private fun framePictures(annotations: AnnotationPictures, density: Float): List<FramePicture> {

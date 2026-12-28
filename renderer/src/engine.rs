@@ -362,7 +362,7 @@ pub struct FrameStats {
     pub layers_pending: usize,
     /// The app's models the frame draws.
     pub scene_models_shown: usize,
-    /// The model archive's tiles: wanted, on their way, drawn, and the bytes they hold.
+    /// The building tiles whose models stand in the frame and draw.
     pub model_tiles: ModelTileStats,
     /// The road archive's tiles: wanted, on their way, drawn, and the bytes they hold.
     pub road_tiles: RoadTileStats,
@@ -405,16 +405,16 @@ pub struct MapEngine {
     /// The app's 3D models, made when the map first has one, and what reads their files.
     scene_models: Option<SceneModelsSubsystem>,
     model_files: Arc<dyn ModelFiles>,
-    /// The model tiles, made by the first frame that draws from
-    /// the models' zoom, the settings they are drawn by, and where they
-    /// are kept on disk and whether that is emptied first.
+    /// What draws the models of the building tiles, made by the first frame
+    /// that draws from the models' zoom, and the settings they are drawn by.
     model_tiles: Option<ModelTilesSubsystem>,
     model_archive: crate::settings::ModelArchiveSettings,
-    model_cache: (Option<std::path::PathBuf>, bool),
     /// The road tiles, made by the first frame that draws from the roads'
-    /// zoom, and the settings they are drawn by.
+    /// zoom, the settings they are drawn by, and where they are kept on disk
+    /// and whether that is emptied first.
     road_tiles: Option<RoadTilesSubsystem>,
     road_archive: crate::settings::RoadArchiveSettings,
+    road_cache: (Option<std::path::PathBuf>, bool),
     /// The debug colour of ground no tile covers, `set_uncovered_color`.
     uncovered_color: Option<[f64; 4]>,
     starfield: StarfieldSubsystem,
@@ -422,13 +422,12 @@ pub struct MapEngine {
     scene: SceneSettings,
     /// The darkness the app set over the style's, `None` while the style's holds (`set_darkness`).
     app_darkness: Option<f64>,
-    /// The ids of the models of the model tiles the app has hidden (`set_hidden_model_ids`).
+    /// The ids of the models of the building tiles the app has hidden (`set_hidden_model_ids`).
     hidden_model_ids: Arc<std::collections::BTreeSet<String>>,
-    /// The tiles the app gives in place of the sources' (`set_local_tiles`).
-    local_model_tiles: LocalTiles,
+    /// The building tiles the app gives in place of the source's (`set_local_tiles`).
     local_building_tiles: LocalTiles,
-    /// The refreshes on their way: each by its ticket, with whether it waits for the models' tiles and for the buildings'.
-    tile_refreshes: Vec<(u64, bool, bool)>,
+    /// The tickets of the refreshes of the building tiles on their way.
+    tile_refreshes: Vec<u64>,
     /// The refreshes that ended, until the host takes them (`take_tile_refreshes`).
     tile_refreshes_ended: Vec<(u64, Refreshed)>,
     last_refresh_ticket: u64,
@@ -718,7 +717,7 @@ impl MapEngine {
             model_files: Arc::new(DiskFiles),
             model_tiles: None,
             model_archive: settings.model_archive.clone(),
-            model_cache: (tiles.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch),
+            road_cache: (tiles.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch),
             road_tiles: None,
             road_archive: settings.road_archive.clone(),
             uncovered_color: None,
@@ -727,7 +726,6 @@ impl MapEngine {
             scene,
             app_darkness: None,
             hidden_model_ids: Arc::default(),
-            local_model_tiles: LocalTiles::default(),
             local_building_tiles,
             tile_refreshes: Vec::new(),
             tile_refreshes_ended: Vec::new(),
@@ -832,7 +830,7 @@ impl MapEngine {
         self.scene = scene;
     }
 
-    /// How dark it is for the models of the model archive, 0 for the day
+    /// How dark it is for the models of the map's buildings, 0 for the day
     /// and 1 for the night, over the style's
     /// (`ModelLightingSettings::darkness`) and through a change of the
     /// style, until `None` gives it back to the style. A value outside the
@@ -847,7 +845,7 @@ impl MapEngine {
         }
     }
 
-    /// Leaves the models of `ids` out of the model tiles, their shadows too,
+    /// Leaves the models of `ids` out of the tiles, their shadows too,
     /// and draws every other: the set takes the place of the last one, and
     /// an empty one brings every model back. The ids are the ones the model
     /// tiles carry (`way/123`), and they hold for every tile of every zoom,
@@ -867,8 +865,8 @@ impl MapEngine {
         &self.hidden_model_ids
     }
 
-    /// Reads the model tiles again, for a server whose tiles may have
-    /// changed (the Swift engine's `ImmersiveMapModelTilesController.refresh`).
+    /// Reads the building tiles again, which carry the models, for a server
+    /// whose tiles may have changed (the Swift engine's `ImmersiveMapModelTilesController.refresh`).
     /// The tiles in view draw as they are until their new contents are on
     /// the GPU, and give way to them between two frames, with no rise out
     /// of the ground. Each is asked for by its ETag, so one that has not
@@ -877,19 +875,17 @@ impl MapEngine {
     /// the server has them. Other request headers in the settings read the
     /// tiles again in this way by themselves.
     ///
-    /// Answers a ticket: `take_tile_refreshes` names it once every model
+    /// Answers a ticket: `take_tile_refreshes` names it once every building
     /// tile in view has its answer and a frame has drawn the new ones.
     pub fn refresh_model_tiles(&mut self) -> u64 {
-        if let Some(tiles) = &mut self.model_tiles {
-            tiles.refresh();
-        }
-        self.await_tile_refresh(true, false)
+        self.flat_tiles.refresh_building_tiles();
+        self.await_tile_refresh()
     }
 
-    /// Draws tiles of the app's own in place of the ones the sources have
-    /// at the same addresses: the model tiles' and the building tiles', of
-    /// the same formats, each with its bytes inflated, empty for a tile
-    /// with nothing in it. The tiles given take the place of all those
+    /// Draws building tiles of the app's own in place of the ones the source
+    /// has at the same addresses, of the same format, with the models in them
+    /// or without, each with its bytes inflated, empty for a tile with nothing
+    /// in it. The tiles given take the place of all those
     /// given before. An address no longer given is the source's again. What
     /// is drawn at an address stays until its new tile is on the GPU, and
     /// no other tile is asked for. The tiles stay through a change of the
@@ -897,21 +893,18 @@ impl MapEngine {
     ///
     /// Answers a ticket as `refresh_model_tiles` does, `None` when the
     /// tiles are the ones given before.
-    pub fn set_local_tiles(&mut self, models: impl IntoIterator<Item = (VersionedTile, Vec<u8>)>, buildings: impl IntoIterator<Item = (VersionedTile, Vec<u8>)>) -> Option<u64> {
-        let (models, buildings) = (self.local_model_tiles.set(models), self.local_building_tiles.set(buildings));
-        if models.is_empty() && buildings.is_empty() {
+    pub fn set_local_tiles(&mut self, buildings: impl IntoIterator<Item = (VersionedTile, Vec<u8>)>) -> Option<u64> {
+        let changed = self.local_building_tiles.set(buildings);
+        if changed.is_empty() {
             return None;
         }
-        if let Some(tiles) = &mut self.model_tiles {
-            tiles.refresh_tiles(&models);
-        }
-        self.flat_tiles.refresh_building_tiles(&buildings);
-        Some(self.await_tile_refresh(!models.is_empty(), !buildings.is_empty()))
+        self.flat_tiles.refresh_building_tiles_at(&changed);
+        Some(self.await_tile_refresh())
     }
 
-    fn await_tile_refresh(&mut self, models: bool, buildings: bool) -> u64 {
+    fn await_tile_refresh(&mut self) -> u64 {
         self.last_refresh_ticket += 1;
-        self.tile_refreshes.push((self.last_refresh_ticket, models, buildings));
+        self.tile_refreshes.push(self.last_refresh_ticket);
         self.last_refresh_ticket
     }
 
@@ -927,20 +920,9 @@ impl MapEngine {
         if self.tile_refreshes.is_empty() {
             return;
         }
-        let models = self.model_tiles.as_ref().map_or(Some(Refreshed::Current), ModelTilesSubsystem::refreshed);
-        let buildings = self.flat_tiles.building_tiles_refreshed();
-        let ended = &mut self.tile_refreshes_ended;
-        self.tile_refreshes.retain(|&(ticket, of_models, of_buildings)| {
-            let outcome = match (of_models.then_some(models), of_buildings.then_some(buildings)) {
-                (Some(models), Some(buildings)) => models.zip(buildings).map(|(models, buildings)| models.and(buildings)),
-                (Some(outcome), None) | (None, Some(outcome)) => outcome,
-                (None, None) => Some(Refreshed::Current),
-            };
-            outcome.is_none_or(|outcome| {
-                ended.push((ticket, outcome));
-                false
-            })
-        });
+        if let Some(outcome) = self.flat_tiles.building_tiles_refreshed() {
+            self.tile_refreshes_ended.extend(self.tile_refreshes.drain(..).map(|ticket| (ticket, outcome)));
+        }
     }
 
     /// The darkness the frames draw by: the app's, or the style's while the app has set none.
@@ -1325,24 +1307,18 @@ impl MapEngine {
         self.scene_models.as_ref().map_or(0, SceneModelsSubsystem::pending)
     }
 
-    /// The model archive's tiles the last frame wanted.
-    pub fn wanted_model_tiles(&self) -> usize {
-        self.model_tiles.as_ref().map_or(0, |tiles| tiles.stats().wanted)
+    /// The building tiles whose models stand in the last frame, in view or
+    /// not. None is on its way alone: a tile's models come with its buildings
+    /// (`pending_tiles`).
+    pub fn standing_model_tiles(&self) -> usize {
+        self.model_tiles.as_ref().map_or(0, |tiles| tiles.stats().standing)
     }
 
-    /// The model archive's tiles the last frame wanted that are not in yet.
-    pub fn pending_model_tiles(&self) -> usize {
-        self.model_tiles.as_ref().map_or(0, ModelTilesSubsystem::pending)
-    }
-
-    /// Lets go of the models, the model tiles and the building tiles the last frame did not draw: the system is short of memory.
+    /// Lets go of the app's models, the building tiles and the road tiles the last frame did not draw: the system is short of memory.
     pub fn trim_models(&mut self) {
         self.flat_tiles.trim_buildings();
         if let Some(models) = &mut self.scene_models {
             models.trim();
-        }
-        if let Some(tiles) = &mut self.model_tiles {
-            tiles.trim();
         }
         if let Some(tiles) = &mut self.road_tiles {
             tiles.trim();
@@ -1354,18 +1330,12 @@ impl MapEngine {
         self.road_tiles.as_ref().map_or(0, RoadTilesSubsystem::pending)
     }
 
-    /// The model archive's tiles, for a test that draws them its own way.
-    pub fn model_tiles_mut(&mut self) -> Option<&mut ModelTilesSubsystem> {
-        self.ensure_model_tiles();
-        self.model_tiles.as_mut()
-    }
-
     /// Makes what draws the road tiles, for a map whose settings name a source of them.
     fn ensure_road_tiles(&mut self) {
         if self.road_tiles.is_some() || !self.road_archive.draws() {
             return;
         }
-        let (cache_dir, clears) = self.model_cache.clone();
+        let (cache_dir, clears) = self.road_cache.clone();
         match RoadTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.share_casters(), self.flat_tiles.standing_bindings(), self.flat_tiles.drawn_roads(), &self.road_archive, cache_dir, clears) {
             Ok(made) => self.road_tiles = Some(made),
             Err(error) => {
@@ -1376,20 +1346,18 @@ impl MapEngine {
         }
     }
 
-    /// Makes what draws the model tiles, for a map whose settings name a source of them.
+    /// Makes what draws the models, for a map whose settings turn them on.
     fn ensure_model_tiles(&mut self) {
         if self.model_tiles.is_some() || self.model_archive.source.is_none() {
             return;
         }
-        let (cache_dir, clears) = self.model_cache.clone();
-        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.share_casters(), self.flat_tiles.standing_bindings(), self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds, cache_dir, clears) {
+        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.share_casters(), self.flat_tiles.standing_bindings(), self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds) {
             Ok(mut made) => {
                 made.set_hidden_model_ids(self.hidden_model_ids.clone());
-                made.set_local_tiles(self.local_model_tiles.clone());
                 self.model_tiles = Some(made);
             }
             Err(error) => {
-                log::error!("the model tiles were not made: {error}");
+                log::error!("what draws the models was not made: {error}");
                 // Not tried again with every frame.
                 self.model_archive.source = None;
             }
@@ -1534,7 +1502,6 @@ impl MapEngine {
             || self.tile_depth.resolve(self.flat_tiles.source_max_zoom()) != self.settings.maximum_zoom_level
             || self.tile_grid.as_ref().is_some_and(TileGridSubsystem::is_loading)
             || self.scene_models.as_ref().is_some_and(SceneModelsSubsystem::is_loading)
-            || self.model_tiles.as_ref().is_some_and(ModelTilesSubsystem::is_loading)
             || self.road_tiles.as_ref().is_some_and(RoadTilesSubsystem::is_loading)
             || self.app_layers.as_ref().is_some_and(LayersSubsystem::is_loading)
             // A refresh ends on a frame: one is drawn until it has.
@@ -1591,11 +1558,10 @@ impl MapEngine {
     /// it the tile is not asked for until the next gesture, and the map
     /// stands with its hole.
     pub fn retry_after(&mut self) -> Option<std::time::Duration> {
-        // The models' files and the model archive's tiles wait out their pauses too.
+        // The models' files and the road tiles wait out their pauses too.
         let models = self.scene_models.as_ref().and_then(SceneModelsSubsystem::retry_after);
-        let model_tiles = self.model_tiles.as_ref().and_then(ModelTilesSubsystem::retry_after);
         let road_tiles = self.road_tiles.as_ref().and_then(RoadTilesSubsystem::retry_after);
-        [self.flat_tiles.retry_after(), models, model_tiles, road_tiles].into_iter().flatten().min()
+        [self.flat_tiles.retry_after(), models, road_tiles].into_iter().flatten().min()
     }
 
     /// The network is back after being away, which the host hears from the
@@ -1604,9 +1570,8 @@ impl MapEngine {
     /// to half a minute offline. Returns whether there were any, and the
     /// host draws a frame then.
     pub fn network_returned(&mut self) -> bool {
-        let model_tiles = self.model_tiles.as_mut().is_some_and(ModelTilesSubsystem::network_returned);
         let road_tiles = self.road_tiles.as_mut().is_some_and(RoadTilesSubsystem::network_returned);
-        self.flat_tiles.network_returned() || model_tiles || road_tiles
+        self.flat_tiles.network_returned() || road_tiles
     }
 
     /// Whether labels are fading in or out, buildings rising out of the
@@ -2143,7 +2108,7 @@ impl MapEngine {
         self.is_fading() && !self.animated_zoom.is_settling() && !self.pins.as_ref().is_some_and(PinsSubsystem::is_animating) && !self.models_move() && !self.flat_tiles.is_rising()
     }
 
-    /// Whether a model of the app moves, or a tile of the model archive comes up out of the ground.
+    /// Whether a model of the app moves, or the models of a tile come up out of the ground.
     fn models_move(&self) -> bool {
         self.scene_models.as_ref().is_some_and(SceneModelsSubsystem::is_animating) || self.model_tiles.as_ref().is_some_and(ModelTilesSubsystem::is_rising)
     }
@@ -2239,7 +2204,7 @@ impl MapEngine {
 
     /// Draws a frame, and says whether the window took it.
     fn draw_frame(&mut self) -> Result<(FrameStats, bool), EngineError> {
-        // The model tiles are made by the first frame that draws from their zoom.
+        // What draws the models is made by the first frame that draws from their zoom.
         if self.model_tiles.is_none() && self.model_archive.source.is_some() && self.camera.planning_zoom() >= self.model_archive.minimum_zoom && !self.is_spherical() {
             self.ensure_model_tiles();
         }
@@ -2327,7 +2292,9 @@ impl MapEngine {
         self.shadow_targets.prepare_shade(shadows.as_ref().and_then(|shadows| shadows.shade.map(|shade| shade.resolution)))?;
         let (shadow_map, shadow_mask) = (self.shadow_targets.map().clone(), self.shadow_targets.mask().clone());
         let shade_coverage = self.shadow_targets.shade_coverage().cloned();
-        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), animated_zoom, view: &view, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, model_lighting, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask, shade_coverage: shade_coverage.as_ref(), ground: ground.as_ref() };
+        // The models draw from the building tiles, and before the map's tiles, which draw the buildings.
+        let buildings = self.flat_tiles.place_buildings(&view, self.camera.planning_zoom(), self.model_archive.source.is_some());
+        let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), animated_zoom, view: &view, buildings: &buildings, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, model_lighting, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask, shade_coverage: shade_coverage.as_ref(), ground: ground.as_ref() };
         let clear_color = frame_clear_color(globe_handover, &self.scene.space, self.camera.planning_zoom(), self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))).map(|value| value as f32);
         let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield];
         // Before the tiles, which read what of the models casts into the light's windows.

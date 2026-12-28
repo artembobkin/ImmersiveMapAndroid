@@ -68,13 +68,6 @@ pub enum Refreshed {
     Incomplete,
 }
 
-impl Refreshed {
-    /// The outcome of two refreshes waited for together.
-    pub fn and(self, other: Refreshed) -> Refreshed {
-        if self == Refreshed::Current { other } else { self }
-    }
-}
-
 /// What the source said of a tile.
 pub enum Fetched {
     /// The tile's bytes, of a source that tells no upload from another.
@@ -193,24 +186,19 @@ pub struct VersionedTileStore<M: Send + Sync + 'static> {
     results: Results<M>,
     loading: usize,
     use_clock: u64,
-    /// Moves when a tile comes onto the GPU or leaves it.
-    resident_version: u64,
     /// How many times the source was said to have changed (`refresh`).
     generation: u64,
     /// The tiles held, and the ones known empty, that were not asked for since the last refresh.
     stale: HashSet<Tile>,
     /// The loads of the stale tiles.
     reloads: HashMap<Tile, Reload>,
-    /// The tiles known empty that a refresh filled since the last frame, and the ones it had filled for that frame.
-    filled: HashSet<Tile>,
-    newly_filled: HashSet<Tile>,
     /// How a refresh would end by the last frame, `None` while a wanted tile has no answer.
     settled: Option<Refreshed>,
 }
 
 impl<M: Send + Sync + 'static> VersionedTileStore<M> {
     pub fn new(kind: Kind, fetcher: Fetcher, maker: Maker<M>, cost_limit: u64) -> VersionedTileStore<M> {
-        VersionedTileStore { kind, fetcher, maker: Arc::new(RwLock::new(Some(maker))), cost_limit, states: HashMap::new(), empty: HashSet::new(), stand_ins: HashMap::new(), wanted: HashSet::new(), workers: None, results: Arc::default(), loading: 0, use_clock: 0, resident_version: 0, generation: 0, stale: HashSet::new(), reloads: HashMap::new(), filled: HashSet::new(), newly_filled: HashSet::new(), settled: None }
+        VersionedTileStore { kind, fetcher, maker: Arc::new(RwLock::new(Some(maker))), cost_limit, states: HashMap::new(), empty: HashSet::new(), stand_ins: HashMap::new(), wanted: HashSet::new(), workers: None, results: Arc::default(), loading: 0, use_clock: 0, generation: 0, stale: HashSet::new(), reloads: HashMap::new(), settled: None }
     }
 
     /// This store in the place of `previous`, whose tiles stand in for its own until those are in.
@@ -234,11 +222,6 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
     /// The bytes the loaded tiles hold on the GPU.
     pub fn resident_cost(&self) -> u64 {
         self.states.values().map(|state| if let State::Ready { cost, .. } = state { *cost } else { 0 }).sum()
-    }
-
-    /// Moves when a tile comes onto the GPU or leaves it: what was planned over the tiles there holds while it stays.
-    pub fn resident_version(&self) -> u64 {
-        self.resident_version
     }
 
     /// Whether a tile is on the GPU, this store's own or one standing in.
@@ -330,15 +313,11 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
         // What the tile had until now gives way between two frames.
         if matches!(self.states.get(&tile), Some(State::Ready { .. })) {
             self.states.remove(&tile);
-            self.resident_version += 1;
         }
         match loaded {
             Loaded::Mesh { mesh, cost } => {
-                if self.empty.remove(&tile) {
-                    self.filled.insert(tile);
-                }
+                self.empty.remove(&tile);
                 self.states.insert(tile, State::Ready { mesh: Arc::new(mesh), cost, last_used: self.use_clock, etag });
-                self.resident_version += 1;
             }
             _ => {
                 if self.empty.len() >= MAXIMUM_REMEMBERED_EMPTY_TILES {
@@ -385,13 +364,6 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
         self.settled
     }
 
-    /// Whether this is the first frame with the contents a refresh found
-    /// for a tile known empty: the ground was in view already, and only the
-    /// source changed.
-    pub fn is_newly_filled(&self, tile: Tile) -> bool {
-        self.newly_filled.contains(&tile)
-    }
-
     /// The stale tiles neither this frame nor the last one wants are let go
     /// of. One the last frame held may be held again.
     fn forget_stale(&mut self, last_wanted: &HashSet<Tile>) {
@@ -399,9 +371,6 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
         for tile in gone {
             self.stale.remove(&tile);
             self.empty.remove(&tile);
-            if matches!(self.states.get(&tile), Some(State::Ready { .. })) {
-                self.resident_version += 1;
-            }
             self.states.remove(&tile);
             // A load on its way lands as a first one.
             if let Some(Reload::Loading { failures, generation }) = self.reloads.remove(&tile) {
@@ -422,9 +391,6 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
         self.wanted.extend(wanted);
         if !self.stale.is_empty() {
             self.forget_stale(&last_wanted);
-        }
-        if !self.newly_filled.is_empty() || !self.filled.is_empty() {
-            self.newly_filled = std::mem::take(&mut self.filled);
         }
         let mut is_waiting = false;
         for &tile in wanted {
@@ -474,7 +440,6 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
         }
         if !is_waiting && !wanted.is_empty() && !self.stand_ins.is_empty() {
             self.stand_ins.clear();
-            self.resident_version += 1;
         }
         self.settled = self.settle(wanted);
     }
@@ -520,7 +485,6 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
             }
             self.states.remove(&tile);
             total -= cost;
-            self.resident_version += 1;
         }
     }
 
@@ -633,7 +597,7 @@ impl<M: Send + Sync + 'static> Drop for VersionedTileStore<M> {
 mod tests {
     use super::*;
 
-    const KIND: Kind = crate::model_tiles::KIND;
+    const KIND: Kind = crate::road_tiles::KIND;
 
     fn tile(x: i32) -> Tile {
         Tile { z: 14, x, y: 0 }
@@ -890,11 +854,11 @@ mod tests {
         say(&script, tile(1), Scripted::Mesh(1, true));
         say(&script, tile(2), Scripted::Mesh(2, true));
         settle(&mut store, &[tile(1), tile(2)], now);
-        let version = store.resident_version();
+        let held = store.held_mesh(tile(1)).expect("the tile is in");
         say(&script, tile(1), Scripted::Unchanged);
         store.refresh_tiles(&[tile(1)]);
         assert_eq!(refreshed(&mut store, &[tile(1), tile(2)], now), (Refreshed::Current, vec![1, 2]));
-        assert_eq!(store.resident_version(), version, "nothing on the GPU changed");
+        assert!(store.held_mesh(tile(1)).is_some_and(|mesh| Arc::ptr_eq(&mesh, &held)), "nothing on the GPU changed");
         say(&script, tile(2), Scripted::Empty);
         store.refresh();
         assert_eq!(refreshed(&mut store, &[tile(1), tile(2)], now), (Refreshed::Current, vec![1]));
@@ -920,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_tile_a_refresh_fills_is_newly_filled_for_one_frame() {
+    fn a_refresh_fills_an_empty_tile() {
         let (mut store, script, _) = scripted();
         let now = Instant::now();
         settle(&mut store, &[tile(1)], now);
@@ -928,10 +892,7 @@ mod tests {
         say(&script, tile(1), Scripted::Mesh(1, true));
         store.refresh();
         assert_eq!(refreshed(&mut store, &[tile(1)], now), (Refreshed::Current, vec![1]));
-        assert!(store.is_newly_filled(tile(1)), "the frame that first draws it does not raise it out of the ground");
-        let (mut ready, mut pending) = (HashMap::new(), HashSet::new());
-        store.meshes(&[tile(1)], now, &mut ready, &mut pending);
-        assert!(!store.is_newly_filled(tile(1)));
+        assert!(!store.is_known_empty(tile(1)));
     }
 
     #[test]
@@ -954,6 +915,5 @@ mod tests {
         let (mut ready, mut pending) = (HashMap::new(), HashSet::new());
         store.meshes(&[], now, &mut ready, &mut pending);
         assert_eq!(store.refreshed(), Some(Refreshed::Current));
-        assert_eq!(Refreshed::Current.and(Refreshed::Incomplete), Refreshed::Incomplete);
     }
 }

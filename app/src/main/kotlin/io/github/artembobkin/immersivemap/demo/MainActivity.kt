@@ -234,7 +234,7 @@ class MainActivity : ComponentActivity() {
                 onDispose { removeOnNewIntentListener(listener) }
             }
             // One line once the view is settled: tiles drawn, nothing on its way in the last frame (tiles, terrain, model
-            // meshes, model tiles, layer meshes), every pin's picture in, and a short quiet after it. The frame says nothing
+            // meshes, layer meshes), every pin's picture in, and a short quiet after it. The frame says nothing
             // of the fades and the rises, but the map draws while one runs: the quiet is their end.
             LaunchedEffect(Unit) {
                 while (true) {
