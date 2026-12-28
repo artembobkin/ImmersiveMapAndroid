@@ -1031,6 +1031,7 @@ struct CoverageRepr {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct NetworkRepr {
     #[serde(rename = "tileURLTemplate")]
     tile_url_template: String,
