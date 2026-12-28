@@ -167,6 +167,34 @@ pub struct ShadowInput<'a> {
 /// again, for texels up to a tenth coarser.
 const RADIUS_MARGIN: f64 = 1.1;
 
+/// The far window's caster hole (`CasterHole`) as a share of the radius
+/// where the receivers start reading the far window (the near window's fade
+/// start), less the longest shadow a caster of `max_caster_height_meters`
+/// throws. The rest of the radius is the slack the camera spends before the
+/// far window is drawn again: about half a zoom level in, or 30% of the
+/// radius of travel.
+const FAR_CASTER_HOLE_SHARE: f64 = 0.7;
+
+/// A disc of the ground, in flat world xy, inside which no receiver reads
+/// the far window: the casters whose whole shadow falls in it are left out
+/// of the far window's pass (the web's `ShadowCasterHole`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CasterHole {
+    pub center: [f64; 2],
+    pub radius: f64,
+    /// The height in world units allowed for when the radius was reduced by
+    /// the longest shadow: something taller may throw past the disc.
+    pub max_caster_height: f64,
+}
+
+impl CasterHole {
+    /// Whether the rectangle lies wholly inside: its farthest corner does.
+    pub fn holds(&self, minimum: [f64; 2], maximum: [f64; 2]) -> bool {
+        let farthest = |axis: usize| (minimum[axis] - self.center[axis]).abs().max((maximum[axis] - self.center[axis]).abs());
+        farthest(0).hypot(farthest(1)) <= self.radius
+    }
+}
+
 /// A window of the light as the shaders sample it (`ShadowCascade`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ShadowWindow {
@@ -188,6 +216,8 @@ pub struct ShadowFrame {
     pub near: ShadowWindow,
     /// The far window, when its coverage reaches past the near one's.
     pub far: Option<ShadowWindow>,
+    /// The casters the far window is drawn without, `None` for one drawn whole.
+    pub far_hole: Option<CasterHole>,
     /// The side of each window's map, in texels.
     pub map_resolution: u32,
     /// The name of each window's fit: a map drawn under a name is right
@@ -352,6 +382,8 @@ struct FitInputs {
     softness: f64,
     /// How the pan reads along the light's axes: x, y and depth.
     pan: [f64; 3],
+    /// The pan itself, in world xy.
+    pan_shift: [f64; 2],
     strength: f64,
     tint: [f64; 3],
     /// How far the ground falls and rises about the plane, the plane among them.
@@ -441,6 +473,7 @@ impl FitInputs {
             softness: shadows.softness.value_f64(input.zoom).clamp(SOFTNESS_RANGE.0, SOFTNESS_RANGE.1),
             // The depth is the view's z turned about.
             pan: [along(0), along(1), -along(2)],
+            pan_shift: [pan_x, pan_y],
             strength: strength * contrast,
             // The tint darkens a surface itself, so it eases out with the strength.
             tint: shadows.tint.value_f64(input.zoom).map(|value| 1.0 - contrast * (1.0 - value.clamp(0.0, 1.0))),
@@ -543,10 +576,32 @@ impl FitInputs {
         })
     }
 
+    /// Where the camera stands over the ground, in the coordinates that move with the map.
+    fn anchored_camera(&self) -> [f64; 2] {
+        [self.eye[0] - self.pan_shift[0], self.eye[1] - self.pan_shift[1]]
+    }
+
+    /// The far window's hole for this frame, in the coordinates that move
+    /// with the map: a disc about the camera's ground point. `None` without
+    /// a far window, or when nothing is left of the disc.
+    fn far_caster_hole(&self) -> Option<CasterHole> {
+        let (near, far) = (self.windows[0].as_ref()?, self.windows[1].as_ref()?);
+        let longest_shadow = far.spec.max_caster_height * self.light[0].hypot(self.light[1]) / self.light[2];
+        let radius = near.spec.radius * FADE_START_SHARE * FAR_CASTER_HOLE_SHARE - longest_shadow;
+        (radius > 0.0 && radius.is_finite()).then(|| CasterHole { center: self.anchored_camera(), radius, max_caster_height: far.spec.max_caster_height })
+    }
+
+    /// Whether this frame's receivers read the near window alone over the whole of a kept hole.
+    fn is_served_by(&self, hole: &CasterHole) -> bool {
+        let Some(near) = &self.windows[0] else { return false };
+        let camera = self.anchored_camera();
+        (camera[0] - hole.center[0]).hypot(camera[1] - hole.center[1]) + hole.radius <= near.spec.radius * FADE_START_SHARE
+    }
+
     /// The frame's shadows of the windows' fits, the near one's needed.
     fn frame(&self, fits: &[Option<AnchoredFit>; 2], names: [u64; 2]) -> Option<ShadowFrame> {
         let window = |slot: usize| self.window(fits[slot].as_ref()?, &self.windows[slot].as_ref()?.spec);
-        Some(ShadowFrame { near: window(0)?, far: window(1), map_resolution: self.map_resolution, fits: names, projection_direction: self.light, units_per_meter: self.units_per_meter, ground_softness: self.ground_softness, shade: self.shade, eye: self.eye, strength: self.strength, light_direction: self.sun, tint: self.tint })
+        Some(ShadowFrame { near: window(0)?, far: window(1), far_hole: None, map_resolution: self.map_resolution, fits: names, projection_direction: self.light, units_per_meter: self.units_per_meter, ground_softness: self.ground_softness, shade: self.shade, eye: self.eye, strength: self.strength, light_direction: self.sun, tint: self.tint })
     }
 }
 
@@ -560,10 +615,18 @@ fn resolve(input: &ShadowInput) -> Option<ShadowFrame> {
 /// The light's windows kept from frame to frame (`ShadowMapReuseController`).
 /// Each window is fitted and named on its own: the near one follows the
 /// camera closely and is fitted often, the far one is wide and seldom is.
+///
+/// The far window leaves out the casters whose whole shadow falls where the
+/// receivers read the near window alone (`FAR_CASTER_HOLE_SHARE`). The hole
+/// is part of what a window's name stands for: it is kept with the fit, and
+/// when the camera's near disc no longer holds it the window takes another
+/// hole and another name, so its map is drawn anew.
 #[derive(Debug, Default)]
 pub struct ShadowWindows {
     fits: [Option<AnchoredFit>; 2],
     names: [u64; 2],
+    /// The hole of the far window's name, in the coordinates that move with the map.
+    far_hole: Option<CasterHole>,
     /// Whether the last frame put the far window's fit off.
     far_put_off: bool,
     /// The size of the flat world the kept fits are measured in.
@@ -583,6 +646,7 @@ impl ShadowWindows {
         }
         let inputs = FitInputs::new(input)?;
         let (mut near_fitted, mut far_put_off) = (false, false);
+        let far_name = self.names[1];
         for slot in 0..2 {
             if inputs.windows[slot].is_none() {
                 self.fits[slot] = None;
@@ -608,7 +672,18 @@ impl ShadowWindows {
             near_fitted |= slot == 0;
         }
         self.far_put_off = far_put_off;
-        inputs.frame(&self.fits, self.names)
+        let is_broken = self.far_hole.is_some_and(|hole| !inputs.is_served_by(&hole));
+        if self.fits[1].is_none() {
+            self.far_hole = None;
+        } else if self.names[1] != far_name {
+            self.far_hole = inputs.far_caster_hole();
+        } else if is_broken {
+            self.far_hole = inputs.far_caster_hole();
+            self.names[1] += 1;
+        }
+        let mut frame = inputs.frame(&self.fits, self.names)?;
+        frame.far_hole = self.far_hole.map(|hole| CasterHole { center: [hole.center[0] + inputs.pan_shift[0], hole.center[1] + inputs.pan_shift[1]], ..hole });
+        Some(frame)
     }
 }
 
@@ -799,11 +874,39 @@ mod tests {
         let far_step = first.near.fade_end_distance * 2.0 / half;
         let third = frame_at([0.312 + far_step, -0.144], 0.31, false);
         assert_ne!(third.fits[0], first.fits[0]);
-        // The far window, left on the same frame, waits a frame for its turn.
-        assert_eq!(third.fits[1], first.fits[1]);
+        // The far window, left on the same frame, waits a frame for its turn,
+        // but not with the hole it had: the camera reads it there now.
+        assert_ne!(third.fits[1], first.fits[1]);
         let fourth = frame_at([0.312 + far_step, -0.144], 0.31, true);
         assert_eq!(fourth.fits[0], third.fits[0]);
-        assert_ne!(fourth.fits[1], first.fits[1]);
+        assert_ne!(fourth.fits[1], third.fits[1]);
+    }
+
+    /// The far window's hole stays where the map is, and serves while the near window alone is read over it.
+    #[test]
+    fn the_far_windows_caster_hole_is_glued_to_the_map() {
+        let (mut shadows, light) = day();
+        let latitude = map_geo::projection::latitude_from_normalized_world_y(0.5);
+        let units_per_meter = map_geo::projection::world_units_per_meter(latitude, MAP_SIZE);
+        let eye = [0.2, -0.35, 0.7];
+        let distance = 0.8077_f64;
+        let coverage = |distances: f64| serde_json::from_value::<ZoomCurve>(serde_json::json!(distances * distance / units_per_meter)).expect("a constant");
+        (shadows.near_coverage_meters, shadows.far_coverage_meters) = (coverage(3.0), coverage(12.0));
+        let mut windows = ShadowWindows::default();
+        let first = windows.resolve(&input(&shadows, light, eye, SurfaceMode::Flat, ZOOM)).unwrap();
+        let hole = first.far_hole.expect("a hole");
+        assert!((hole.center[0] - eye[0]).abs() < 1e-9 && (hole.center[1] - eye[1]).abs() < 1e-9);
+        assert!(hole.radius > 0.0 && hole.radius < 3.0 * distance * FADE_START_SHARE * FAR_CASTER_HOLE_SHARE);
+        let step = 1e-6;
+        let moved = windows.resolve(&ShadowInput { flat_render_pan: [0.312 + step, -0.144], ..input(&shadows, light, eye, SurfaceMode::Flat, ZOOM) }).unwrap();
+        assert_eq!(moved.fits[1], first.fits[1]);
+        assert!((moved.far_hole.unwrap().center[0] - hole.center[0] - step * MAP_SIZE * 0.5).abs() < 1e-9);
+        // A near window of a third of the radius reads the far one over most of the hole.
+        let smaller = ShadowSettings { near_coverage_meters: coverage(1.0), ..shadows.clone() };
+        let shrunk = windows.resolve(&input(&smaller, light, eye, SurfaceMode::Flat, ZOOM)).unwrap();
+        assert_ne!(shrunk.fits[1], first.fits[1]);
+        assert!(shrunk.far_hole.is_none_or(|hole| hole.radius < distance * FADE_START_SHARE));
+        assert_eq!(windows.resolve(&input(&smaller, light, eye, SurfaceMode::Flat, ZOOM)).unwrap().fits[1], shrunk.fits[1]);
     }
 
     #[test]

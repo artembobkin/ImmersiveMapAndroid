@@ -61,6 +61,7 @@ use model_tile::{CompactTile, ModelTileContents, ModelTileFormatError};
 use lighting::LIGHTING_BYTES;
 use planner::{Tile, TileState};
 
+use crate::shadows::CasterHole;
 use crate::frame::{FrameContext, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::scene_models::math::Volume;
@@ -149,27 +150,51 @@ pub struct ModelTileMesh {
 struct ShadowMesh {
     vertices: Buffer,
     indices: Buffer,
-    /// The models that cast, each with its run of the indices, in their order.
-    models: Vec<(String, Range<u32>)>,
+    /// The models that cast, in the order of their runs.
+    models: Vec<ShadowModel>,
+}
+
+/// A model that casts a shadow of its own.
+#[derive(Debug, Clone, PartialEq)]
+struct ShadowModel {
+    id: String,
+    /// Its run of the shadow indices.
+    indices: Range<u32>,
+    /// Its box, in tile space.
+    bounds_minimum: [f32; 3],
+    bounds_maximum: [f32; 3],
+}
+
+impl ShadowModel {
+    /// Whether the model's whole shadow falls in a hole of the shadow map's
+    /// far window, of a tile placed at `origin` by `scale`. A model taller
+    /// than the hole allows for may throw past it.
+    fn is_inside(&self, hole: &CasterHole, origin: [f64; 2], scale: f64) -> bool {
+        let at = |bounds: &[f32; 3]| [origin[0] + f64::from(bounds[0]) * scale, origin[1] + f64::from(bounds[1]) * scale];
+        f64::from(self.bounds_maximum[2]) * scale <= hole.max_caster_height && hole.holds(at(&self.bounds_minimum), at(&self.bounds_maximum))
+    }
 }
 
 /// The models of a tile that cast a shadow of their own, each with whole
 /// triangles inside the tile's `index_count` shadow indices. A model is given
-/// by its id, its first shadow index and its count of them.
-fn shadow_ranges<'a>(models: impl Iterator<Item = (&'a str, usize, usize)>, index_count: usize) -> Vec<(String, Range<u32>)> {
-    let mut ranges: Vec<(String, Range<u32>)> =
-        models.filter(|(_, first, count)| *count > 0 && first % 3 == 0 && count % 3 == 0 && first + count <= index_count).map(|(id, first, count)| (id.to_owned(), first as u32..(first + count) as u32)).collect();
-    ranges.sort_by_key(|(_, range)| range.start);
+/// by its id, its first shadow index and its count of them, and its box.
+fn shadow_ranges<'a>(models: impl Iterator<Item = (&'a str, usize, usize, [[f32; 3]; 2])>, index_count: usize) -> Vec<ShadowModel> {
+    let mut ranges: Vec<ShadowModel> = models
+        .filter(|(_, first, count, _)| *count > 0 && first % 3 == 0 && count % 3 == 0 && first + count <= index_count)
+        .map(|(id, first, count, [bounds_minimum, bounds_maximum])| ShadowModel { id: id.to_owned(), indices: first as u32..(first + count) as u32, bounds_minimum, bounds_maximum })
+        .collect();
+    ranges.sort_by_key(|model| model.indices.start);
     ranges
 }
 
-/// The runs of the shadow meshes of the models that are not in `hidden`, neighbours in one.
-fn shadow_runs_without(models: &[(String, Range<u32>)], hidden: &BTreeSet<String>) -> Vec<Range<u32>> {
+/// The runs of the shadow meshes of the models `casts` takes, neighbours in one.
+fn shadow_runs(models: &[ShadowModel], casts: impl Fn(&ShadowModel) -> bool) -> Vec<Range<u32>> {
     let mut runs: Vec<Range<u32>> = Vec::new();
-    for (id, range) in models {
-        if hidden.contains(id) {
+    for model in models {
+        if !casts(model) {
             continue;
         }
+        let range = &model.indices;
         match runs.last_mut() {
             Some(last) if last.end == range.start => last.end = range.end,
             _ => runs.push(range.clone()),
@@ -267,7 +292,7 @@ impl Maker {
             contents.models.iter().map(|model| (model.id.as_str(), model.first_index, model.index_count, model.first_vertex, CompactTile::draw_height(model.bounds_maximum[2], model.latitude, contents.zoom))),
             contents.indices.len(),
         );
-        let shadow_models = shadow_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_shadow_index, model.shadow_index_count)), contents.shadow_indices.len());
+        let shadow_models = shadow_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_shadow_index, model.shadow_index_count, [model.bounds_minimum, model.bounds_maximum])), contents.shadow_indices.len());
         let mut shadow_bytes = 0;
         let shadow = if shadow_models.is_empty() {
             None
@@ -993,17 +1018,23 @@ impl ModelTilesSubsystem {
             // their shadow meshes, in the camera's view or not: a shadow
             // falls where its model is not.
             if let Some(shadow) = mesh.shadow.as_ref().filter(|_| height_scale >= 1.0) {
-                let shadow_runs = shadow_runs_without(&shadow.models, &self.hidden);
+                let every_run = shadow_runs(&shadow.models, |model| !self.hidden.contains(&model.id));
                 for (window, light) in lights.iter().enumerate() {
                     let Some((light_projection_view, light_volume)) = light else { continue };
-                    if shadow_runs.is_empty() || !light_volume.holds_sphere(center, radius) {
+                    if every_run.is_empty() || !light_volume.holds_sphere(center, radius) {
+                        continue;
+                    }
+                    // The far window goes without the models whose shadow no receiver reads from it.
+                    let hole = shadows.and_then(|shadows| shadows.far_hole.as_ref()).filter(|_| window == 1);
+                    let shadow_runs = hole.map_or_else(|| every_run.clone(), |hole| shadow_runs(&shadow.models, |model| !self.hidden.contains(&model.id) && !model.is_inside(hole, [placed[12], placed[13]], scale)));
+                    if shadow_runs.is_empty() {
                         continue;
                     }
                     let record = (self.records.len() / DRAW_BYTES) as u32;
                     push_record(&mut self.records, &matrix::multiply(light_projection_view, &model), 0.0);
                     // What the tile casts on the map, whatever the camera does.
                     (Arc::as_ptr(mesh) as usize, drawn_tile.wrap, &shadow_runs).hash(&mut caster_contents[window]);
-                    self.caster_items[window].push((mesh.clone(), record, shadow_runs.clone()));
+                    self.caster_items[window].push((mesh.clone(), record, shadow_runs));
                 }
             }
             if !volume.holds_sphere(center, radius) {
@@ -1164,11 +1195,18 @@ mod tests {
     #[test]
     fn the_models_with_shadow_meshes_cast_by_them() {
         // A house with no shadow mesh, two objects with two and three triangles, and one whose range is no triangles.
-        let models = shadow_ranges([("house", 0, 0), ("pier", 6, 9), ("bridge", 0, 6), ("broken", 15, 4)].into_iter(), 19);
-        assert_eq!(models, [("bridge".to_owned(), 0..6), ("pier".to_owned(), 6..15)]);
-        assert_eq!(shadow_runs_without(&models, &BTreeSet::new()), vec![0..15]);
-        assert_eq!(shadow_runs_without(&models, &BTreeSet::from(["bridge".to_owned()])), vec![6..15]);
-        assert!(shadow_runs_without(&models, &BTreeSet::from(["bridge".to_owned(), "pier".to_owned()])).is_empty());
+        let (near, far) = ([[0.0; 3], [10.0, 10.0, 5.0]], [[90.0, 0.0, 0.0], [100.0, 10.0, 5.0]]);
+        let models = shadow_ranges([("house", 0, 0, near), ("pier", 6, 9, far), ("bridge", 0, 6, near), ("broken", 15, 4, near)].into_iter(), 19);
+        assert_eq!(models.iter().map(|model| (model.id.as_str(), model.indices.clone())).collect::<Vec<_>>(), [("bridge", 0..6), ("pier", 6..15)]);
+        let without = |hidden: &[&str]| shadow_runs(&models, |model| !hidden.contains(&model.id.as_str()));
+        assert_eq!(without(&[]), vec![0..15]);
+        assert_eq!(without(&["bridge"]), vec![6..15]);
+        assert!(without(&["bridge", "pier"]).is_empty());
+        // The far window leaves out the one inside its hole, unless it is taller than the hole allows for.
+        let hole = |max_caster_height: f64| CasterHole { center: [100.0, 200.0], radius: 40.0, max_caster_height };
+        let outside = |hole: CasterHole| shadow_runs(&models, |model| !model.is_inside(&hole, [100.0, 200.0], 2.0));
+        assert_eq!(outside(hole(10.0)), vec![6..15]);
+        assert_eq!(outside(hole(9.0)), vec![0..15]);
         assert_eq!(CompactTile::SHADOW_VERTEX_STRIDE, 8);
     }
 

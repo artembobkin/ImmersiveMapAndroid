@@ -2235,7 +2235,12 @@ impl FlatTilesSubsystem {
                 let [ox, oy, size] = source.square;
                 let buildings = &self.drawn_buildings[source.buildings];
                 // What lies outside the window's square in the light's view casts outside it too.
-                let quarters = buildings::visible_quarters(&window.light_projection_view, ox, oy, size, source.heights, source.quarters, buildings.tile.by_quarters());
+                let mut quarters = buildings::visible_quarters(&window.light_projection_view, ox, oy, size, source.heights, source.quarters, buildings.tile.by_quarters());
+                // The hole holds the longest shadow on the plane: a building lifted
+                // by the relief may throw farther, down a slope, and always casts.
+                if let Some(hole) = shadows.far_hole.as_ref().filter(|_| slot == 1 && source.lifts.is_none()) {
+                    quarters = buildings::quarters_outside(hole, ox, oy, size, quarters, buildings.tile.by_quarters());
+                }
                 if quarters == 0 {
                     continue;
                 }

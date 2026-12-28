@@ -185,6 +185,25 @@ pub fn visible_quarters_within(projection_view: &[f64; 16], origin_x: f64, origi
     visible & QUARTERS_ALL
 }
 
+/// The quarters of `mask` not wholly inside a hole of the shadow map's far
+/// window (the web's `quartersOutsideDisc`), of a tile placed as in
+/// `visible_quarters`. A tile kept whole is tested whole.
+pub fn quarters_outside(hole: &crate::shadows::CasterHole, origin_x: f64, origin_y: f64, size: f64, mask: u8, by_quarters: bool) -> u8 {
+    let is_inside = |x: f64, y: f64, side: f64| hole.holds([x, y], [x + side, y + side]);
+    if !by_quarters {
+        return if is_inside(origin_x, origin_y, size) { 0 } else { mask };
+    }
+    let half = size / 2.0;
+    let mut outside = 0;
+    for quarter in 0..QUARTER_COUNT {
+        let (x, y) = (origin_x + (quarter & 1) as f64 * half, origin_y + if quarter >> 1 == 0 { half } else { 0.0 });
+        if mask & (1 << quarter) != 0 && !is_inside(x, y, half) {
+            outside |= 1 << quarter;
+        }
+    }
+    outside & QUARTERS_ALL
+}
+
 /// Whether two squares share ground: one holds the other, in the same world
 /// copy (the rise's hand-over).
 pub fn squares_overlap(a: &Slot, b: &Slot) -> bool {
@@ -508,6 +527,18 @@ mod tests {
         assert_eq!(visible_quarters(&identity, 5.0, 5.0, 2.0, [0.0, 0.1], QUARTERS_ALL, true), 0);
         assert_eq!(visible_quarters(&identity, 5.0, 5.0, 2.0, [0.0, 0.1], QUARTERS_ALL, false), 0);
         assert_eq!(visible_quarters(&identity, -0.5, -0.5, 1.0, [0.0, 0.1], 0b0101, false), 0b0101);
+    }
+
+    /// A quarter is left out only when its farthest corner lies in the hole.
+    #[test]
+    fn the_quarters_inside_a_caster_hole_are_left_out() {
+        let outside = |center: [f64; 2], radius: f64, mask: u8, by_quarters: bool| quarters_outside(&crate::shadows::CasterHole { center, radius, max_caster_height: 1.0 }, 0.0, 0.0, 2.0, mask, by_quarters);
+        assert_eq!(outside([1.0, 1.0], 1.5, QUARTERS_ALL, true), 0);
+        assert_eq!(outside([0.0, 0.0], 1.5, QUARTERS_ALL, true), 0b1011, "the south-west quarter alone is inside");
+        assert_eq!(outside([0.0, 0.0], 1.2, QUARTERS_ALL, true), QUARTERS_ALL);
+        assert_eq!(outside([0.0, 0.0], 1.5, 0b0100, true), 0);
+        assert_eq!(outside([0.0, 0.0], 1.5, QUARTERS_ALL, false), QUARTERS_ALL);
+        assert_eq!(outside([1.0, 1.0], 1.5, QUARTERS_ALL, false), 0);
     }
 
     #[test]
