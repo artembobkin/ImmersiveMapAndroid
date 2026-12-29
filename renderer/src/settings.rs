@@ -400,15 +400,88 @@ impl From<RoadArchiveRepr> for RoadArchiveSettings {
     }
 }
 
-/// The map's buildings from zoom 13 on and how their tiles are kept: the
+/// How much of the modelled parts of the houses the engine takes: the
+/// settings file's `buildingTiles.partLimits` (the Swift engine's
+/// `ModelPartLimits`). A building tile may carry the parts its generated
+/// houses repeat (a window's surround, a rail, a fire escape), each shape
+/// once with the places it stands at, and a house without its parts is
+/// drawn by its painted walls.
+///
+/// The limits of a tile are checked when the tile loads, and a tile over
+/// one of them draws every house of its own painted. The limits of a frame
+/// are counted over the tiles drawn with parts, the nearest in view first,
+/// and the tiles past one of them keep their houses as the buildings' boxes
+/// for that frame. A caster of shadows counts twice, once more for the
+/// shadow pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelPartLimits {
+    /// The triangles the parts of one tile may draw, every placement of a shape counted (`tileTriangles`).
+    pub tile_triangles: u64,
+    /// The placements one tile may hold (`tilePlacements`).
+    pub tile_placements: u64,
+    /// The distinct shapes one tile may hold (`tileShapes`).
+    pub tile_shapes: u64,
+    /// The bytes the shapes and the placements of one tile may take (`tileBytes`).
+    pub tile_bytes: u64,
+    /// The triangles the parts may draw in one frame (`frameTriangles`). Applies live.
+    pub frame_triangles: u64,
+    /// The placements the parts may draw in one frame (`framePlacements`). Applies live.
+    pub frame_placements: u64,
+    /// The draw calls the parts may take in one frame (`frameDrawCalls`). Applies live.
+    pub frame_draw_calls: u64,
+}
+
+impl ModelPartLimits {
+    /// The limits a tile is loaded by, which the frame does not read: a
+    /// change of one of them loads the building tiles again, and a change
+    /// of the frame's alone loads nothing (the Swift `withFrameLimits(of:)`).
+    pub fn of_a_tile(&self) -> [u64; 4] {
+        [self.tile_triangles, self.tile_placements, self.tile_shapes, self.tile_bytes]
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelPartLimitsRepr {
+    #[serde(rename = "tileTriangles")]
+    tile_triangles: f64,
+    #[serde(rename = "tilePlacements")]
+    tile_placements: f64,
+    #[serde(rename = "tileShapes")]
+    tile_shapes: f64,
+    #[serde(rename = "tileBytes")]
+    tile_bytes: f64,
+    #[serde(rename = "frameTriangles")]
+    frame_triangles: f64,
+    #[serde(rename = "framePlacements")]
+    frame_placements: f64,
+    #[serde(rename = "frameDrawCalls")]
+    frame_draw_calls: f64,
+}
+
+impl From<ModelPartLimitsRepr> for ModelPartLimits {
+    fn from(repr: ModelPartLimitsRepr) -> ModelPartLimits {
+        let count = |value: f64| value.max(0.0) as u64;
+        ModelPartLimits {
+            tile_triangles: count(repr.tile_triangles),
+            tile_placements: count(repr.tile_placements),
+            tile_shapes: count(repr.tile_shapes),
+            tile_bytes: count(repr.tile_bytes),
+            frame_triangles: count(repr.frame_triangles),
+            frame_placements: count(repr.frame_placements),
+            frame_draw_calls: count(repr.frame_draw_calls),
+        }
+    }
+}
+
+/// The map's buildings from zoom 11 on and how their tiles are kept: the
 /// settings file's `buildingTiles`. The buildings come in tiles of their
-/// own, at zooms 13 to 16, with the 3D models of the tile's place in the
+/// own, at zooms 11 to 17, with the 3D models of the tile's place in the
 /// same tile (`tiles::building_tiles`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildingTilesSettings {
     /// Where the tiles are: a PMTiles archive (`archiveURL`), or a tile by
     /// its address (`tileURLTemplate`) where no archive is named. `None`
-    /// draws no buildings from zoom 13 on, and no models.
+    /// draws no buildings from zoom 11 on, and no models.
     pub source: Option<Location>,
     /// The headers sent with each request.
     pub request_headers: Vec<(String, String)>,
@@ -418,6 +491,8 @@ pub struct BuildingTilesSettings {
     pub memory_budget_in_bytes: u64,
     /// The disk the tiles read may take.
     pub disk_cache_size_in_bytes: u64,
+    /// How much of the modelled parts of a tile's houses the engine takes (`partLimits`).
+    pub part_limits: ModelPartLimits,
 }
 
 #[derive(Deserialize)]
@@ -432,6 +507,8 @@ struct BuildingTilesRepr {
     memory_budget_in_bytes: f64,
     #[serde(rename = "diskCacheSizeInBytes")]
     disk_cache_size_in_bytes: f64,
+    #[serde(rename = "partLimits")]
+    part_limits: ModelPartLimitsRepr,
 }
 
 impl From<BuildingTilesRepr> for BuildingTilesSettings {
@@ -441,6 +518,7 @@ impl From<BuildingTilesRepr> for BuildingTilesSettings {
             request_headers: repr.request_headers.into_iter().collect(),
             memory_budget_in_bytes: repr.memory_budget_in_bytes.max(0.0) as u64,
             disk_cache_size_in_bytes: repr.disk_cache_size_in_bytes.max(0.0) as u64,
+            part_limits: repr.part_limits.into(),
         }
     }
 }
@@ -543,7 +621,7 @@ pub struct MapSettings {
     pub tile_grid: TileGridSettings,
     /// The 3D models of the map's buildings and how they are drawn (`modelArchive`).
     pub model_archive: ModelArchiveSettings,
-    /// The map's buildings from zoom 13 on (`buildingTiles`).
+    /// The map's buildings from zoom 11 on (`buildingTiles`).
     pub building_tiles: BuildingTilesSettings,
     /// The roads as meshes and how they are drawn (`roadArchive`).
     pub road_archive: RoadArchiveSettings,
@@ -1612,6 +1690,13 @@ mod tests {
             ("buildingTiles.requestHeaders", r#"{"Authorization":"Bearer of-a-test"}"#),
             ("buildingTiles.memoryBudgetInBytes", "1048576"),
             ("buildingTiles.diskCacheSizeInBytes", "0"),
+            ("buildingTiles.partLimits.tileTriangles", "1000"),
+            ("buildingTiles.partLimits.tilePlacements", "200"),
+            ("buildingTiles.partLimits.tileShapes", "30"),
+            ("buildingTiles.partLimits.tileBytes", "4096"),
+            ("buildingTiles.partLimits.frameTriangles", "5000"),
+            ("buildingTiles.partLimits.framePlacements", "600"),
+            ("buildingTiles.partLimits.frameDrawCalls", "70"),
             ("tiles.network.maxConcurrentFetches", "7"),
             ("tiles.network.pendingRequestQueueCapacity", "0"),
             ("tiles.parsing.maximumConcurrentParses", "2"),
@@ -1754,6 +1839,7 @@ mod tests {
         let buildings = &settings.building_tiles;
         assert_eq!((&buildings.source, buildings.memory_budget_in_bytes, buildings.disk_cache_size_in_bytes), (&None, 1_048_576, 0));
         assert_eq!(buildings.request_headers, [("Authorization".to_owned(), "Bearer of-a-test".to_owned())]);
+        assert_eq!(buildings.part_limits, ModelPartLimits { tile_triangles: 1000, tile_placements: 200, tile_shapes: 30, tile_bytes: 4096, frame_triangles: 5000, frame_placements: 600, frame_draw_calls: 70 });
         let relief = &settings.ground_relief;
         assert_eq!((relief.is_enabled, relief.exaggeration, relief.appear_zoom, relief.collapse_zoom, relief.collapses_where_terrain_is_missing, relief.transition_seconds), (true, 1.5, 11.0, 14.5, false, 0.5));
         assert_eq!((relief.camera_terrain_zoom, relief.displacement_maximum_zoom, relief.maximum_concurrent_loads, relief.released_cache_bytes, relief.camera_clearance_metres, relief.casts_shadows), (11, 12, 6, 1_048_576, 30.0, false));
@@ -1814,14 +1900,14 @@ mod tests {
         assert_eq!(example.tile_source, TileArchiveLocation::Url("https://example.com/planet.pmtiles".to_owned()));
     }
 
-    /// The shipped files name the hosted models by address, drawn from camera zoom 13 and no nearer than they stand.
+    /// The shipped files name the hosted models by address, drawn from camera zoom 12 and no nearer than they stand.
     #[test]
     fn the_shipped_files_draw_the_hosted_models() {
         let models = MapSettings::day("en").model_archive;
         assert_eq!(models.source, Some(Location::Addresses("https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile".to_owned())));
         assert!(models.request_headers.is_empty());
         assert_eq!((models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (134_217_728, 536_870_912));
-        assert_eq!((models.minimum_zoom, models.distance_zoom_drop), (13.0, 2.0));
+        assert_eq!((models.minimum_zoom, models.distance_zoom_drop), (12.0, 2.0));
         assert_eq!([13.0, 14.0, 17.0].map(|zoom| models.depth_bias_at(zoom)), [0.0; 3]);
         assert_eq!(MapSettings::night("en").model_archive, models);
     }
@@ -1858,7 +1944,7 @@ mod tests {
         assert_eq!(source(&[("archiveURL", r#""https://tiles.immersivemap.dev/models.pmtiles""#)]), Some(Location::Archive("https://tiles.immersivemap.dev/models.pmtiles".to_owned())));
     }
 
-    /// The shipped files stand the hosted buildings from zoom 13 on.
+    /// The shipped files stand the hosted buildings from zoom 11 on, and take the parts of their houses within the limits they state.
     #[test]
     fn the_shipped_files_draw_the_hosted_buildings() {
         for settings in [MapSettings::day("en"), MapSettings::night("en")] {
@@ -1866,8 +1952,21 @@ mod tests {
             assert_eq!(buildings.source, Some(Location::Addresses("https://tiles.immersivemap.dev/buildings/2/{z}/{x}/{y}.mvt".to_owned())));
             assert_eq!((buildings.memory_budget_in_bytes, buildings.disk_cache_size_in_bytes), (64 << 20, 128 << 20));
             assert!(buildings.request_headers.is_empty());
-            assert_eq!((settings.scene.extrusion.buildings_minimum_zoom, settings.scene.extrusion.buildings_distance_zoom_drop), (13.0, 1.0));
+            assert_eq!((settings.scene.extrusion.buildings_minimum_zoom, settings.scene.extrusion.buildings_distance_zoom_drop), (11.0, 1.0));
+            assert_eq!(buildings.part_limits, ModelPartLimits { tile_triangles: 150_000, tile_placements: 32_768, tile_shapes: 512, tile_bytes: 4 << 20, frame_triangles: 320_000, frame_placements: 65_536, frame_draw_calls: 1024 });
         }
+    }
+
+    /// A limit of the parts is a setting of the file, and one under zero is none taken.
+    #[test]
+    fn the_part_limits_are_settings_of_the_file() {
+        let changes = [change("buildingTiles.partLimits.frameTriangles", "160000"), change("buildingTiles.partLimits.tileShapes", "0")];
+        let limits = MapSettings::from_style_file(&style_file_with(map_style_file::presets::DAY_FILE, &changes).unwrap(), "en").unwrap().building_tiles.part_limits;
+        let shipped = MapSettings::day("en").building_tiles.part_limits;
+        assert_eq!(limits, ModelPartLimits { frame_triangles: 160_000, tile_shapes: 0, ..shipped });
+        // The frame's limits alone load no tile again.
+        assert_eq!(ModelPartLimits { frame_triangles: 1, frame_placements: 2, frame_draw_calls: 3, ..shipped }.of_a_tile(), shipped.of_a_tile());
+        assert_ne!(limits.of_a_tile(), shipped.of_a_tile());
     }
 
     /// An archive goes before an address, an address is read where no archive is named, and neither is no source.
@@ -1897,7 +1996,7 @@ mod tests {
             serde_json::from_value::<SettingsRepr>(settings).is_err()
         };
         assert!(without("", "buildingTiles"));
-        assert!(["requestHeaders", "memoryBudgetInBytes", "diskCacheSizeInBytes"].iter().all(|name| without("buildingTiles", name)));
+        assert!(["requestHeaders", "memoryBudgetInBytes", "diskCacheSizeInBytes", "partLimits"].iter().all(|name| without("buildingTiles", name)));
     }
 
     #[test]

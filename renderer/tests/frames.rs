@@ -2198,7 +2198,9 @@ fn a_globe_in_a_transparent_space_is_opaque_itself() {
 fn a_frame_is_smoothed_after_it_is_drawn() {
     // Tilted over the city, where the buildings' edges are.
     let position = |engine: &mut MapEngine| engine.set_camera_position(55.752, 37.618, 15.9, 0.4, 1.0).expect("the city");
-    let Some(mut plain) = engine() else { return };
+    // The shipped files smooth their frames: the plain one is asked for.
+    let unsmoothed = || MapSettings { fxaa_enabled: false, ..day() };
+    let Some(mut plain) = engine_drawing(&tile_settings(), &unsmoothed()) else { return };
     position(&mut plain);
     frame_with_tiles(&mut plain);
     let drawn = plain.read_pixels().expect("offscreen");
@@ -2221,7 +2223,7 @@ fn a_frame_is_smoothed_after_it_is_drawn() {
     plain.set_settings(&MapSettings { fxaa_enabled: true, ..day() });
     validated_frame(&mut plain);
     assert_eq!(differing(&plain.read_pixels().expect("offscreen"), &after, 2), 0, "smoothed as the engine made so");
-    plain.set_settings(&day());
+    plain.set_settings(&unsmoothed());
     validated_frame(&mut plain);
     assert_eq!(differing(&plain.read_pixels().expect("offscreen"), &drawn, 2), 0, "and as drawn again");
 }
@@ -3078,6 +3080,138 @@ fn a_model_that_stands_in_for_no_building_casts_a_shadow_of_its_own() {
     assert!(differing_pixels(canopy, canopy_hidden) > 5_000, "and is not drawn");
 }
 
+/// The parts of the first two boxes of a tile (IMSI version 1): one shape,
+/// a square standing on its edge, at two places on the first box and one
+/// on the second, and once more on the first as what it casts by.
+fn parts_of_two_boxes(boxes: &[([f32; 4], f32, [u8; 4])]) -> Vec<u8> {
+    let mut bytes = b"IMSI".to_vec();
+    let word = |bytes: &mut Vec<u8>, value: u32| bytes.extend_from_slice(&value.to_le_bytes());
+    // The version, then the owners, the runs, the vertices, the indices and the placements, and the flag of the shadows.
+    for value in [1, 2, 3, 4, 6, 4, 1] {
+        word(&mut bytes, value);
+    }
+    for id in ["box 0", "box 1"] {
+        word(&mut bytes, id.len() as u32);
+        bytes.extend_from_slice(id.as_bytes());
+        bytes.extend_from_slice(&[0; 3]);
+    }
+    // A run: its owner, its six indices from the first, and its placements.
+    for (owner, count) in [(0, 2), (1, 1), (1 << 31, 1)] {
+        for value in [owner, 0, 6, count] {
+            word(&mut bytes, value);
+        }
+    }
+    for [right, up] in [[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
+        bytes.extend([right, up, 0.0].iter().flat_map(|value| value.to_le_bytes()));
+        // The normal, forward, then where on its material the vertex lies.
+        bytes.extend_from_slice(&[0, 0, 0x7F, 0]);
+        bytes.extend([right, up].iter().flat_map(|value| value.to_le_bytes()));
+    }
+    bytes.extend([0u32, 1, 2, 0, 2, 3].iter().flat_map(|index| index.to_le_bytes()));
+    for (of, lift) in [(0, 0.0f32), (0, 0.5), (1, 0.0), (0, 0.0)] {
+        let ([west, south, east, _], height, _) = boxes[of];
+        let size = east - west;
+        // The place, south of the box's wall, and the model's height. Its size, and a colour with no light.
+        let mut placement: Vec<u8> = [west, south - size * 0.1, height * lift, 10.0, size, height * 0.5, size].iter().flat_map(|value| value.to_le_bytes()).collect();
+        placement.extend_from_slice(&[40, 200, 90, model_tile::CompactTile::UNLIT]);
+        // No turn, no window, and the whole of its material.
+        placement.extend([1.0f32, 0.0].iter().flat_map(|value| value.to_le_bytes()));
+        placement.extend_from_slice(&[0; 8]);
+        placement.extend([0.0f32, 0.0, 1.0, 1.0].iter().flat_map(|value| value.to_le_bytes()));
+        bytes.extend_from_slice(&placement);
+    }
+    bytes
+}
+
+/// The parts a tile carries for its houses draw in the place of those
+/// houses' own pieces, a shape a draw, and cast where the tile says. The
+/// app's hidden models take their parts with them. Past the limits of a
+/// frame the houses with parts are not drawn and the others are, at once,
+/// and past the limits of a tile the tile is loaded again with its houses
+/// painted. What the frames draw is counted here, and that the GPU takes
+/// every one of them: the pictures are not looked at.
+#[test]
+fn the_parts_of_a_tiles_houses_draw_within_the_limits_of_a_frame_and_of_a_tile() {
+    use model_tile::CompactShadow;
+    let speck = |[west, south, east, north]: [f32; 4]| {
+        let (x, y, size) = ((west + east) * 0.5, (south + north) * 0.5, (east - west) * 0.05);
+        CompactShadow { positions: vec![[x, y, 0.0], [x + size, y, 0.0], [x, y + size, 0.0]], indices: vec![0, 1, 2] }
+    };
+    let archive = archive_of_tiles("parts", &[15], [255; 3], |zoom, x, y, boxes| {
+        let models = model_tile_casting(zoom, x, y, boxes, |at, square, _| (at == 0).then(|| speck(square)));
+        model_tile::building_tile::with_models_and_instances(&[], &models, &parts_of_two_boxes(boxes)).expect("a building tile")
+    });
+    let mut settings = day();
+    read_models(&mut settings, &archive);
+    settings.scene.extrusion.rise_seconds = 0.0;
+    let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
+    starless(&mut engine);
+    engine.set_frame_time(Some(10.0));
+    engine.set_camera_position(55.7539, 37.6208, 15.6, 0.4, 0.9).expect("Moscow");
+    let started = Instant::now();
+    while validated_frame(&mut engine).model_tiles.drawn == 0 {
+        assert!(started.elapsed() < Duration::from_secs(60), "the tile did not land in a minute");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let of = |stats: &map_renderer::FrameStats| (stats.model_tiles.drawn, stats.model_tiles.with_parts, stats.model_tiles.past_part_limits, stats.model_tiles.draw_calls);
+    // The boxes without parts are one draw, and the three placements of the one shape another.
+    let stats = frame_with_models(&mut engine);
+    assert_eq!(of(&stats), (1, 1, 0, 2), "{stats:?}");
+
+    // A hidden house takes its parts with it: the other's still draw.
+    engine.set_hidden_model_ids(["box 0".to_owned()]);
+    let stats = validated_frame(&mut engine);
+    assert_eq!(of(&stats), (1, 1, 0, 2), "{stats:?}");
+    engine.set_hidden_model_ids(["box 0".to_owned(), "box 1".to_owned()]);
+    let stats = validated_frame(&mut engine);
+    assert_eq!(of(&stats), (1, 0, 0, 1), "{stats:?}");
+    engine.set_hidden_model_ids(Vec::<String>::new());
+    assert_eq!(of(&validated_frame(&mut engine)), (1, 1, 0, 2));
+
+    // The tile's parts are five placements to a frame, the one that casts counted for two windows of the light.
+    let mut tight = settings.clone();
+    tight.building_tiles.part_limits.frame_placements = 4;
+    engine.set_settings(&tight);
+    let stats = validated_frame(&mut engine);
+    assert_eq!(of(&stats), (1, 0, 1, 1), "the houses with parts give way at once, and nothing is loaded: {stats:?}");
+    tight.building_tiles.part_limits.frame_placements = 5;
+    engine.set_settings(&tight);
+    assert_eq!(of(&validated_frame(&mut engine)), (1, 1, 0, 2));
+    // Farther than the tile's zoom its parts are not drawn, whatever the limits.
+    engine.set_camera_position(55.7539, 37.6208, 14.9, 0.4, 0.9).expect("farther");
+    let stats = frame_with_models(&mut engine);
+    assert_eq!((stats.model_tiles.with_parts, stats.model_tiles.draw_calls), (0, stats.model_tiles.drawn), "{stats:?}");
+    engine.set_camera_position(55.7539, 37.6208, 15.6, 0.4, 0.9).expect("Moscow");
+    assert_eq!(of(&frame_with_models(&mut engine)), (1, 1, 0, 2));
+
+    // Past the limits of a tile the tile is made again, its houses painted: one draw of them all.
+    let mut painted = settings.clone();
+    painted.building_tiles.part_limits.tile_placements = 4;
+    engine.set_settings(&painted);
+    let started = Instant::now();
+    loop {
+        let stats = frame_with_models(&mut engine);
+        if stats.model_tiles.with_parts == 0 {
+            assert_eq!(of(&stats), (1, 0, 0, 1), "{stats:?}");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "the tile was not made again in a minute: {stats:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // And with them again once the limit allows for them.
+    engine.set_settings(&settings);
+    let started = Instant::now();
+    loop {
+        let stats = frame_with_models(&mut engine);
+        if stats.model_tiles.with_parts == 1 {
+            assert_eq!(of(&stats), (1, 1, 0, 2), "{stats:?}");
+            break;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "the tile was not made again in a minute: {stats:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// The tile of `zoom` a coordinate lies in.
 fn tile_at(zoom: u32, latitude: f64, longitude: f64) -> (u32, u32) {
     let side = f64::from(1u32 << zoom);
@@ -3099,6 +3233,11 @@ fn model_archive_of(name: &str, zooms: &[u32], alphas: [u8; 3], tile_of: impl Fn
 
 /// The same archive, every tile of it with `buildings` beside its models.
 fn archive_with_models(name: &str, zooms: &[u32], alphas: [u8; 3], buildings: &[u8], tile_of: impl Fn(u32, u32, u32, &[([f32; 4], f32, [u8; 4])]) -> Vec<u8>) -> PathBuf {
+    archive_of_tiles(name, zooms, alphas, |zoom, x, y, boxes| model_tile::building_tile::with_models(buildings, &tile_of(zoom, x, y, boxes)).expect("a building tile"))
+}
+
+/// The same archive, each of its building tiles the bytes `data_of` gives for its boxes.
+fn archive_of_tiles(name: &str, zooms: &[u32], alphas: [u8; 3], data_of: impl Fn(u32, u32, u32, &[([f32; 4], f32, [u8; 4])]) -> Vec<u8>) -> PathBuf {
     let [latitude, longitude] = RED_SQUARE;
     let mut tiles = Vec::new();
     for &zoom in zooms {
@@ -3118,8 +3257,7 @@ fn archive_with_models(name: &str, zooms: &[u32], alphas: [u8; 3], buildings: &[
                 ([west, south, west + unit, south + unit], unit * (1.0 + at as f32 * 0.4), [red, green, blue, alphas[at % 3]])
             })
             .collect();
-        let data = model_tile::building_tile::with_models(buildings, &tile_of(zoom, x, y, &boxes)).expect("a building tile");
-        tiles.push(pmtiles::WriterTile { z: zoom as u8, x, y, data });
+        tiles.push(pmtiles::WriterTile { z: zoom as u8, x, y, data: data_of(zoom, x, y, &boxes) });
     }
     let folder = std::env::temp_dir().join(format!("immersivemap-model-archives-{}", std::process::id()));
     std::fs::create_dir_all(&folder).expect("a folder");

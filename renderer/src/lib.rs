@@ -52,7 +52,7 @@ pub use relief::settings::{GroundReliefEncoding, GroundReliefSettings, Immersive
 pub use relief::lifts::{TerrainSurroundings, TerrainSurroundingsKind};
 pub use map_camera::flight::{FlightAltitude, FlightRoute};
 pub use labels::prepare::LabelBaseSettings;
-pub use settings::{AttributionPosition, AttributionSettings, AttributionSize, BuildingTilesSettings, GestureSettings, LabelGlyphs, MapSettings, ModelArchiveSettings, RoadArchiveSettings, RenderLoopSettings, SettingsError, TileDepth, TileLoadingSettings};
+pub use settings::{AttributionPosition, AttributionSettings, AttributionSize, BuildingTilesSettings, GestureSettings, LabelGlyphs, MapSettings, ModelArchiveSettings, ModelPartLimits, RoadArchiveSettings, RenderLoopSettings, SettingsError, TileDepth, TileLoadingSettings};
 pub use scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit};
 pub use model_tiles::ModelTileStats;
 pub use road_tiles::RoadTileStats;

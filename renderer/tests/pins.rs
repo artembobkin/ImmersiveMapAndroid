@@ -51,6 +51,8 @@ fn settings() -> MapSettings {
     // The shipped file names the hosted models and the hosted buildings: the tests draw without the network.
     settings.model_archive.source = None;
     settings.building_tiles.source = None;
+    // The shipped file smooths its frames, and the tests read the pins' pixels as they are drawn.
+    settings.fxaa_enabled = false;
     settings
 }
 

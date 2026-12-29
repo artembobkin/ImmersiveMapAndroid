@@ -11,7 +11,7 @@
 //! The buildings are opaque geometry drawn straight into the world pass
 //! before the ground, which then fails its depth test under them. They
 //! raise the stencil's surface mask bit where they land, so nothing lying
-//! on the ground paints over them. They draw from zoom 13 on, on the flat
+//! on the ground paints over them. They draw from zoom 11 on, on the flat
 //! map only, and stand from a camera zoom on
 //! (`ExtrusionSettings::buildings_minimum_zoom`). Each tile's grow out of the
 //! ground from the frame they first stand in, and a tile taking over from

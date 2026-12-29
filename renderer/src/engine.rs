@@ -30,7 +30,7 @@
 //! (`TileSettings::with_overview`), is laid into the tiles of zooms 0 to 7,
 //! and its credit joins the tile source's (`visible_credits`).
 //!
-//! On the plane, from zoom 13 on, the buildings come in tiles of their own
+//! On the plane, from zoom 11 on, the buildings come in tiles of their own
 //! (`tiles::building_tiles`), from the source the style file names. From
 //! the zoom it names they stand out of the ground, rising when they first
 //! show. Their zoom and their rise are the scene's (`SceneSettings::extrusion`), and the host
@@ -409,6 +409,8 @@ pub struct MapEngine {
     /// that draws from the models' zoom, and the settings they are drawn by.
     model_tiles: Option<ModelTilesSubsystem>,
     model_archive: crate::settings::ModelArchiveSettings,
+    /// What the parts of the generated houses may cost a frame (`ModelPartLimits`).
+    part_limits: crate::settings::ModelPartLimits,
     /// The road tiles, made by the first frame that draws from the roads'
     /// zoom, the settings they are drawn by, and where they are kept on disk
     /// and whether that is emptied first.
@@ -717,6 +719,7 @@ impl MapEngine {
             model_files: Arc::new(DiskFiles),
             model_tiles: None,
             model_archive: settings.model_archive.clone(),
+            part_limits: settings.building_tiles.part_limits,
             road_cache: (tiles.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch),
             road_tiles: None,
             road_archive: settings.road_archive.clone(),
@@ -1056,8 +1059,11 @@ impl MapEngine {
         }
         self.flat_tiles.set_building_tiles(&settings.building_tiles);
         self.model_archive = settings.model_archive.clone();
+        // The limits of a frame hold from the next one on. Those of a tile load the building tiles again, above.
+        self.part_limits = settings.building_tiles.part_limits;
         if let Some(tiles) = &mut self.model_tiles {
             tiles.set_settings(&self.model_archive, self.scene.extrusion.rise_seconds);
+            tiles.set_part_limits(self.part_limits);
         }
         self.road_archive = settings.road_archive.clone();
         if let Some(tiles) = &mut self.road_tiles {
@@ -1351,7 +1357,7 @@ impl MapEngine {
         if self.model_tiles.is_some() || self.model_archive.source.is_none() {
             return;
         }
-        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.share_casters(), self.flat_tiles.standing_bindings(), self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.model_archive, self.scene.extrusion.rise_seconds) {
+        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.share_casters(), self.flat_tiles.standing_bindings(), self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.model_archive, self.part_limits, self.scene.extrusion.rise_seconds) {
             Ok(mut made) => {
                 made.set_hidden_model_ids(self.hidden_model_ids.clone());
                 self.model_tiles = Some(made);

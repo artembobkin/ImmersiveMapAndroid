@@ -502,6 +502,12 @@ impl Sampler {
         Sampler::made(device, None, Some(1.0), vk::SamplerAddressMode::REPEAT)
     }
 
+    /// The same along a slanted surface up to `anisotropy` texels a pixel, as
+    /// many of them as the device reads: the materials the models share.
+    pub fn repeating_along(device: &Arc<Device>, anisotropy: u32) -> Result<Sampler, VulkanError> {
+        Sampler::made(device, None, Some(anisotropy.clamp(1, device.capabilities.maximum_anisotropy) as f32), vk::SamplerAddressMode::REPEAT)
+    }
+
     /// Compares the depths it reads with the shader's: less or equal passes.
     pub fn comparison(device: &Arc<Device>) -> Result<Sampler, VulkanError> {
         Sampler::new(device, Some(vk::CompareOp::LESS_OR_EQUAL), None)

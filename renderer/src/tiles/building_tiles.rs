@@ -1,9 +1,9 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
-//! The map's buildings from zoom 13 on, which come in tiles of their own
+//! The map's buildings from zoom 11 on, which come in tiles of their own
 //! (the Swift `BuildingTile`, `BuildingTileStore` and the planning half of
-//! `BuildingExtrusionRenderSubsystem`): loaded at zooms 13 to 16 from the
+//! `BuildingExtrusionRenderSubsystem`): loaded at zooms 11 to 17 from the
 //! source the settings name (`BuildingTilesSettings`), the deepest ones
 //! stretched under a closer camera. With no source the map draws no
 //! buildings there: nothing of the map's own tiles takes their place.
@@ -12,7 +12,11 @@
 //! one tile, one request and one store for both, so a building and the model
 //! that stands in for it come and go together. A tile of models alone is
 //! placed as any other. The models are decoded in the same load, whether the
-//! map draws them or not, and `model_tiles` draws them.
+//! map draws them or not, and `model_tiles` draws them. With them a tile may
+//! carry the parts its generated houses repeat (`model_tiles::parts`), which
+//! go on the GPU within the limits of a tile (`ModelPartLimits`). Parts that
+//! cannot be read, or are over a limit, never cost the tile its houses: they
+//! draw painted.
 //!
 //! The core reads a tile's bytes into an arena, metadata and roofs
 //! (`tile_parse::buildings::tile_parser`) and into the models' mesh
@@ -40,7 +44,7 @@ use map_frame::view::View;
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use map_style::style::{AnyMapStyle, MapStyleRuntime, TilePolygonStyle};
 use model_tile::CompactTile;
-use model_tile::building_tile::models_of;
+use model_tile::building_tile::{instances_of, models_of};
 use tile_parse::buildings::packing::ModelRanges;
 use tile_parse::buildings::roofs::BuildingRoofs;
 use tile_parse::buildings::tile_parser::{BuildingTileParser, PreparedBuildingTile};
@@ -48,8 +52,9 @@ use tile_parse::buildings::{COARSEST_ZOOM, DEEPEST_ZOOM};
 
 use super::archive::Archive;
 use super::buildings::{EXTRUDED_VERTEX_STRIDE, QUARTER_COUNT};
-use crate::model_tiles::ModelTileMesh;
-use crate::settings::BuildingTilesSettings;
+use crate::model_tiles::parts::ReadParts;
+use crate::model_tiles::{ModelTileMesh, PartsMaker};
+use crate::settings::{BuildingTilesSettings, ModelPartLimits};
 use crate::versioned_tiles::source::{TileBytes, VersionedTileSource};
 use crate::versioned_tiles::local::LocalTiles;
 use crate::versioned_tiles::store::{Loaded, Refreshed, VersionedTileStore};
@@ -57,7 +62,7 @@ use crate::versioned_tiles::{self, Kind, Tile};
 use crate::vulkan::{Buffer, Device, Group, GroupLayout, Resource};
 
 /// The building tiles as they are loaded.
-pub const KIND: Kind = Kind { name: "building tiles", folder: "immersivemap-building-tiles", layout: "v1", extension: "mvt", zooms: &[13, 14, 15, 16], archive: Archive::new, loads: 8 };
+pub const KIND: Kind = Kind { name: "building tiles", folder: "immersivemap-building-tiles", layout: "v1", extension: "mvt", zooms: &[11, 12, 13, 14, 15, 16, 17], archive: Archive::new, loads: 8 };
 
 /// What to check when the source does not answer.
 const SOURCE_HINT: &str = "Check that buildingTiles names the addresses or a PMTiles archive of building tiles.";
@@ -111,12 +116,15 @@ impl BuildingTile {
 struct ReadTile {
     buildings: Option<PreparedBuildingTile>,
     models: Option<CompactTile>,
+    /// The parts that came with the models, weighed against `limits`.
+    parts: Option<ReadParts>,
 }
 
 /// Reads a tile's bytes, its buildings and its models. Why they cannot be
 /// read is the error: broken bytes, models of another version of the format,
-/// or models that say they are another tile's.
-fn read(parser: &BuildingTileParser, tile: Tile, data: &[u8]) -> Result<ReadTile, String> {
+/// or models that say they are another tile's. The parts of the models are
+/// no reason: a tile whose parts cannot be read has its houses painted.
+fn read(parser: &BuildingTileParser, tile: Tile, data: &[u8], limits: &ModelPartLimits) -> Result<ReadTile, String> {
     let buildings = parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, data).map_err(|error| error.to_string())?;
     let models = models_of(data).and_then(|models| models.map(CompactTile::decode).transpose()).map_err(|error| error.to_string())?;
     if let Some(models) = &models {
@@ -127,7 +135,8 @@ fn read(parser: &BuildingTileParser, tile: Tile, data: &[u8]) -> Result<ReadTile
             return Err("its models have no geometry".to_owned());
         }
     }
-    Ok(ReadTile { buildings, models })
+    let parts = models.as_ref().and_then(|models| ReadParts::of(instances_of(data).ok()??, models, limits));
+    Ok(ReadTile { buildings, models, parts })
 }
 
 /// What puts a tile that was read on the GPU, from any thread.
@@ -136,6 +145,8 @@ pub struct BuildingTileMaker {
     pub device: Arc<Device>,
     /// The buildings' styles (`BuildingLayouts::styles`).
     pub styles: GroupLayout,
+    /// What puts the parts of the models on the GPU, the shapes of every tile kept once.
+    pub parts: PartsMaker,
 }
 
 impl BuildingTileMaker {
@@ -172,9 +183,9 @@ impl BuildingTileMaker {
     }
 
     /// The tile of its bytes, as a thread of the store makes it.
-    fn load(&self, parser: &BuildingTileParser, bytes: &dyn TileBytes, tile: Tile, data: &[u8]) -> Loaded<BuildingTileContents> {
-        let ReadTile { buildings, models } = match read(parser, tile, data) {
-            Ok(ReadTile { buildings: None, models: None }) => return Loaded::Empty,
+    fn load(&self, parser: &BuildingTileParser, bytes: &dyn TileBytes, tile: Tile, data: &[u8], limits: &ModelPartLimits) -> Loaded<BuildingTileContents> {
+        let ReadTile { buildings, models, parts } = match read(parser, tile, data, limits) {
+            Ok(ReadTile { buildings: None, models: None, .. }) => return Loaded::Empty,
             Ok(read) => read,
             Err(error) => {
                 // The bytes may be a kept file cut short: without it the source is read again.
@@ -184,7 +195,7 @@ impl BuildingTileMaker {
             }
         };
         let buildings = buildings.map(|prepared| self.make(tile, prepared)).transpose();
-        let models = models.map(|models| ModelTileMesh::new(&self.device, tile, models)).transpose().map_err(|error| error.to_string());
+        let models = models.map(|models| ModelTileMesh::new(&self.device, tile, models, parts, &self.parts)).transpose().map_err(|error| error.to_string());
         match buildings.and_then(|buildings| Ok((buildings, models?))) {
             Ok((buildings, models)) => {
                 // The memory budget holds both.
@@ -244,12 +255,19 @@ impl BuildingTiles {
     /// Takes new settings. Another source or another disk quota is another
     /// store, whose tiles come in over the ones drawn. Other headers alone
     /// ask the same source again, as `refresh` does. No source takes the
-    /// buildings off the map, and the models with them.
+    /// buildings off the map, and the models with them. Other limits of a
+    /// tile's parts (`ModelPartLimits::of_a_tile`) make the tiles again of
+    /// the bytes the source keeps, each drawn as it is until then.
     pub fn set_settings(&mut self, settings: &BuildingTilesSettings) {
         let held = std::mem::replace(&mut self.settings, settings.clone());
         if (&held.source, held.disk_cache_size_in_bytes) != (&settings.source, settings.disk_cache_size_in_bytes) {
             self.remake_source();
-        } else if let (Some(source), Some(store)) = (&self.source, &mut self.store) {
+            return;
+        }
+        if held.part_limits.of_a_tile() != settings.part_limits.of_a_tile() {
+            self.remake_store();
+        }
+        if let (Some(source), Some(store)) = (&self.source, &mut self.store) {
             store.set_cost_limit(settings.memory_budget_in_bytes);
             if held.request_headers != settings.request_headers {
                 let headed = settings.source.as_ref().map(|location| Arc::new(VersionedTileSource::new(KIND, location, &settings.request_headers, self.cache_dir.as_deref(), settings.disk_cache_size_in_bytes, false)));
@@ -311,9 +329,10 @@ impl BuildingTiles {
             return;
         };
         let (maker, parser, fetched, read, local) = (self.maker.clone(), self.parser.clone(), source.clone(), source.clone(), self.local.clone());
+        let limits = self.settings.part_limits;
         let of = |source: &RwLock<Arc<VersionedTileSource>>| source.read().expect("the tiles' source").clone();
         let fetcher = Arc::new(move |tile, held: Option<&_>| local.fetch(of(&fetched).as_ref(), tile, held, KIND, SOURCE_HINT));
-        let store = VersionedTileStore::new(KIND, fetcher, Box::new(move |tile, data| maker.load(&parser, of(&read).as_ref(), tile, data)), self.settings.memory_budget_in_bytes);
+        let store = VersionedTileStore::new(KIND, fetcher, Box::new(move |tile, data| maker.load(&parser, of(&read).as_ref(), tile, data, &limits)), self.settings.memory_budget_in_bytes);
         self.store = Some(match previous {
             Some(previous) => store.following(previous),
             None => store,
@@ -461,10 +480,89 @@ mod tests {
         model_tile::compact::assemble(tile.z as u32, tile.x as u32, tile.y as u32, [piece.as_slice()])
     }
 
+    /// The limits of the parts the engine ships.
+    fn shipped_limits() -> ModelPartLimits {
+        crate::settings::MapSettings::day("en").building_tiles.part_limits
+    }
+
     /// What a tile's bytes read as: whether it has buildings, and the ids of its models.
     fn read_as(data: &[u8]) -> Result<(bool, Vec<String>), String> {
-        let read = read(&parser(&crate::settings::MapSettings::day("en").style), HELD, data)?;
+        let read = read(&parser(&crate::settings::MapSettings::day("en").style), HELD, data, &shipped_limits())?;
         Ok((read.buildings.is_some(), read.models.map_or_else(Vec::new, |models| models.models.into_iter().map(|model| model.id).collect())))
+    }
+
+    /// The parts of the model of `one_model` (IMSI version 1): one triangle stood at `count` places.
+    fn parts_of_one_model(count: u32) -> Vec<u8> {
+        let id = b"way/1";
+        let mut bytes = b"IMSI".to_vec();
+        // The version, then the owners, the runs, the vertices, the indices and the placements, and no shadows.
+        for value in [1, 1, 1, 3, 3, count, 0] {
+            bytes.extend_from_slice(&u32::to_le_bytes(value));
+        }
+        bytes.extend_from_slice(&(id.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(id);
+        bytes.extend_from_slice(&[0; 3]);
+        // The run: its owner, its indices and its placements.
+        for value in [0, 0, 3, count] {
+            bytes.extend_from_slice(&u32::to_le_bytes(value));
+        }
+        for corner in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]] {
+            bytes.extend(corner.iter().flat_map(|value| value.to_le_bytes()));
+            // The normal, then where on its material the vertex lies.
+            bytes.extend_from_slice(&[0, 0x81, 0, 0]);
+            bytes.extend_from_slice(&[0; 8]);
+        }
+        bytes.extend([0u32, 1, 2].iter().flat_map(|index| index.to_le_bytes()));
+        for _ in 0..count {
+            let mut placement = [0u8; 64];
+            placement[31] = CompactTile::UNLIT;
+            // The turn of a part is a direction: its cosine and its sine.
+            placement[32..36].copy_from_slice(&1f32.to_le_bytes());
+            bytes.extend_from_slice(&placement);
+        }
+        bytes
+    }
+
+    /// What `read` makes of the parts of a tile of `one_model` at `tile`: `None` without them,
+    /// else the placements they are counted as and whether they go on the GPU.
+    fn parts_read(tile: Tile, parts: &[u8], limits: &ModelPartLimits) -> Option<(u64, bool)> {
+        let data = model_tile::building_tile::with_models_and_instances(&[], &one_model(tile), parts).expect("a tile");
+        let read = read(&parser(&crate::settings::MapSettings::day("en").style), tile, &data, limits).expect("the tile is read, whatever its parts");
+        assert_eq!(read.models.map(|models| models.models.len()), Some(1), "the house is whole");
+        read.parts.map(|parts| {
+            assert_eq!(parts.load.owners.iter().map(String::as_str).collect::<Vec<_>>(), ["way/1"]);
+            (parts.load.placements, parts.upload.is_some())
+        })
+    }
+
+    #[test]
+    fn the_parts_of_a_tile_go_on_the_gpu_within_the_limits_of_a_tile() {
+        let limits = shipped_limits();
+        assert_eq!(parts_read(HELD, &parts_of_one_model(5), &limits), Some((5, true)));
+        // Over a limit the house is painted, and still counted as a house that came with parts.
+        assert_eq!(parts_read(HELD, &parts_of_one_model(5), &ModelPartLimits { tile_placements: 4, ..limits }), Some((0, false)));
+        assert_eq!(parts_read(HELD, &parts_of_one_model(5), &ModelPartLimits { tile_triangles: 4, ..limits }), Some((0, false)));
+        assert_eq!(parts_read(HELD, &parts_of_one_model(5), &ModelPartLimits { tile_shapes: 0, ..limits }), Some((0, false)));
+        assert_eq!(parts_read(HELD, &parts_of_one_model(5), &ModelPartLimits { tile_bytes: 5 * 64, ..limits }), Some((0, false)));
+        // The limits of a frame are no reason to keep a tile's parts off the GPU.
+        assert_eq!(parts_read(HELD, &parts_of_one_model(5), &ModelPartLimits { frame_triangles: 0, frame_placements: 0, frame_draw_calls: 0, ..limits }), Some((5, true)));
+        // The blocks of the layered zooms draw no parts.
+        let layered = Tile { z: tile_parse::buildings::DEEPEST_LAYERED_ZOOM, x: 2476, y: 1280 };
+        assert_eq!(parts_read(layered, &parts_of_one_model(5), &limits), Some((0, false)));
+    }
+
+    /// Parts that cannot be read never cost a tile its houses.
+    #[test]
+    fn a_tile_whose_parts_cannot_be_read_keeps_its_painted_houses() {
+        let limits = shipped_limits();
+        let parts = parts_of_one_model(2);
+        assert_eq!(parts_read(HELD, &parts[..parts.len() - 1], &limits), None, "cut short");
+        let mut later = parts.clone();
+        later[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(parts_read(HELD, &later, &limits), None, "a later version");
+        let mut elsewhere = parts;
+        elsewhere[36] = b'x';
+        assert_eq!(parts_read(HELD, &elsewhere, &limits), None, "parts of a house the tile has not");
     }
 
     #[test]

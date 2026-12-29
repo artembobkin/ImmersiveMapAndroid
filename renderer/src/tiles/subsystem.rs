@@ -53,7 +53,7 @@
 //! as the buildings are, every point of it once (`relief::ground_squares`).
 //! The trees stand from a zoom the relief has collapsed by.
 //!
-//! The buildings from zoom 13 on are in none of these tiles: they come in
+//! The buildings from zoom 11 on are in none of these tiles: they come in
 //! tiles of their own (`building_tiles`) with the models of their places,
 //! placed over the same targets before the frame's subsystems update
 //! (`place_buildings`), since the models draw from them too. The buildings
@@ -1015,7 +1015,7 @@ impl FlatTilesSubsystem {
         let no_lift = zero_uniform(device, "no building lift", buildings::BUILDING_LIFT_UNIFORM_BYTES)?;
         let empty_lifts = Group::new(&layouts.buildings.lifts, "no building lifts", &[Resource::Buffer(&no_lifts), Resource::Buffer(&no_lift)])?;
         let tree_models = TreeModels::new(device, &host.trees, &tree_brush_layout, &Sampler::repeating(device)?);
-        let maker = BuildingTileMaker { device: device.clone(), styles: layouts.buildings.styles.clone() };
+        let maker = BuildingTileMaker { device: device.clone(), styles: layouts.buildings.styles.clone(), parts: crate::model_tiles::PartsMaker::new(device)? };
         let building_tiles = BuildingTiles::new(maker, &settings.style, &settings.building_tiles, host.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch);
         let (tree_tiles, tree_tiles_group) = tree_tiles(device, &tree_tile_layout, 16)?;
         // The frame's groups come with the shadows' images, below.

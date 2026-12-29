@@ -1356,8 +1356,8 @@ class ImmersiveMapSettings private constructor(
      * tiles whose models stand over buildings that do not name them. It
      * is 0 in the engine's style files.
      *
-     * [minimumZoom] is the camera zoom the models draw from, 13 in the
-     * engine's style files. There are no models under zoom 13.
+     * [minimumZoom] is the camera zoom the models draw from, 12 in the
+     * engine's style files. There are no models under zoom 12.
      *
      * [distanceZoomDrop] is how many zooms coarser the models wanted are
      * for each doubling of their distance from the camera, from 0 to 8. Past
@@ -1470,9 +1470,9 @@ class ImmersiveMapSettings private constructor(
      *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
      *         .buildingTiles("https://tiles.example.com/buildings/{z}/{x}/{y}.mvt")
      *
-     * The tiles are of zooms 13 to 16, and each piece of ground shows the
+     * The tiles are of zooms 11 to 17, and each piece of ground shows the
      * buildings of its own zoom alone. The buildings of the map's own
-     * tiles are never drawn from zoom 13 on, so `buildingTiles(null)` is a
+     * tiles are never drawn from zoom 11 on, so `buildingTiles(null)` is a
      * map without buildings there, and without their models. The tiles load
      * apart from the map's, neither waiting for the other. Each is kept on
      * disk with its ETag, and a session asks the host once whether it has
@@ -1516,6 +1516,50 @@ class ImmersiveMapSettings private constructor(
         "buildingTiles.diskCacheSizeInBytes" to diskCacheSizeInBytes?.coerceAtLeast(0)?.json(),
     )
 
+    /**
+     * How much of the modelled parts of the houses the engine takes: the
+     * window surrounds, rails and fire escapes a building tile carries for
+     * its generated houses, each shape once and the places it stands at. A
+     * null is left as it is, and a negative value is taken as zero:
+     *
+     *     settings.modelPartLimits(frameTriangles = 160_000, frameDrawCalls = 512)
+     *
+     * The limits of a frame apply live. [frameTriangles], [framePlacements]
+     * and [frameDrawCalls] are what the parts may draw in one frame, counted
+     * over the tiles drawn with parts, the nearest in view first: the tiles
+     * past one of them keep their houses as the buildings' boxes for that
+     * frame. A part that casts a shadow counts twice. Lower them for a
+     * device that drops frames over a dense street, and raise them where far
+     * houses stay boxes on a device with room to spare.
+     *
+     * The limits of a tile are checked when a tile loads. [tileTriangles] is
+     * the triangles the parts of one tile may draw, every placement of a
+     * shape counted, [tilePlacements] the placements it may hold,
+     * [tileShapes] its distinct shapes, and [tileBytes] the bytes its shapes
+     * and placements may take. A tile over one of them draws its houses by
+     * their painted walls, and a change of one loads the building tiles
+     * again behind the ones on screen. The hosted tiles hold at most 122,880
+     * triangles of parts, so a tile limit under that turns published tiles
+     * to their painted walls.
+     */
+    fun modelPartLimits(
+        tileTriangles: Int? = null,
+        tilePlacements: Int? = null,
+        tileShapes: Int? = null,
+        tileBytes: Int? = null,
+        frameTriangles: Int? = null,
+        framePlacements: Int? = null,
+        frameDrawCalls: Int? = null,
+    ) = changed(
+        "buildingTiles.partLimits.tileTriangles" to tileTriangles?.coerceAtLeast(0)?.json(),
+        "buildingTiles.partLimits.tilePlacements" to tilePlacements?.coerceAtLeast(0)?.json(),
+        "buildingTiles.partLimits.tileShapes" to tileShapes?.coerceAtLeast(0)?.json(),
+        "buildingTiles.partLimits.tileBytes" to tileBytes?.coerceAtLeast(0)?.json(),
+        "buildingTiles.partLimits.frameTriangles" to frameTriangles?.coerceAtLeast(0)?.json(),
+        "buildingTiles.partLimits.framePlacements" to framePlacements?.coerceAtLeast(0)?.json(),
+        "buildingTiles.partLimits.frameDrawCalls" to frameDrawCalls?.coerceAtLeast(0)?.json(),
+    )
+
     // The picture.
 
     /**
@@ -1528,11 +1572,11 @@ class ImmersiveMapSettings private constructor(
 
     /**
      * The finished frame smoothed along its edges (FXAA), the labels and
-     * the pins with it. Off in the engine's style files: the map's own
+     * the pins with it. On in the engine's style files: the map's own
      * lines are smoothed where they are drawn, and this softens the
      * outlines of the buildings for one more pass over every pixel and a
      * picture of the map's size to draw the frame into first. A map
-     * without it has neither.
+     * without it has neither: `fxaa(false)` turns it off.
      */
     fun fxaa(isEnabled: Boolean = true) = changed("postProcessing.fxaaEnabled" to isEnabled.json())
 

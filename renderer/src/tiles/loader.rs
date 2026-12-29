@@ -345,7 +345,7 @@ pub struct TileLoader {
 /// flattened as they say, or from the relief's tile zoom with the relief on.
 /// The trees stand from `tile_parse::trees::COARSEST_ZOOM`, as many a tile as the settings say,
 /// and a tile coarser than `deepest_zoom`, the tileset's deepest, keeps them
-/// by quarters. The buildings from zoom 13 on are in no tile of the map's
+/// by quarters. The buildings from zoom 11 on are in no tile of the map's
 /// (`building_tiles`).
 fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom: i32) -> TileMvtParser {
     let text = text.filter(|_| settings.labels.is_prepared);

@@ -632,7 +632,7 @@ pub mod tests {
         assert_eq!(first, ["https://tiles.example.com/buildings/14/10707/7005.mvt", "https://tiles.example.com/buildings/15/21415/14010.mvt"]);
         // A later session: the host answers 304 to both, and each has its own copy.
         assert_eq!(read(&source()), first);
-        assert_eq!(source().tile(Tile { z: 12, x: 0, y: 0 }).ok(), Some(Outcome::ZoomMissing));
+        assert_eq!(source().tile(Tile { z: 10, x: 0, y: 0 }).ok(), Some(Outcome::ZoomMissing));
         let _ = std::fs::remove_dir_all(&cache);
     }
 

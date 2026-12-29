@@ -107,7 +107,7 @@ pub struct GroundFogSettings {
 }
 
 /// The buildings of the flat map (the web's `ExtrusionSettings`), which come
-/// in tiles of their own from zoom 13 on (`BuildingTilesSettings`).
+/// in tiles of their own from zoom 11 on (`BuildingTilesSettings`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtrusionSettings {
