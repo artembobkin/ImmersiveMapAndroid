@@ -22,7 +22,9 @@
 //! `rebuildTiles` does since `7efe78c`: the tiles on screen stay as stale
 //! stand-ins, drawn as before but asked for again in the new style, each
 //! until its replacement lands. A tile of the old style landing after the
-//! change goes in only where nothing else is held, as a stand-in too.
+//! change goes in only where nothing else is held, as a stand-in too. A
+//! change of colours alone, the day for the night, asks for nothing: the
+//! tiles name their colours by place in the frame's palette.
 //!
 //! On the globe (the presentation's sphere, resting or unrolling) the same
 //! placements draw through the sphere's classes (`GlobeVectorSurfaceDrawer`):
@@ -1169,9 +1171,6 @@ impl FlatTilesSubsystem {
         self.lays_backdrop = lays;
     }
 
-    /// Parses the tiles in `style` from now on, keeping the ones held as
-    /// stale stand-ins until the new ones land. Nothing happens when the
-    /// style is the one the tiles are in.
     /// The buildings' zoom and rise.
     pub fn set_extrusion(&mut self, extrusion: ExtrusionSettings) {
         if extrusion.building_height_colors != self.extrusion.building_height_colors {
@@ -1364,13 +1363,17 @@ impl FlatTilesSubsystem {
         self.set_parse_settings(settings);
     }
 
+    /// Parses the tiles in `style` from now on, keeping the ones held as
+    /// stale stand-ins until the new ones land. A style that differs in
+    /// colours alone, as the night from the day, keeps the tiles for good:
+    /// they draw by the frame's palette.
     pub fn set_style(&mut self, style: ProtomapsBasemapMapStyle) {
         // The relief's hillshade and occlusion are the style's.
         if let Some(relief) = &mut self.relief {
             relief.set_style(&style.theme);
         }
         let held = self.loader.parse_settings();
-        if held.style != style {
+        if !super::loader::styles_prepare_alike(&held.style, &style) {
             self.building_tiles.set_style(&style);
         }
         self.set_parse_settings(ParseSettings { style, ..held });
@@ -1389,12 +1392,12 @@ impl FlatTilesSubsystem {
 
     fn set_parse_settings(&mut self, settings: ParseSettings) {
         let revision = self.loader.style_revision();
-        let style = settings.style.clone();
+        // The trees' colours are the frame's: they follow a style whose tiles stay.
+        self.tree_palettes = super::loader::tree_palettes(&settings.style);
+        self.tree_height_metres = tallest_tree(&settings.style);
         if self.loader.set_parse_settings(settings) == revision {
             return;
         }
-        self.tree_palettes = super::loader::tree_palettes(&style);
-        self.tree_height_metres = tallest_tree(&style);
         for resident in self.resident.values_mut() {
             // A tile the archive does not have is missing in every style.
             if resident.gpu.is_some() {

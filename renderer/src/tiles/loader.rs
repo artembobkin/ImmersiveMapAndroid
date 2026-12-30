@@ -160,6 +160,23 @@ pub struct ParseSettings {
     pub ground_relief_tile_zoom: Option<i32>,
 }
 
+impl ParseSettings {
+    /// Whether a tile parsed with `other` is the one these settings make:
+    /// the styles may differ in colours, which the frame reads from its
+    /// palette, and in nothing else.
+    pub fn prepare_alike(&self, other: &ParseSettings) -> bool {
+        // The same style is told without making its palettes.
+        let recoloured = ParseSettings { style: self.style.clone(), ..other.clone() };
+        *self == recoloured && styles_prepare_alike(&self.style, &other.style)
+    }
+}
+
+/// Whether the tiles made in one style draw in the other as they are
+/// (`AnyMapStyle::prepares_tiles_alike`), as the day's do in the night.
+pub fn styles_prepare_alike(a: &ProtomapsBasemapMapStyle, b: &ProtomapsBasemapMapStyle) -> bool {
+    a == b || AnyMapStyle::new(a).prepares_tiles_alike(&AnyMapStyle::new(b))
+}
+
 pub struct Landed {
     pub tile: T,
     pub outcome: Outcome,
@@ -668,10 +685,13 @@ impl TileLoader {
     /// next tile, and the tiles on their way land with the old revision.
     /// What was wanted is dropped: the render thread asks again, with the
     /// new settings. Returns the new revision, the same one when the
-    /// settings are.
+    /// settings are, or make the same tiles (`ParseSettings::prepare_alike`):
+    /// the tiles held and on their way are then as good as new ones.
     pub fn set_parse_settings(&self, settings: ParseSettings) -> u64 {
         let mut current = self.shared.settings.lock().expect("not poisoned");
-        if current.1 != settings {
+        if current.1.prepare_alike(&settings) {
+            current.1 = settings;
+        } else {
             *current = (current.0 + 1, settings);
             self.shared.queue.lock().expect("not poisoned").wanted.clear();
         }
@@ -788,6 +808,26 @@ mod tests {
     fn the_draws_take_the_grid_the_tile_was_cut_to() {
         let flattening = GroundFlatteningSettings { grid: 0, grid_by_tile_zoom: [(12, 128), (13, 512), (14, 1000)].into(), ..GroundFlatteningSettings::off() };
         assert_eq!([11, 12, 13, 14].map(|zoom| flattening.grid_for_tile_zoom(zoom)), [1, 128, 512, 512]);
+    }
+
+    /// The shipped night draws from the day's tiles, so the switch between
+    /// them asks for none. What a tile bakes makes other tiles.
+    #[test]
+    fn the_night_is_parsed_as_the_day_and_another_bake_is_not() {
+        let of = |settings: crate::settings::MapSettings| ParseSettings {
+            style: settings.style,
+            labels: settings.labels,
+            trees_maximum_per_tile: 0,
+            ground_flattening: settings.ground_flattening,
+            ground_relief_tile_zoom: None,
+        };
+        let (day, night) = (of(crate::settings::MapSettings::day("en")), of(crate::settings::MapSettings::night("en")));
+        assert_ne!(day, night);
+        assert!(day.prepare_alike(&night) && night.prepare_alike(&day));
+        let mut toned = day.clone();
+        toned.style.theme.features.building_tones = !toned.style.theme.features.building_tones;
+        assert!(!day.prepare_alike(&toned));
+        assert!(!day.prepare_alike(&ParseSettings { trees_maximum_per_tile: 5, ..night }), "another setting of the parse beside the colours");
     }
 
     fn tile(x: i32) -> T {

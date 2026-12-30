@@ -875,27 +875,26 @@ fn night_and_day_switch_with_the_map_kept_on_screen() {
     engine.set_camera_position(55.7539, 37.6208, 14.2, 0.0, 0.0).expect("Moscow");
     let day = frame_with_tiles(&mut engine);
 
-    // The first frame after the switch draws every tile it drew: the tiles
-    // stay as stand-ins, and none is blank meanwhile. Their colours are the
-    // frame's palette's, so only what the tiles bake (the labels) waits for
-    // the night's tiles.
-    set_night(&mut engine, true);
-    let switched = validated_frame(&mut engine);
-    assert_eq!(switched.tile_stats.placements, day.tile_stats.placements, "{switched:?}");
-    assert_eq!(switched.tile_stats.draws, day.tile_stats.draws, "{switched:?}");
-    assert!(switched.tile_stats.stale > 0, "the tiles held are stand-ins now: {switched:?}");
-    assert!(engine.is_loading(), "the tiles are asked for again in the night's palette");
+    // The night is the day in other colours, which the frame reads from its
+    // palette: the switch asks for no tile and leaves none a stand-in, there
+    // and back.
+    for night in [true, false] {
+        set_night(&mut engine, night);
+        let switched = validated_frame(&mut engine);
+        assert_eq!(switched.tile_stats.stale, 0, "night {night}: {switched:?}");
+        assert!(!engine.is_loading(), "night {night}: no tile is made again");
+        assert_eq!(switched.tile_stats.placements, day.tile_stats.placements, "night {night}: {switched:?}");
+        assert_eq!(switched.tile_stats.draws, day.tile_stats.draws, "night {night}: {switched:?}");
+    }
 
-    // Once they land, no stand-in is left.
-    let night = frame_with_tiles(&mut engine);
-    assert_eq!(night.tile_stats.stale, 0, "{night:?}");
-    assert_eq!(night.tile_stats.draws, day.tile_stats.draws, "the same map in another palette: {night:?}");
-
-    // And back to day, the same way.
-    set_night(&mut engine, false);
-    assert!(validated_frame(&mut engine).tile_stats.stale > 0 && engine.is_loading());
-    let again = frame_with_tiles(&mut engine);
-    assert_eq!((again.tile_stats.stale, again.tile_stats.draws), (0, day.tile_stats.draws), "{again:?}");
+    // A style that bakes the tiles otherwise makes them again, over the ones held.
+    let mut other = settings_of(MapSettings::day);
+    other.style.theme.features.building_tones = !other.style.theme.features.building_tones;
+    engine.set_settings(&other);
+    let restyled = validated_frame(&mut engine);
+    assert_eq!(restyled.tile_stats.draws, day.tile_stats.draws, "the map stays drawn: {restyled:?}");
+    assert!(restyled.tile_stats.stale > 0 && engine.is_loading(), "the tiles held are stand-ins now: {restyled:?}");
+    assert_eq!(frame_with_tiles(&mut engine).tile_stats.stale, 0);
 }
 
 #[test]
