@@ -253,8 +253,8 @@ class ImmersiveMapSettings private constructor(
      * the camera rests at close in, from the camera's own limits at the
      * upper zoom to upright at the lower one and under it. A camera
      * outside that is eased back, halving what is left every [halfLife]
-     * seconds: zooming out straightens the globe on the way, and a turn
-     * past the bearing allowed springs back when the fingers let go.
+     * seconds: zooming out straightens the globe on the way, and a turn or
+     * a tilt past what is allowed springs back when the fingers let go.
      *
      * With both given the pull is set. With one, the other stays as the
      * style file has it, and nothing changes where the file has no pull.

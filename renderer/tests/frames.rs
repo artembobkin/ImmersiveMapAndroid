@@ -211,7 +211,7 @@ fn settled(engine: &mut MapEngine, mut now: f64) -> f64 {
 
 #[test]
 fn a_zoomed_out_globe_is_pulled_upright() {
-    // The day's file has no pull: the test sets one over zooms 3 to 6.
+    // The test sets the pull itself, over zooms 3 to 6, whatever the day's file has.
     let pull = [("camera.globeUprightPull".to_owned(), r#"{"zoomRange":{"lowerBound":3,"upperBound":6},"halfLife":0.2}"#.to_owned())];
     let file = map_renderer::settings::style_file_with(map_renderer::settings::DAY_FILE, &pull).expect("a file");
     let pulled = MapSettings::from_style_file(&file, "en").expect("settings");
@@ -240,8 +240,10 @@ fn a_zoomed_out_globe_is_pulled_upright() {
     let upright = engine.camera_state();
     assert_eq!((upright.bearing, upright.pitch), (0.0, 0.0));
 
-    // A tilt there has nowhere to go, and a flight is left alone until it lands.
+    // A tilt there works against the pull and springs back.
     engine.tilt_by_drag(300.0, 30.0);
+    assert!(engine.advance_animations(30.016));
+    assert!(engine.camera_state().pitch > 0.0, "the tilt passes the window");
     settled(&mut engine, 30.0);
     assert_eq!(engine.camera_state().pitch, 0.0);
 }

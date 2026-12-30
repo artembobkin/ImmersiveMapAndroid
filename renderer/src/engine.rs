@@ -2043,16 +2043,23 @@ impl MapEngine {
             self.upright_pull_tick = None;
             return returns;
         };
-        let step = window.step(state.bearing, state.pitch, since(self.upright_pull_tick));
-        // A follow whose target was set under a wider window would hold
-        // the angle against the pull for good: the pull takes the angle.
+        // A tilt under way is pulled by its target, and the camera eases to
+        // where the pull has drawn it: the drag's steps add up on the target.
+        let pitch_target = self.pitch_follow.pending_target();
+        let pulled_pitch = pitch_target.unwrap_or(state.pitch);
+        let step = window.step(state.bearing, pulled_pitch, since(self.upright_pull_tick));
+        // A turn whose target was set under a wider window would hold the
+        // bearing against the pull for good: the pull takes it.
         if step.bearing != state.bearing {
             self.bearing_follow.cancel();
             self.camera.set_bearing(step.bearing);
         }
-        if step.pitch != state.pitch {
-            self.pitch_follow.cancel();
-            self.camera.set_pitch(step.pitch);
+        if step.pitch != pulled_pitch {
+            if pitch_target.is_some() {
+                self.pitch_follow.retarget(step.pitch, now);
+            } else {
+                self.camera.set_pitch(step.pitch);
+            }
         }
         self.upright_pull_tick = step.is_pulling.then_some(now);
         returns || step.is_pulling
@@ -2105,9 +2112,15 @@ impl MapEngine {
     fn set_pitch_target(&mut self, pitch: f64, now: f64) {
         let state = self.camera.camera_state();
         let window = self.motion.upright_window(&state, self.is_spherical(), &self.camera_settings);
+        self.ease_pitch(pitch, window.map_or(f64::INFINITY, |window| window.maximum_pitch), now);
+    }
+
+    /// The pitch the camera eases to from `now`, within its range and no further than `maximum`.
+    fn ease_pitch(&mut self, pitch: f64, maximum: f64, now: f64) {
+        let state = self.camera.camera_state();
         let ceiling = self.camera_settings.maximum_reachable_pitch(state.zoom).max(0.0);
         let floor = self.camera_settings.minimum_pitch.max(0.0).min(ceiling);
-        let target = pitch.max(floor).min(ceiling.min(window.map_or(f64::INFINITY, |window| window.maximum_pitch)));
+        let target = pitch.max(floor).min(ceiling.min(maximum));
         if !self.pitch_follow.retarget(target, now) {
             self.camera.set_pitch(target);
             self.constrain();
@@ -2121,13 +2134,15 @@ impl MapEngine {
     /// follow from `now`, in seconds on the clock `advance_animations` is
     /// given. The step is added to the pitch the follow is still heading
     /// to, so none of the drag is lost to the follow's lag, as on the web.
+    /// It may pass what the globe's upright pull allows: the pull draws the
+    /// target back.
     pub fn tilt_by_drag(&mut self, translation_y: f64, now: f64) {
         self.cancel_glides();
         let state = self.camera.camera_state();
         let maximum_pitch = self.camera_settings.maximum_reachable_pitch(state.zoom);
         let view_height = self.height as f64 / self.pixels_per_point;
         let base = self.pitch_follow.pending_target().unwrap_or(state.pitch);
-        self.set_pitch_target(base + tilt_drag_pitch_delta(translation_y, view_height, maximum_pitch, self.gestures.tilt_gesture_sensitivity), now);
+        self.ease_pitch(base + tilt_drag_pitch_delta(translation_y, view_height, maximum_pitch, self.gestures.tilt_gesture_sensitivity), f64::INFINITY, now);
     }
 
     /// The debug panel the host draws over the map, as the style file states it.
