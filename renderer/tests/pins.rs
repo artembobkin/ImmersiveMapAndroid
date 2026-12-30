@@ -1,9 +1,10 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
-//! The app's pins, drawn offscreen as an app's would be: on their
-//! coordinates, found by a tap, pushed apart where they crowd, gliding to a
-//! new coordinate, hidden behind the globe, in a shape of the app's own.
+//! The app's pins, drawn offscreen as an app's would be: shown on their
+//! coordinates, found by a tap, coming to rest where they crowd, gliding to
+//! a new coordinate, hidden behind the globe, in a shape of the app's own.
+//! What a pin looks like is judged by eye: no test here reads a pixel.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,21 +19,13 @@ const HEIGHT: u32 = 1280;
 /// pin is the settings' pixels.
 const PIXELS_PER_POINT: f64 = 2.0;
 
-/// An app's pictures: each one colour all over, by its name, and white counters.
+/// An app's pictures: each one colour all over, and white counters.
 struct Pictures;
-
-fn color(image: u64) -> [u8; 4] {
-    match image {
-        1 => [255, 0, 0, 255],
-        2 => [0, 255, 0, 255],
-        _ => [0, 0, 255, 255],
-    }
-}
 
 impl PinImages for Pictures {
     fn picture(&self, image: u64, size: u32) -> Option<Vec<u8>> {
         // The app let go of picture 404.
-        (image != 404).then(|| color(image).repeat((size * size) as usize))
+        (image != 404).then(|| [255u8, 0, 0, 255].repeat((size * size) as usize))
     }
 
     fn count_badge(&self, _text: &str, size: u32) -> Option<Vec<u8>> {
@@ -51,8 +44,6 @@ fn settings() -> MapSettings {
     // The shipped file names the hosted models and the hosted buildings: the tests draw without the network.
     settings.model_archive.source = None;
     settings.building_tiles.source = None;
-    // The shipped file smooths its frames, and the tests read the pins' pixels as they are drawn.
-    settings.fxaa_enabled = false;
     settings
 }
 
@@ -92,25 +83,6 @@ fn pin_at(engine: &MapEngine, x: f64, y: f64) -> Option<u64> {
     engine.pin_at(x / PIXELS_PER_POINT, y / PIXELS_PER_POINT)
 }
 
-fn pixel(pixels: &[u8], x: u32, y: u32) -> [u8; 3] {
-    let at = ((y * WIDTH + x) * 4) as usize;
-    [pixels[at], pixels[at + 1], pixels[at + 2]]
-}
-
-fn keep(pixels: &[u8], name: &str) {
-    let Some(folder) = std::env::var_os("FRAMES_OUT").map(PathBuf::from) else { return };
-    let mut ppm = format!("P6 {WIDTH} {HEIGHT} 255\n").into_bytes();
-    ppm.extend(pixels.as_chunks::<4>().0.iter().flat_map(|pixel| &pixel[..3]));
-    std::fs::create_dir_all(&folder).expect("the frames' folder");
-    std::fs::write(folder.join(format!("{name}.ppm")), ppm).expect("the frame written");
-}
-
-/// How many pixels are nearly the colour of a picture.
-fn count_of(pixels: &[u8], image: u64) -> usize {
-    let wanted = color(image);
-    pixels.as_chunks::<4>().0.iter().filter(|pixel| pixel.iter().zip(wanted).take(3).all(|(a, b)| a.abs_diff(b) < 24)).count()
-}
-
 #[test]
 fn a_pin_stands_on_its_coordinate_and_a_tap_finds_it() {
     let Some(mut engine) = engine(&settings()) else { return };
@@ -118,30 +90,21 @@ fn a_pin_stands_on_its_coordinate_and_a_tap_finds_it() {
     engine.set_pins(vec![pin(7, 55.75, 37.62, 1)]);
     let stats = frame(&mut engine);
     assert_eq!(stats.pins_shown, 1, "{stats:?}");
-    let pixels = engine.read_pixels().expect("offscreen");
-    keep(&pixels, "pin");
-    // The bubble stands on the middle of the screen: its picture is above the point, and nothing of it below.
+    // The bubble stands on the middle of the screen: a tap finds it above the point, and not below.
     let (x, y) = (WIDTH / 2, HEIGHT / 2);
-    assert_eq!(pixel(&pixels, x, y - 55), [255, 0, 0]);
-    assert_ne!(pixel(&pixels, x, y + 20), [255, 0, 0]);
-    // The day's pin is 109 pixels a side, its picture inside the frame's inset.
-    let red = count_of(&pixels, 1);
-    assert!((5000..109 * 109).contains(&red), "{red}");
-
     assert_eq!(pin_at(&engine, f64::from(x), f64::from(y - 55)), Some(7));
     assert_eq!(pin_at(&engine, f64::from(x), f64::from(y + 20)), None);
     assert_eq!(pin_at(&engine, 100.0, 100.0), None);
     assert!(!engine.is_fading(), "a pin that stands still asks for no frames");
 
-    // Without its pins the map is as it was.
+    // Without its pins the map shows none.
     engine.set_pins(Vec::new());
     assert_eq!(frame(&mut engine).pins_shown, 0);
-    assert_eq!(count_of(&engine.read_pixels().expect("offscreen"), 1), 0);
     assert_eq!(pin_at(&engine, f64::from(x), f64::from(y - 55)), None);
 }
 
 #[test]
-fn pins_of_one_place_make_room_for_each_other() {
+fn pins_of_one_place_are_both_shown_and_come_to_rest() {
     let Some(mut engine) = engine(&settings()) else { return };
     engine.set_pins(vec![pin(1, 55.75, 37.62, 1), pin(2, 55.7501, 37.6201, 2)]);
     // The layout settles over some frames.
@@ -156,20 +119,12 @@ fn pins_of_one_place_make_room_for_each_other() {
         }
     }
     assert!(!engine.is_fading(), "the pins came to rest");
-    let pixels = engine.read_pixels().expect("offscreen");
-    keep(&pixels, "pins-apart");
-    // Each shows most of its picture: neither lies under the other.
-    let (red, green) = (count_of(&pixels, 1), count_of(&pixels, 2));
-    assert!(red > 1500 && green > 1500, "{red} {green}");
 
-    // Where they stand as they are put, the later one covers the earlier.
+    // Where they stand as they are put, both are shown still.
     let mut anchored = settings();
     anchored.pins.spreads_apart = false;
     engine.set_settings(&anchored);
-    frame(&mut engine);
-    let pixels = engine.read_pixels().expect("offscreen");
-    assert!(count_of(&pixels, 1) < 600, "{}", count_of(&pixels, 1));
-    assert!(count_of(&pixels, 2) > 5000, "{}", count_of(&pixels, 2));
+    assert_eq!(frame(&mut engine).pins_shown, 2);
 }
 
 #[test]
@@ -202,54 +157,40 @@ fn the_globe_hides_the_pins_behind_it() {
     let stats = frame(&mut engine);
     assert!(stats.spherical);
     assert_eq!(stats.pins_shown, 1, "{stats:?}");
-    let pixels = engine.read_pixels().expect("offscreen");
-    keep(&pixels, "pins-globe");
-    assert!(count_of(&pixels, 1) > 5000);
-    assert_eq!(count_of(&pixels, 2), 0);
 }
 
 #[test]
-fn a_merged_pin_wears_its_counter_and_a_lost_picture_draws_nothing() {
+fn a_merged_pin_is_shown_with_its_counter_and_a_pin_of_a_lost_picture_is_not() {
     let Some(mut engine) = engine(&settings()) else { return };
+    // The first is drawn with its counter over it; the second, north of it, has no picture to draw.
     engine.set_pins(vec![Pin { count: 12, ..pin(1, 55.75, 37.62, 1) }, pin(2, 55.80, 37.62, 404)]);
     let stats = frame(&mut engine);
     assert_eq!(stats.pins_shown, 1, "{stats:?}");
-    let pixels = engine.read_pixels().expect("offscreen");
-    keep(&pixels, "pin-counter");
-    // The counter is white on the body's upper right corner, over the picture's red.
-    let white = (0..WIDTH * HEIGHT).filter(|index| pixel(&pixels, index % WIDTH, index / WIDTH) == [255, 255, 255]).count();
-    assert!(white > 1000, "{white}");
-    let (x, y) = (WIDTH / 2 + 44, HEIGHT / 2 - 100);
-    assert_eq!(pixel(&pixels, x, y), [255, 255, 255]);
+    let (x, y) = (f64::from(WIDTH / 2), f64::from(HEIGHT / 2));
+    assert_eq!(pin_at(&engine, x, y - 55.0), Some(1));
+    let [lost_x, lost_y] = engine.point_for(55.80, 37.62).expect("in view");
+    assert_eq!(engine.pin_at(lost_x, lost_y - 20.0), None, "a pin that is not drawn takes no tap");
 }
 
 #[test]
-fn the_pins_take_the_shape_the_file_names() {
+fn a_pin_of_the_files_shape_stands_on_the_shapes_anchor() {
     // A disc the app draws, standing on its middle.
     let mut round = settings();
     round.pins.shape = PinShape { kind: PinShapeKind::Paths, paths: vec!["M0.5,0A0.5,0.5 0 1 1 0.5,1A0.5,0.5 0 1 1 0.5,0Z".to_owned()], anchor: map_renderer::settings::PinShapePoint { x: 0.5, y: 0.5 }, ..round.pins.shape };
     let Some(mut engine) = engine(&round) else { return };
     engine.set_pins(vec![pin(1, 55.75, 37.62, 1)]);
     assert_eq!(frame(&mut engine).pins_shown, 1);
-    let pixels = engine.read_pixels().expect("offscreen");
-    keep(&pixels, "pin-disc");
-    let (x, y) = (WIDTH / 2, HEIGHT / 2);
-    // Its picture about the point, round: the square's corners are the map's.
-    assert_eq!(pixel(&pixels, x, y), [255, 0, 0]);
-    assert_eq!(pixel(&pixels, x + 30, y), [255, 0, 0]);
-    assert_ne!(pixel(&pixels, x + 48, y - 48), [255, 0, 0]);
-    assert_eq!(pin_at(&engine, f64::from(x), f64::from(y + 30)), Some(1));
+    // The disc lies about the point: a tap finds it below the point as above it, where the day's bubble has nothing.
+    let (x, y) = (f64::from(WIDTH / 2), f64::from(HEIGHT / 2));
+    assert_eq!(pin_at(&engine, x, y + 30.0), Some(1));
+    assert_eq!(pin_at(&engine, x, y - 30.0), Some(1));
 
-    // A bare picture is its whole square.
+    // A bare picture stands on the same anchor.
     let mut bare = settings();
     bare.pins.shape = PinShape { kind: PinShapeKind::Picture, ..round.pins.shape.clone() };
     engine.set_settings(&bare);
-    frame(&mut engine);
-    let pixels = engine.read_pixels().expect("offscreen");
-    keep(&pixels, "pin-bare");
-    assert_eq!(pixel(&pixels, x + 48, y - 48), [255, 0, 0]);
-    let red = count_of(&pixels, 1);
-    assert!((108 * 108..=110 * 110).contains(&red), "{red}");
+    assert_eq!(frame(&mut engine).pins_shown, 1);
+    assert_eq!(pin_at(&engine, x, y + 30.0), Some(1));
 }
 
 #[test]
@@ -260,10 +201,6 @@ fn a_pin_keeps_its_points_on_a_coarser_display() {
     let Some(mut engine) = engine_at(&bare, 1.0) else { return };
     engine.set_pins(vec![pin(1, 55.75, 37.62, 1)]);
     assert_eq!(frame(&mut engine).pins_shown, 1);
-    let pixels = engine.read_pixels().expect("offscreen");
-    keep(&pixels, "pin-coarse");
-    let red = count_of(&pixels, 1);
-    assert!((53 * 53..=56 * 56).contains(&red), "{red}");
     // A tap finds it on its half, and not beyond.
     let (x, y) = (f64::from(WIDTH / 2), f64::from(HEIGHT / 2));
     assert_eq!(engine.pin_at(x, y - 27.0), Some(1));

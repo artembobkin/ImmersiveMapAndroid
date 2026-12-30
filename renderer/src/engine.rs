@@ -999,7 +999,8 @@ impl MapEngine {
 
     /// Fixes the frames' clock at `seconds`, or lets it run again with
     /// `None`: what animates on its own, the stars' twinkle, then draws
-    /// the same in every frame, as a test that compares frames needs.
+    /// the same in every frame, as a still needs, and a test that counts
+    /// what a frame of a given time draws.
     pub fn set_frame_time(&mut self, seconds: Option<f64>) {
         self.fixed_time = seconds;
     }

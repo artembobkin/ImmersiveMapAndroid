@@ -97,9 +97,11 @@ jobs:
 
   # The renderer draws its frames with Mesa's Vulkan on the CPU, every call
   # checked by the validation layer. That Vulkan has the clip distances the
-  # globe's shaders use where they can, which a Mali and a Mac do not. The
-  # tiles of the tests are not in a repository, so the tests that draw them
-  # skip themselves here: the globe, the sky and every pipeline are drawn.
+  # globe's shaders use where they can, which a Mali and a Mac do not. No
+  # test reads a frame's pixels: the tests count what a frame planned, placed
+  # and drew, and fail on a call the layer does not take. The tiles of the
+  # tests are not in a repository, so the tests that need them skip
+  # themselves here, and the rest draw a map whose every tile failed.
   renderer:
     name: The renderer's tests
     runs-on: ubuntu-24.04
@@ -134,7 +136,9 @@ jobs:
           cargo test --locked -- --nocapture 2>&1 | tee tests.log
           ! grep "no GPU" tests.log
 
-      # The same frames with the world drawn in samples (`msaa`).
+      # The same frames with the world drawn in samples (`msaa`): the
+      # pipelines and the passes of a smooth map are other ones, and the
+      # validation layer checks them here.
       - name: Tests, smooth edges
         working-directory: renderer
         shell: bash
