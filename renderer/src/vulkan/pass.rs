@@ -24,6 +24,8 @@ pub struct Pass<'a> {
     device: &'a Device,
     commands: vk::CommandBuffer,
     slot: usize,
+    /// The size of what the pass draws into.
+    size: (u32, u32),
     /// What the shaders are told of the picture's turn.
     turn: [f32; 8],
     layout: vk::PipelineLayout,
@@ -80,13 +82,27 @@ impl<'a> Pass<'a> {
             raw.cmd_set_viewport(commands, 0, &[vk::Viewport { x: 0.0, y: height as f32, width: width as f32, height: -(height as f32), min_depth: 0.0, max_depth: 1.0 }]);
             raw.cmd_set_scissor(commands, 0, &[area]);
         }
-        Pass { device, commands, slot: frame.slot(), turn: turn.constants((width, height)), layout: vk::PipelineLayout::null(), group_count: 0, groups: [None; GROUPS], unbound: [false; GROUPS] }
+        Pass { device, commands, slot: frame.slot(), size: (width, height), turn: turn.constants((width, height)), layout: vk::PipelineLayout::null(), group_count: 0, groups: [None; GROUPS], unbound: [false; GROUPS] }
     }
 
     /// Goes on to the overlay. What was bound stays the world's: the overlay binds its own.
     pub fn begin_overlay(&mut self) {
         // Safety: the pass is being recorded.
         unsafe { self.device.raw().cmd_next_subpass(self.commands, vk::SubpassContents::INLINE) };
+    }
+
+    /// Draws what follows turned by `turn`. A pass of the frame's shape
+    /// begins with its targets' turn, which the map's own layers draw by.
+    /// A draw of the post-processing that copies a picture lying turned
+    /// already turns nothing (`Turn::None`), and the layers after it have
+    /// the targets' turn set again.
+    pub fn set_turn(&mut self, turn: Turn) {
+        let constants = turn.constants(self.size);
+        if constants != self.turn {
+            self.turn = constants;
+            // Pushed again with the next pipeline, under whose layout the groups are bound anew.
+            self.layout = vk::PipelineLayout::null();
+        }
     }
 
     pub fn set_pipeline(&mut self, pipeline: &Pipeline) {

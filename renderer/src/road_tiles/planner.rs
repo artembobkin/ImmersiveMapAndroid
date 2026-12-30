@@ -4,8 +4,8 @@
 //! Which road tiles a frame asks for and which it draws (the Swift
 //! engine's `ModelTilePlanner`).
 //!
-//! The wanted tiles are of the zooms the map's rings and the distance from
-//! the eye give their ground (`map_frame::pyramid`), and a wanted tile that is loaded draws itself.
+//! The wanted tiles are of the zooms the map's rings give their ground
+//! (`map_frame::pyramid`), and a wanted tile that is loaded draws itself.
 //! Until it is, the ground keeps the roads it had: a loaded coarser tile
 //! stands in for the tiles in it, or the loaded finer ones for the tile they
 //! lie in, and the swap is one frame. Nothing is loaded for a stand-in, and
@@ -20,31 +20,22 @@
 use std::collections::{HashMap, HashSet};
 
 use map_frame::planner::Slot;
-use map_frame::pyramid::{self, Distance};
+use map_frame::pyramid;
 
 use super::ZOOMS;
 use crate::versioned_tiles::{Tile, children, tile_over};
-
-/// How many zooms past the coarsest road tiles the distance may want before
-/// the meshes give way to the map's own flat roads: the coarsest tiles still
-/// draw where they are up to twice too fine for the screen.
-const ZOOMS_PAST_COARSEST_DRAWN: f64 = 1.0;
 
 /// The road tiles a frame wants: the ones over the ground in view, in the
 /// coverage's own order (finest first, which is nearest first), and after
 /// them the ones next to those, since a road's shadow reaches over its
 /// tile's edge. `base_zoom` is the zoom of the frame's finest targets,
 /// `center` the tile of it the camera looks at, and the neighbours end at
-/// `reach` (`versioned_tiles::reach`). Far from the eye the tiles are
-/// coarser than the rings' (`distance`), and `last` are the tiles the last
-/// frame wanted. Past the distance that wants tiles coarser than any there
-/// are, none is wanted, and the map's flat roads draw there.
-#[allow(clippy::too_many_arguments)]
-pub fn wanted_tiles(targets: &[Slot], base_zoom: i32, camera_zoom: f64, center: (i32, i32), reach: Option<i32>, distance: &Distance, last: &[Slot]) -> Vec<Slot> {
-    let mut wanted = pyramid::squares(targets, base_zoom, camera_zoom, &ZOOMS, distance, last);
+/// `reach` (`versioned_tiles::reach`).
+pub fn wanted_tiles(targets: &[Slot], base_zoom: i32, camera_zoom: f64, center: (i32, i32), reach: Option<i32>) -> Vec<Slot> {
+    let mut wanted = pyramid::squares(targets, base_zoom, camera_zoom, &ZOOMS);
     let neighbours = pyramid::neighbours(&wanted, base_zoom, center, reach);
     wanted.extend(neighbours);
-    pyramid::without_past_coarsest(&wanted, ZOOMS_PAST_COARSEST_DRAWN, camera_zoom, distance, last)
+    wanted
 }
 
 /// What the store says of a wanted tile.
@@ -180,9 +171,7 @@ mod tests {
         let band = |zoom, distance| map_visibility::rules::FlatRingBand { zoom, distance, tile_count: 1, terrain_zoom: zoom };
         let reach = crate::versioned_tiles::reach(&ZOOMS, &[band(15, 1.0), band(14, 3.0), band(11, 13.0)]);
         assert_eq!(reach, Some(3));
-        // The distance takes nothing.
-        let rings_alone = Distance { eye: [0.0, 0.0, 1.0], flat: map_geo::FlatRenderState { pan: [0.0, 0.0], render_map_size: 1.0 }, zoom_drop: 0.0, coarsest: *ZOOMS.start() };
-        let wanted = wanted_tiles(&slots(&[near, far, beyond]), 15, 16.2, (near.x, near.y), reach, &rings_alone, &[]);
+        let wanted = wanted_tiles(&slots(&[near, far, beyond]), 15, 16.2, (near.x, near.y), reach);
         assert_eq!(wanted[..5], slots(&[&fine()[..], &[far]].concat()));
         assert_eq!(wanted.iter().collect::<HashSet<_>>().len(), wanted.len());
         assert!(wanted.iter().all(|slot| ZOOMS.contains(&slot.tile.z)));

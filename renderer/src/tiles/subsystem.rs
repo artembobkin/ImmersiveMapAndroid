@@ -67,7 +67,6 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use map_frame::buildings::coverage::{BuildingPlacement, coarsest_raised_zoom};
 use map_frame::planner::{self, NoRelief, Placement, PlannerInput, Rules, Slot, T};
-use map_frame::pyramid::Distance;
 use map_frame::view::View;
 use map_visibility::Target;
 
@@ -1911,9 +1910,7 @@ impl FlatTilesSubsystem {
     /// models in them.
     pub fn place_buildings(&mut self, view: &View, planning_zoom: f64, draws_models: bool) -> Vec<PlacedBuildings> {
         let targets: Vec<Slot> = self.targets(view).map(|target| Slot { tile: T { z: target.tile.z, x: target.tile.x, y: target.tile.y }, wrap: target.tile.wrap }).collect();
-        // Far buildings come from coarser tiles, but none so coarse that they would lie flat.
-        let distance = Distance { eye: view.camera.eye, flat: view.presentation.flat, zoom_drop: self.extrusion.buildings_distance_zoom_drop, coarsest: coarsest_raised_zoom(self.extrusion.buildings_minimum_zoom) };
-        self.building_tiles.place(&targets, view, planning_zoom, &distance, view.presentation.surface_mode == SurfaceMode::Flat, draws_models)
+        self.building_tiles.place(&targets, view, planning_zoom, view.presentation.surface_mode == SurfaceMode::Flat, draws_models)
     }
 
     /// The tiles of the view the frame draws the ground in.

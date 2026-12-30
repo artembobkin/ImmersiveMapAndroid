@@ -43,7 +43,6 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use map_camera::SurfaceMode;
 use map_frame::planner::Slot;
-use map_frame::pyramid::Distance;
 use map_geo::matrix::{self, Mat4};
 use road_tile::RoadTile;
 
@@ -427,8 +426,8 @@ struct WantedOf {
     /// The map tile the camera looks at, and how far round it the roads lie.
     center: (i32, i32),
     reach: Option<i32>,
-    /// What the distances from the eye are read from, bit for bit.
-    distance: [u64; 8],
+    /// The camera's zoom, bit for bit: under the finest ring the tiles are of it.
+    camera_zoom: u64,
 }
 
 /// A piece of a tile the frame draws in the camera's view: its mesh, the piece and its record.
@@ -645,23 +644,21 @@ impl RoadTilesSubsystem {
         let now = Instant::now();
         store.take_landed(now);
         let [center_x, center_y] = view.center_in_tiles.map(|place| place.floor() as i32);
-        let distance = Distance { eye: view.camera.eye, flat: view.presentation.flat, zoom_drop: settings.distance_zoom_drop, coarsest: *ZOOMS.start() };
-        let ([eye_x, eye_y, eye_z], [pan_x, pan_y]) = (distance.eye, distance.flat.pan);
         let wanted_of = WantedOf {
             draws,
             coverage_version: view.content.coverage_version,
             base_zoom: view.target_zoom,
             center: (center_x, center_y),
             reach: versioned_tiles::reach(&ZOOMS, &view.content.bands),
-            distance: [eye_x, eye_y, eye_z, pan_x, pan_y, distance.flat.render_map_size, context.planning_zoom, distance.zoom_drop].map(f64::to_bits),
+            camera_zoom: context.planning_zoom.to_bits(),
         };
         if self.wanted_of != Some(wanted_of) {
             self.wanted_of = Some(wanted_of);
-            let last = std::mem::take(&mut self.wanted);
+            self.wanted.clear();
             // Below the roads' zoom nothing is loaded ahead.
             if draws {
                 let targets: Vec<Slot> = view.content.targets.iter().map(|target| Slot { tile: Tile { z: target.tile.z, x: target.tile.x, y: target.tile.y }, wrap: target.tile.wrap }).collect();
-                self.wanted = planner::wanted_tiles(&targets, wanted_of.base_zoom, context.planning_zoom, wanted_of.center, wanted_of.reach, &distance, &last);
+                self.wanted = planner::wanted_tiles(&targets, wanted_of.base_zoom, context.planning_zoom, wanted_of.center, wanted_of.reach);
             }
             self.wanted_tiles.clear();
             for wanted in &self.wanted {

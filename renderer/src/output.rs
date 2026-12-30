@@ -4,21 +4,32 @@
 //! Where the frames go: an Android window, whose pictures are taken from
 //! the screen and given back to be shown, or a picture of the map's own,
 //! for a host with no window, the tests among them. With it are the frames
-//! on their way (`ring`) and the pass they are drawn in with its depths.
+//! on their way (`ring`), the passes they are drawn in with their depths,
+//! and the post-processing between the world and the overlay
+//! (`post_processing`).
+//!
+//! A picture of the screen's is given back to the screen with every frame,
+//! and what it holds when it comes again is not the map's to count on. So
+//! everything a later frame reads (the finished world, the background of
+//! an animation, the overlay kept over it) is in pictures of the
+//! post-processing's own, and a tick of an animation writes every pixel of
+//! the screen's picture from them (`draw_animation`).
 
 use std::sync::Arc;
 
 use ash::vk;
 
-use crate::frame::{self, FrameContext, Picture, RenderSubsystem};
-use crate::post_processing::{PostEffects, PostProcessing};
+use crate::frame::{self, FrameContext, RenderSubsystem};
+use crate::post_processing::effect::{PostProcessingScene, PostProcessingTick};
+use crate::post_processing::{Cache, PostProcessingFramePlan, PostProcessingRequest, PostProcessingSystem};
 use crate::render_layer::RenderPassAvailability;
+use crate::settings::PostProcessingSettings;
 use crate::shadow_pass::ShadowTargets;
-use crate::vulkan::passes::{FramePass, Targets};
+use crate::vulkan::passes::{FrameOps, FramePass, FramePasses, SceneDepth, Targets};
 use crate::vulkan::ring::Ring;
 #[cfg(target_os = "android")]
 use crate::vulkan::swapchain::Swapchain;
-use crate::vulkan::{Device, Image, Turn, VulkanError};
+use crate::vulkan::{Device, Frame, Image, Pass, Turn, VulkanError};
 
 /// The format of a picture of the map's own. Not sRGB, as the window's: the
 /// shaders write colours already in sRGB.
@@ -67,81 +78,125 @@ impl Target {
     }
 }
 
+/// What the post-processing reads of a frame, beside the frame's own context.
+pub struct PostFrame<'a> {
+    pub settings: &'a PostProcessingSettings,
+    /// The camera as the effects tied to it read it.
+    pub scene: Option<&'a PostProcessingScene>,
+    /// Whether the scene may be kept for the ticks of an animation after
+    /// it: the host says the map is at rest. A moving camera and an export
+    /// keep nothing.
+    pub caches_scene: bool,
+}
+
 pub struct Output {
     device: Arc<Device>,
     /// Goes first, waiting for the GPU to be done with what is below.
     ring: Ring,
+    /// The passes of the frame's shape, and the one the map's pipelines are built for: the whole frame in one, with no post-processing.
+    passes: FramePasses,
     pass: FramePass,
     targets: Targets,
-    /// The last pass of a frame that is smoothed or made to glow after it is drawn, and the picture the frame is drawn into for it.
-    post: Option<PostProcessing>,
+    /// What is done to the finished world before the overlay is drawn over it, with the pictures it holds for that.
+    post: PostProcessingSystem,
+    /// The last frame's post-processing, when a tick of its animation alone can draw the scene again (`draw_animation`).
+    settled: Option<PostProcessingFramePlan>,
+    /// Whether the last frame drew an effect that moves.
+    animated: bool,
     target: Target,
-    /// The pictures' format and the layout a frame leaves one in, and whether the world's edges are smooth.
-    format: vk::Format,
+    /// The pictures' format and the layout a frame leaves one in.
     left_in: vk::ImageLayout,
-    smooth: bool,
-    /// What is done to the frames after they are drawn, as last asked: what a window to come is set up by.
-    wants: PostEffects,
+    /// Whether the world's depth has memory behind it, for a map with post-processing (`Targets::new`).
+    keeps_depth: bool,
 }
 
 impl Output {
-    /// Draws into `window`, `width` by `height`, the world's edges smooth with `smooth` (`FramePass::new`).
+    /// Draws into `window`, `width` by `height`, the world's edges smooth
+    /// with `smooth` (`FramePass::new`), with the post-processing of
+    /// `settings` and the cloud cover the host ships.
     ///
     /// # Safety
     /// `window` is a live native window, and the caller keeps it longer than the output.
     #[cfg(target_os = "android")]
-    pub unsafe fn window(device: &Arc<Device>, window: *mut vk::ANativeWindow, width: u32, height: u32, smooth: bool, effects: PostEffects) -> Result<Output, VulkanError> {
+    pub unsafe fn window(device: &Arc<Device>, window: *mut vk::ANativeWindow, width: u32, height: u32, smooth: bool, cloud_mask: Option<Arc<[u8]>>, settings: &PostProcessingSettings) -> Result<Output, VulkanError> {
         // Safety: the caller's word.
         let swapchain = unsafe { Swapchain::new(device, window, width, height)? };
-        Output::new(device, swapchain.format(), vk::ImageLayout::PRESENT_SRC_KHR, smooth, effects, Target::Window(Box::new(swapchain)))
+        Output::new(device, swapchain.format(), vk::ImageLayout::PRESENT_SRC_KHR, smooth, cloud_mask, settings, Target::Window(Box::new(swapchain)))
     }
 
     /// Draws the map `width` by `height` into a picture, turned in it by `turn`, read back with `read_pixels`.
-    pub fn picture(device: &Arc<Device>, width: u32, height: u32, turn: Turn, smooth: bool, effects: PostEffects) -> Result<Output, VulkanError> {
+    pub fn picture(device: &Arc<Device>, width: u32, height: u32, turn: Turn, smooth: bool, cloud_mask: Option<Arc<[u8]>>, settings: &PostProcessingSettings) -> Result<Output, VulkanError> {
         let (width, height) = turn.size((width, height));
         let image = Image::picture(device, PICTURE_FORMAT, width, height)?;
-        Output::new(device, PICTURE_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, smooth, effects, Target::Picture(image, turn))
+        Output::new(device, PICTURE_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, smooth, cloud_mask, settings, Target::Picture(image, turn))
     }
 
-    fn new(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, effects: PostEffects, target: Target) -> Result<Output, VulkanError> {
-        let (pass, targets, post) = Output::passes(device, format, left_in, smooth, &effects, &target)?;
-        Ok(Output { device: device.clone(), ring: Ring::new(device)?, pass, targets, post, target, format, left_in, smooth, wants: effects })
+    fn new(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, cloud_mask: Option<Arc<[u8]>>, settings: &PostProcessingSettings, target: Target) -> Result<Output, VulkanError> {
+        let mut passes = FramePasses::new(device, format, smooth);
+        let pass = passes.get(FrameOps { clears: true, left_in, depth: SceneDepth::InPass })?;
+        let post = PostProcessingSystem::new(device, format, cloud_mask);
+        let keeps_depth = post.wants(settings);
+        let targets = Targets::new(device, &pass, target.size(), target.turn(), &target.views(), keeps_depth)?;
+        Ok(Output { device: device.clone(), ring: Ring::new(device)?, passes, pass, targets, post, settled: None, animated: false, target, left_in, keeps_depth })
     }
 
-    /// The frame's pass and what it draws into: the target's pictures, or
-    /// with any of `effects` a picture of the engine's own, which the last
-    /// pass then carries onto them. The two passes of the frame differ in nothing a
-    /// pipeline is built by, so the pipelines of the one draw in the other.
-    fn passes(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, effects: &PostEffects, target: &Target) -> Result<(FramePass, Targets, Option<PostProcessing>), VulkanError> {
-        if !effects.any() {
-            let pass = FramePass::new(device, format, left_in, smooth)?;
-            let targets = Targets::new(device, &pass, target.size(), target.turn(), &target.views())?;
-            return Ok((pass, targets, None));
-        }
-        let post = PostProcessing::new(device, format, left_in, target.size(), &target.views(), effects)?;
-        let pass = FramePass::new(device, format, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, smooth)?;
-        let targets = Targets::new(device, &pass, target.size(), target.turn(), &[post.scene().view()])?;
-        Ok((pass, targets, Some(post)))
-    }
-
-    /// Does `effects` to the frames to come after they are drawn
-    /// (`post_processing`): smooths them, makes them glow, or neither. The
-    /// passes are made again only when another of the effects is on or off,
-    /// not for the glow's values.
-    pub fn set_post_effects(&mut self, effects: PostEffects) -> Result<(), VulkanError> {
-        let built = effects.is_built_as(&self.wants);
-        self.wants = effects;
-        if self.is_parked() {
-            return Ok(());
-        }
-        if built && effects.any() == self.post.is_some() {
-            if let (Some(post), Some(values)) = (&mut self.post, effects.bloom) {
-                post.set_bloom_values(values);
-            }
-            return Ok(());
-        }
-        (self.pass, self.targets, self.post) = Output::passes(&self.device, self.format, self.left_in, self.smooth, &effects, &self.target)?;
+    /// Makes what the frames draw into again, for the target as it is now.
+    /// The post-processing's pictures share the old depths, and go with them.
+    fn remake_targets(&mut self) -> Result<(), VulkanError> {
+        self.settled = None;
+        self.post.release_textures();
+        self.targets = Targets::new(&self.device, &self.pass, self.target.size(), self.target.turn(), &self.target.views(), self.keeps_depth)?;
         Ok(())
+    }
+
+    /// Other settings of the post-processing for the frames to come
+    /// (`post_processing`). The scene kept for an animation is forgotten:
+    /// the next frame is a whole one. A map that turns its first effect
+    /// on, or its last off, has its depths made again, since only a map
+    /// with post-processing keeps the world's depth between two passes.
+    pub fn set_post_processing(&mut self, settings: &PostProcessingSettings) -> Result<(), VulkanError> {
+        self.settled = None;
+        let keeps_depth = self.post.wants(settings);
+        if keeps_depth != self.keeps_depth {
+            self.keeps_depth = keeps_depth;
+            // A window to come makes its own.
+            if !self.is_parked() {
+                self.remake_targets()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the last frame drew an effect that moves with the camera at
+    /// rest (the clouds, the rain): the host goes on drawing for it.
+    pub fn is_animated(&self) -> bool {
+        self.animated
+    }
+
+    /// Whether a tick of the animation alone can draw the last scene again (`draw_animation`).
+    pub fn has_settled_scene(&self) -> bool {
+        self.settled.is_some()
+    }
+
+    /// Forgets the scene kept for an animation: something of it changed.
+    pub fn forget_scene(&mut self) {
+        self.settled = None;
+    }
+
+    /// Lets go of everything the post-processing holds but its pipelines:
+    /// the renderer frees its memory. The next frame makes what it needs again.
+    pub fn release_post_processing(&mut self) {
+        self.settled = None;
+        self.post.release_resources();
+    }
+
+    /// The cloud draws recorded so far, and the pictures of the frame's size the post-processing holds now: for the tests.
+    pub fn cloud_draws(&self) -> u64 {
+        self.post.cloud_draws()
+    }
+
+    pub fn held_pictures(&self) -> usize {
+        self.post.held_pictures()
     }
 
     /// Whether the window is gone and another is waited for (`leave_window`).
@@ -155,11 +210,13 @@ impl Output {
 
     /// Lets go of the window, which is going away: its pictures and its
     /// surface are destroyed, and no frame is drawn until `set_window`.
-    /// Everything else the map was drawn with stays.
+    /// The post-processing's pictures go with it, the scene kept for an
+    /// animation among them. Everything else the map was drawn with stays.
     #[cfg(target_os = "android")]
     pub fn leave_window(&mut self) {
         if matches!(self.target, Target::Window(_)) {
             self.device.wait_idle();
+            self.release_post_processing();
             self.target = Target::Parked(self.target.size(), self.target.turn());
         }
     }
@@ -179,11 +236,11 @@ impl Output {
         self.device.wait_idle();
         // Safety: the caller's word.
         let swapchain = unsafe { Swapchain::new(&self.device, window, width, height)? };
-        if swapchain.format() != self.format {
+        if swapchain.format() != self.passes.color() {
             return Ok(false);
         }
         self.target = Target::Window(Box::new(swapchain));
-        (self.pass, self.targets, self.post) = Output::passes(&self.device, self.format, self.left_in, self.smooth, &self.wants, &self.target)?;
+        self.remake_targets()?;
         Ok(true)
     }
 
@@ -206,7 +263,8 @@ impl Output {
         self.ring.last_gpu_seconds()
     }
 
-    /// The window changed its size: the pictures and the depths are made again.
+    /// The window changed its size, or turned: the pictures and the depths
+    /// are made again, and the post-processing's with them.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), VulkanError> {
         match &mut self.target {
             #[cfg(target_os = "android")]
@@ -219,49 +277,25 @@ impl Output {
                 *image = Image::picture(&self.device, PICTURE_FORMAT, width, height)?;
             }
         }
-        let views = self.target.views();
-        let pictures = match &mut self.post {
-            Some(post) => {
-                post.resize(&self.device, self.format, self.target.size(), &views)?;
-                vec![post.scene().view()]
-            }
-            None => views,
-        };
-        self.targets = Targets::new(&self.device, &self.pass, self.target.size(), self.target.turn(), &pictures)?;
-        Ok(())
+        self.remake_targets()
     }
 
-    /// Draws a frame and shows it. False when the window has changed and
-    /// shows none until `resize`.
-    ///
-    /// The picture is asked for last, once the frame's CPU work is done: the
-    /// screen may keep the frame waiting for one, and what the frame waits
-    /// with is then already resolved, not the next frame's work.
-    pub fn draw(&mut self, base: RenderPassAvailability, clear_color: [f32; 4], shadows: &ShadowTargets, context: &FrameContext, subsystems: &mut [&mut dyn RenderSubsystem]) -> Result<bool, VulkanError> {
-        if self.is_parked() {
-            return Ok(false);
-        }
-        let frame = self.ring.begin()?;
-        let layers = frame::update(base, context, &frame, subsystems)?;
-        self.ring.record(&frame)?;
-        let index = match &self.target {
+    /// The picture of the target the frame is drawn into, `None` when the screen has none to give.
+    fn acquire(&self, frame: &Frame) -> Result<Option<usize>, VulkanError> {
+        match &self.target {
             #[cfg(target_os = "android")]
-            Target::Window(swapchain) => swapchain.acquire(&frame)?,
+            Target::Window(swapchain) => swapchain.acquire(frame),
             #[cfg(target_os = "android")]
-            Target::Parked(..) => None,
-            Target::Picture(..) => Some(0),
-        };
-        let Some(index) = index else {
-            // What came for the images is recorded already, and goes without a picture.
-            self.ring.submit(frame, None)?;
-            return Ok(false);
-        };
-        // A frame smoothed or made to glow after it is drawn goes into the one picture of the engine's own.
-        let picture = Picture { pass: &self.pass, targets: &self.targets, index: if self.post.is_some() { 0 } else { index }, clear_color, shadows };
-        frame::draw(&self.device, &frame, &picture, &layers, context, subsystems);
-        if let Some(post) = &self.post {
-            post.draw(&self.device, &frame, index);
+            Target::Parked(..) => Ok(None),
+            Target::Picture(..) => {
+                let _ = frame;
+                Ok(Some(0))
+            }
         }
+    }
+
+    /// Hands the frame to the GPU and shows its picture. False when the window has changed.
+    fn finish(&mut self, frame: Frame, index: usize) -> Result<bool, VulkanError> {
         match &self.target {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => {
@@ -270,8 +304,131 @@ impl Output {
             }
             #[cfg(target_os = "android")]
             Target::Parked(..) => self.ring.submit(frame, None).map(|()| false),
-            Target::Picture(..) => self.ring.submit(frame, None).map(|()| true),
+            Target::Picture(..) => {
+                let _ = index;
+                self.ring.submit(frame, None).map(|()| true)
+            }
         }
+    }
+
+    /// A pass of the frame's shape onto the target's pictures that writes every pixel of one.
+    fn screen_pass(&mut self, depth: SceneDepth) -> Result<FramePass, VulkanError> {
+        self.passes.get(FrameOps { clears: false, left_in: self.left_in, depth })
+    }
+
+    /// Draws a frame and shows it. False when the window has changed and
+    /// shows none until `resize`.
+    ///
+    /// With no effect of the post-processing showing, the frame is one
+    /// pass: the world, then the overlay over it, into the target's
+    /// picture. With one, the world goes into a picture of the
+    /// post-processing's own, the effects' passes follow, and the last
+    /// pass draws their result, the moving effects and the overlay into
+    /// the target's picture (`post_processing`). When the scene is kept
+    /// for an animation, the overlay is drawn into a transparent picture
+    /// first and carried over the effects.
+    ///
+    /// The picture is asked for last, once the frame's CPU work is done: the
+    /// screen may keep the frame waiting for one, and what the frame waits
+    /// with is then already resolved, not the next frame's work.
+    pub fn draw(&mut self, base: RenderPassAvailability, clear_color: [f32; 4], shadows: &ShadowTargets, context: &FrameContext, post: &PostFrame<'_>, subsystems: &mut [&mut dyn RenderSubsystem]) -> Result<bool, VulkanError> {
+        self.settled = None;
+        self.animated = false;
+        if self.is_parked() {
+            return Ok(false);
+        }
+        let frame = self.ring.begin()?;
+        let layers = frame::update(base, context, &frame, subsystems)?;
+        // The overlay reads the world's depth on the frames that hide the road names, and no others.
+        let keeps_scene_depth = context.hides_road_names && self.targets.keeps_depth();
+        let cache = match (post.caches_scene, layers.overlay.is_empty()) {
+            (false, _) => Cache::None,
+            (true, true) => Cache::World,
+            (true, false) => Cache::WorldAndOverlay,
+        };
+        // Before the uploads are recorded: an effect may bring an image of its own (the cloud cover).
+        let plan = self.post.plan(PostProcessingRequest { settings: post.settings, scene: post.scene, draw_size: self.size(), pixels_per_point: context.pixels_per_point, cache, keeps_scene_depth, targets: &self.targets, passes: &mut self.passes });
+        let screen_pass = match &plan {
+            Some(plan) => Some(self.screen_pass(if keeps_scene_depth && plan.overlay.is_none() { SceneDepth::Loaded } else { SceneDepth::InPass })?),
+            None => None,
+        };
+        self.ring.record(&frame)?;
+        let Some(index) = self.acquire(&frame)? else {
+            // What came for the images is recorded already, and goes without a picture.
+            self.ring.submit(frame, None)?;
+            return Ok(false);
+        };
+        let device = &self.device;
+        frame::prepare(device, &frame, shadows, &layers, context, subsystems);
+        match (&plan, &screen_pass) {
+            (Some(plan), Some(screen_pass)) => {
+                {
+                    let mut pass = Pass::begin(device, &frame, &plan.world_pass, &plan.input, 0, clear_color);
+                    frame::encode(&layers.world, &mut pass, context, subsystems);
+                    // The overlay's half is drawn after the effects, in a pass of its own.
+                    pass.begin_overlay();
+                }
+                if let Some((overlay, overlay_pass)) = &plan.overlay {
+                    // The layers above a moving effect, once, on transparent
+                    // black. Straight after the world, whose depth they may
+                    // read: the passes of the effects that follow clear it.
+                    let mut pass = Pass::begin(device, &frame, overlay_pass, overlay, 0, [0.0; 4]);
+                    pass.begin_overlay();
+                    frame::encode(&layers.overlay, &mut pass, context, subsystems);
+                }
+                plan.record_passes(device, &frame);
+                let tick = PostProcessingTick { time: context.time_seconds, settings: *post.settings };
+                let mut pass = Pass::begin(device, &frame, screen_pass, &self.targets, index, clear_color);
+                pass.begin_overlay();
+                plan.draw_output(&tick, &frame, &mut pass);
+                if plan.overlay.is_none() {
+                    frame::encode(&layers.overlay, &mut pass, context, subsystems);
+                }
+            }
+            _ => {
+                let mut pass = Pass::begin(device, &frame, &self.pass, &self.targets, index, clear_color);
+                frame::encode(&layers.world, &mut pass, context, subsystems);
+                pass.begin_overlay();
+                frame::encode(&layers.overlay, &mut pass, context, subsystems);
+            }
+        }
+        let is_shown = self.finish(frame, index)?;
+        self.animated = plan.as_ref().is_some_and(PostProcessingFramePlan::is_animated);
+        // A frame the window did not take is drawn again, whole.
+        self.settled = plan.filter(|plan| is_shown && plan.can_replay());
+        Ok(is_shown)
+    }
+
+    /// A tick of the animation alone: the last scene's kept pictures with
+    /// the moving effects at `tick`, and nothing of the map drawn again.
+    /// The world, the effects' pictures and the transparent overlay were
+    /// written by the frame that settled the scene. `None`, with nothing
+    /// drawn, when no scene is kept or the target is no longer the one it
+    /// was kept for: the caller draws a whole frame. False when the window
+    /// has changed and shows none until `resize`.
+    pub fn draw_animation(&mut self, tick: &PostProcessingTick) -> Result<Option<bool>, VulkanError> {
+        if self.is_parked() || self.settled.as_ref().is_none_or(|plan| plan.size != (self.targets.width, self.targets.height)) {
+            self.settled = None;
+            return Ok(None);
+        }
+        // Nothing of the world is read: the depths are cleared in the pass and forgotten in it.
+        let screen_pass = self.screen_pass(SceneDepth::InPass)?;
+        let frame = self.ring.begin()?;
+        self.ring.record(&frame)?;
+        let Some(index) = self.acquire(&frame)? else {
+            self.ring.submit(frame, None)?;
+            return Ok(Some(false));
+        };
+        if let Some(plan) = &self.settled {
+            let mut pass = Pass::begin(&self.device, &frame, &screen_pass, &self.targets, index, [0.0; 4]);
+            pass.begin_overlay();
+            plan.draw_output(tick, &frame, &mut pass);
+        }
+        let is_shown = self.finish(frame, index)?;
+        if !is_shown {
+            self.settled = None;
+        }
+        Ok(Some(is_shown))
     }
 
     /// The last frame as the picture's RGBA rows, top first, `None` for a window's.

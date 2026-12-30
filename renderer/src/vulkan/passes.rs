@@ -45,6 +45,32 @@ pub const OVERLAY_DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
 /// The samples a pixel of a smooth world has.
 pub const WORLD_SAMPLES: vk::SampleCountFlags = vk::SampleCountFlags::TYPE_4;
 
+/// What a pass of the frame's shape does with the world's depth, the one
+/// the overlay reads at its own pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SceneDepth {
+    /// Cleared in the pass and forgotten in it: the frame whose world and overlay are one pass.
+    InPass,
+    /// Cleared, and kept for a later pass: the world's own pass of a frame
+    /// whose overlay is drawn after the post-processing.
+    Stored,
+    /// Read back as an earlier pass left it: the overlay's pass of such a frame.
+    Loaded,
+}
+
+/// How a pass of the frame's shape finds its attachments and leaves them.
+/// The passes that differ in this alone are compatible, so a pipeline
+/// built for one draws in every other and a framebuffer serves them all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FrameOps {
+    /// Whether the picture starts as the clear colour. Without it what the
+    /// picture held is not read either: the pass writes every pixel.
+    pub clears: bool,
+    /// The layout the picture is left in: to be shown, copied out, or read by a later pass.
+    pub left_in: vk::ImageLayout,
+    pub depth: SceneDepth,
+}
+
 struct Inner {
     device: Arc<Device>,
     raw: vk::RenderPass,
@@ -69,6 +95,16 @@ impl FramePass {
     /// to be shown, or copied out. With `smooth` the world is drawn with
     /// `WORLD_SAMPLES` a pixel where the device can.
     pub fn new(device: &Arc<Device>, color: vk::Format, left_in: vk::ImageLayout, smooth: bool) -> Result<FramePass, VulkanError> {
+        FramePass::frame(device, color, smooth, FrameOps { clears: true, left_in, depth: SceneDepth::InPass })
+    }
+
+    /// A pass of the frame's shape, the world's half and the overlay's,
+    /// that finds and leaves its attachments by `ops`. The frame of a map
+    /// with post-processing is several of these (`post_processing`): the
+    /// world into a picture of the engine's own, then the overlay over what
+    /// the effects made of it.
+    pub fn frame(device: &Arc<Device>, color: vk::Format, smooth: bool, ops: FrameOps) -> Result<FramePass, VulkanError> {
+        let left_in = ops.left_in;
         let world_samples = if smooth && device.capabilities.smooth_world { WORLD_SAMPLES } else { vk::SampleCountFlags::TYPE_1 };
         use vk::{AccessFlags as Access, AttachmentLoadOp as Load, AttachmentStoreOp as Store, ImageLayout as Layout, PipelineStageFlags as Stage};
         let attachment = |format: vk::Format| {
@@ -81,10 +117,16 @@ impl FramePass {
                 .stencil_store_op(Store::DONT_CARE)
                 .initial_layout(Layout::UNDEFINED)
         };
+        // The stencil carries the tile-priority marks and the surface bits, and is never kept.
+        let world_depth = attachment(device.capabilities.depth_stencil_format).stencil_load_op(Load::CLEAR).final_layout(Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+        let world_depth = match ops.depth {
+            SceneDepth::InPass => world_depth,
+            SceneDepth::Stored => world_depth.store_op(Store::STORE),
+            SceneDepth::Loaded => world_depth.load_op(Load::LOAD).initial_layout(Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+        };
         let attachments = [
-            attachment(color).store_op(Store::STORE).final_layout(left_in),
-            // The stencil carries the tile-priority marks and the surface bits.
-            attachment(device.capabilities.depth_stencil_format).stencil_load_op(Load::CLEAR).final_layout(Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
+            attachment(color).load_op(if ops.clears { Load::CLEAR } else { Load::DONT_CARE }).store_op(Store::STORE).final_layout(left_in),
+            world_depth,
             attachment(OVERLAY_DEPTH_FORMAT).final_layout(Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
         ];
         let picture = [vk::AttachmentReference { attachment: 0, layout: Layout::COLOR_ATTACHMENT_OPTIMAL }];
@@ -96,13 +138,15 @@ impl FramePass {
         let depths = Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS;
         let (color_written, color_used) = (Access::COLOR_ATTACHMENT_WRITE, Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE);
         let (depth_written, depth_used) = (Access::DEPTH_STENCIL_ATTACHMENT_WRITE, Access::DEPTH_STENCIL_ATTACHMENT_READ | Access::DEPTH_STENCIL_ATTACHMENT_WRITE);
-        // The depths, and a smooth world's samples, are the same images frame after frame, and the picture waits for the screen to let go of it.
+        // The depths, and a smooth world's samples, are the same images frame
+        // after frame, and the picture waits for the screen to let go of it,
+        // or was read by the post-processing of the frame before.
         let before = |dst: u32| {
             vk::SubpassDependency::default()
                 .src_subpass(vk::SUBPASS_EXTERNAL)
                 .dst_subpass(dst)
-                .src_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT | depths)
-                .src_access_mask(color_written | depth_written)
+                .src_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT | Stage::FRAGMENT_SHADER | depths)
+                .src_access_mask(color_written | depth_written | Access::SHADER_READ)
                 .dst_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT | depths)
                 .dst_access_mask(color_used | depth_used)
         };
@@ -124,14 +168,15 @@ impl FramePass {
                 .dst_subpass(vk::SUBPASS_EXTERNAL)
                 .src_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT)
                 .src_access_mask(color_written)
-                .dst_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT | Stage::TRANSFER)
-                .dst_access_mask(Access::TRANSFER_READ),
+                // Shown, copied out, or read by a pass of the post-processing.
+                .dst_stage_mask(Stage::COLOR_ATTACHMENT_OUTPUT | Stage::TRANSFER | Stage::FRAGMENT_SHADER)
+                .dst_access_mask(Access::TRANSFER_READ | Access::SHADER_READ),
         ];
         let made = if world_samples == vk::SampleCountFlags::TYPE_1 {
             // Safety: the description lives through the call.
             unsafe { device.raw().create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }
         } else {
-            FramePass::smooth(device, color, left_in, &dependencies)
+            FramePass::smooth(device, color, ops, &dependencies)
         };
         let raw = made.map_err(VulkanError::at("the frame's pass"))?;
         Ok(FramePass(Arc::new(Inner { device: device.clone(), raw, color, world_samples, has_color: true })))
@@ -142,7 +187,11 @@ impl FramePass {
     /// colour a pixel, and the first of them the depth the overlay reads.
     /// The overlay draws over the picture as it does without them, since
     /// its text has edges of its own making.
-    fn smooth(device: &Device, color: vk::Format, left_in: vk::ImageLayout, dependencies: &[vk::SubpassDependency]) -> Result<vk::RenderPass, vk::Result> {
+    ///
+    /// A pass that keeps the world's depth for a later one keeps its
+    /// samples, and the later one makes the first of them the overlay's
+    /// again: the two passes must make it the same way to be compatible.
+    fn smooth(device: &Device, color: vk::Format, ops: FrameOps, dependencies: &[vk::SubpassDependency]) -> Result<vk::RenderPass, vk::Result> {
         use vk::{AttachmentLoadOp as Load, AttachmentStoreOp as Store, ImageAspectFlags as Aspect, ImageLayout as Layout};
         let (one, depth_stencil) = (vk::SampleCountFlags::TYPE_1, device.capabilities.depth_stencil_format);
         let attachment = |format: vk::Format, samples: vk::SampleCountFlags| {
@@ -155,10 +204,22 @@ impl FramePass {
                 .stencil_store_op(Store::DONT_CARE)
                 .initial_layout(Layout::UNDEFINED)
         };
-        // The first three are the pass's without samples, in their places (`Targets`).
+        let world_depth = attachment(depth_stencil, WORLD_SAMPLES).stencil_load_op(Load::CLEAR).final_layout(Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        let world_depth = match ops.depth {
+            SceneDepth::InPass => world_depth,
+            // The stencil is kept with the depth, though nothing reads it
+            // again: the two are one image, and a driver over Metal
+            // (MoltenVK, which the tests draw on) leaves the samples'
+            // depth behind unless both are stored.
+            SceneDepth::Stored => world_depth.store_op(Store::STORE).stencil_store_op(Store::STORE),
+            SceneDepth::Loaded => world_depth.load_op(Load::LOAD).initial_layout(Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+        };
+        // The first three are the pass's without samples, in their places
+        // (`Targets`). The picture is written whole as the samples become
+        // it, whatever `ops.clears` says: the samples are what is cleared.
         let attachments = [
-            attachment(color, one).load_op(Load::DONT_CARE).store_op(Store::STORE).final_layout(left_in),
-            attachment(depth_stencil, WORLD_SAMPLES).stencil_load_op(Load::CLEAR).final_layout(Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
+            attachment(color, one).load_op(Load::DONT_CARE).store_op(Store::STORE).final_layout(ops.left_in),
+            world_depth,
             attachment(OVERLAY_DEPTH_FORMAT, one).final_layout(Layout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
             attachment(color, WORLD_SAMPLES).final_layout(Layout::COLOR_ATTACHMENT_OPTIMAL),
             attachment(depth_stencil, one).load_op(Load::DONT_CARE).final_layout(Layout::DEPTH_STENCIL_READ_ONLY_OPTIMAL),
@@ -357,6 +418,37 @@ impl FramePass {
     }
 }
 
+/// The passes of the frame's shape a map draws in, each made the first
+/// time it is asked for (`FramePass::frame`). They are compatible with one
+/// another, so the map's pipelines, built for the first, draw in them all.
+pub struct FramePasses {
+    device: Arc<Device>,
+    color: vk::Format,
+    smooth: bool,
+    made: std::collections::HashMap<FrameOps, FramePass>,
+}
+
+impl FramePasses {
+    /// The passes onto pictures of `color`, the world's edges smooth with `smooth`.
+    pub fn new(device: &Arc<Device>, color: vk::Format, smooth: bool) -> FramePasses {
+        FramePasses { device: device.clone(), color, smooth, made: std::collections::HashMap::new() }
+    }
+
+    /// The format of the pictures the passes draw.
+    pub fn color(&self) -> vk::Format {
+        self.color
+    }
+
+    pub fn get(&mut self, ops: FrameOps) -> Result<FramePass, VulkanError> {
+        if let Some(pass) = self.made.get(&ops) {
+            return Ok(pass.clone());
+        }
+        let pass = FramePass::frame(&self.device, self.color, self.smooth, ops)?;
+        self.made.insert(ops, pass.clone());
+        Ok(pass)
+    }
+}
+
 /// What the pass draws into at one size: the pictures, which are the
 /// caller's, and the depths they share.
 pub struct Targets {
@@ -366,6 +458,8 @@ pub struct Targets {
     pub height: u32,
     pub turn: Turn,
     world_depth: Image,
+    /// Whether the world's depth has memory behind it (`Targets::new`).
+    keeps_depth: bool,
     overlay_depth: Image,
     /// Of a smooth world: its picture's samples, and the first sample of its depth.
     smooth: Option<(Image, Image)>,
@@ -373,13 +467,33 @@ pub struct Targets {
 }
 
 impl Targets {
-    pub fn new(device: &Arc<Device>, pass: &FramePass, (width, height): (u32, u32), turn: Turn, pictures: &[vk::ImageView]) -> Result<Targets, VulkanError> {
+    /// The targets of `pictures`, with depths of their own. With
+    /// `keeps_depth` the world's depth has memory of the phone's behind it,
+    /// so one pass may leave it for another (`SceneDepth::Stored`): what a
+    /// map with post-processing needs, and no other.
+    pub fn new(device: &Arc<Device>, pass: &FramePass, (width, height): (u32, u32), turn: Turn, pictures: &[vk::ImageView], keeps_depth: bool) -> Result<Targets, VulkanError> {
         let (samples, one) = (pass.samples(Subpass::World), vk::SampleCountFlags::TYPE_1);
         let depth_stencil = device.capabilities.depth_stencil_format;
-        let world_depth = Image::transient_depth(device, "the world's depth", depth_stencil, width, height, samples, samples == one)?;
+        let world_depth = if keeps_depth { Image::kept_depth(device, "the world's depth", depth_stencil, width, height, samples, samples == one)? } else { Image::transient_depth(device, "the world's depth", depth_stencil, width, height, samples, samples == one)? };
         let overlay_depth = Image::transient_depth(device, "the overlay's depth", OVERLAY_DEPTH_FORMAT, width, height, one, false)?;
         let smooth = if samples == one { None } else { Some((Image::transient_samples(device, pass.0.color, width, height, samples)?, Image::transient_depth(device, "the world's first depth", depth_stencil, width, height, one, true)?)) };
-        let mut targets = Targets { device: device.clone(), width, height, turn, world_depth, overlay_depth, smooth, framebuffers: Vec::with_capacity(pictures.len()) };
+        let mut targets = Targets { device: device.clone(), width, height, turn, world_depth, keeps_depth, overlay_depth, smooth, framebuffers: Vec::with_capacity(pictures.len()) };
+        targets.frame(pass, pictures)?;
+        Ok(targets)
+    }
+
+    /// The same depths under other pictures of the same size: the
+    /// post-processing's own, which a pass of the frame's shape draws into
+    /// as it does into the screen's (`post_processing`).
+    pub fn onto(&self, pass: &FramePass, pictures: &[vk::ImageView]) -> Result<Targets, VulkanError> {
+        let mut targets = Targets { device: self.device.clone(), width: self.width, height: self.height, turn: self.turn, world_depth: self.world_depth.clone(), keeps_depth: self.keeps_depth, overlay_depth: self.overlay_depth.clone(), smooth: self.smooth.clone(), framebuffers: Vec::with_capacity(pictures.len()) };
+        targets.frame(pass, pictures)?;
+        Ok(targets)
+    }
+
+    fn frame(&mut self, pass: &FramePass, pictures: &[vk::ImageView]) -> Result<(), VulkanError> {
+        let (device, width, height) = (self.device.clone(), self.width, self.height);
+        let targets = self;
         for &picture in pictures {
             let mut views = vec![picture, targets.world_depth.view(), targets.overlay_depth.view()];
             views.extend(targets.smooth.iter().flat_map(|(samples, depth)| [samples.view(), depth.view()]));
@@ -387,7 +501,17 @@ impl Targets {
             let framebuffer = unsafe { device.raw().create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(pass.raw()).attachments(&views).width(width).height(height).layers(1), None) }.map_err(VulkanError::at("a framebuffer"))?;
             targets.framebuffers.push(framebuffer);
         }
-        Ok(targets)
+        Ok(())
+    }
+
+    /// Whether these are over the very depths of `other` (`onto`).
+    pub fn shares_depths(&self, other: &Targets) -> bool {
+        self.world_depth.raw() == other.world_depth.raw() && self.overlay_depth.raw() == other.overlay_depth.raw()
+    }
+
+    /// Whether the world's depth may be left by one pass for another.
+    pub fn keeps_depth(&self) -> bool {
+        self.keeps_depth
     }
 
     /// The world's depth as the overlay reads it in the pass.

@@ -24,7 +24,13 @@
 //! surface's edge (`horizon`): the globe's atmosphere, handing over to the
 //! flat map's sky as it unrolls, and the plane's far ground fades into it
 //! under the ground fog (`ground_fog`). Their settings are the scene's
-//! (`set_scene_settings`).
+//! (`set_scene_settings`). Between the world and the overlay runs the
+//! post-processing (`post_processing`): FXAA, the glow, the clouds over
+//! the resting globe, when the host hands their cover over
+//! (`TileSettings::with_clouds`), and the rain or the snow the app asks
+//! for. While one of them moves with the map at rest, the host's frames
+//! are ticks of that animation alone, over the scene kept from the last
+//! whole frame (`render_scene`).
 //!
 //! The overview of the globe, when the host hands it over
 //! (`TileSettings::with_overview`), is laid into the tiles of zooms 0 to 7,
@@ -66,6 +72,9 @@ use crate::scene::{ModelLightingSettings, SceneSettings, frame_clear_color};
 use crate::shadow_pass::{GroundShadowMaskSubsystem, ShadowTargets};
 use crate::shadows::{ShadowInput, ShadowWindows};
 use crate::settings::{CameraPadding, AttributionSettings, GestureSettings, LabelGlyphs, MapSettings, RenderLoopSettings, TileDepth};
+use crate::output::PostFrame;
+use crate::post_processing::effect::{PostProcessingScene, PostProcessingTick};
+use crate::settings::PostProcessingSettings;
 use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
 use crate::model_tiles::lighting::ModelTileLightingUniform;
@@ -168,6 +177,11 @@ pub struct TileSettings {
     /// The tree models the host ships and the table of where each grows,
     /// none for a map without trees.
     pub trees: TreeAssets,
+    /// The cloud cover of the globe the host ships
+    /// (`map_assets::CLOUD_MASK`, `blue_marble_clouds.ktx`), or `None` for
+    /// a host that ships none: the globe then has no clouds, whatever the
+    /// style file says.
+    pub cloud_mask: Option<Arc<[u8]>>,
     /// The label images the host ships (`map_assets::TEXT_ATLAS`,
     /// `THIN_TEXT_ATLAS`, `POI_SPRITES`), or `None` for a map without
     /// labels: with them the tiles lay their labels out and the map draws
@@ -191,6 +205,7 @@ impl std::fmt::Debug for TileSettings {
             .field("loader_threads", &self.loader_threads)
             .field("overview_archive", &self.overview_archive.as_ref().map(|bytes| format!("{} bytes", bytes.len())))
             .field("trees", &self.trees)
+            .field("cloud_mask", &self.cloud_mask.as_ref().map(|bytes| format!("{} bytes", bytes.len())))
             .field("label_images", &self.label_images)
             .field("system_fonts", &self.system_fonts.as_ref().map(|fonts| fonts.identity()))
             .field("attribution", &self.attribution)
@@ -200,10 +215,10 @@ impl std::fmt::Debug for TileSettings {
 
 impl TileSettings {
     /// The tiles kept under `cache_dir`, with none of the host's assets
-    /// yet: no overview, no trees, no labels. The credit is the hosted
-    /// tiles'.
+    /// yet: no overview, no trees, no clouds, no labels. The credit is the
+    /// hosted tiles'.
     pub fn new(cache_dir: Option<std::path::PathBuf>) -> TileSettings {
-        TileSettings { cache_dir, loader_threads: None, overview_archive: None, trees: TreeAssets::default(), label_images: None, system_fonts: None, attribution: hosted_attribution() }
+        TileSettings { cache_dir, loader_threads: None, overview_archive: None, trees: TreeAssets::default(), cloud_mask: None, label_images: None, system_fonts: None, attribution: hosted_attribution() }
     }
 
     /// The same tiles with the overview the host ships laid in.
@@ -215,6 +230,12 @@ impl TileSettings {
     /// The same tiles with the trees of the woods and the parks, drawn with the models the host ships.
     pub fn with_trees(mut self, trees: TreeAssets) -> TileSettings {
         self.trees = trees;
+        self
+    }
+
+    /// The same map with the clouds of the globe, drawn from the cloud cover the host ships.
+    pub fn with_clouds(mut self, mask: Arc<[u8]>) -> TileSettings {
+        self.cloud_mask = Some(mask);
         self
     }
 
@@ -330,6 +351,32 @@ impl From<VulkanError> for EngineError {
     }
 }
 
+/// Why the host asks for a frame, as far as the scene goes (the Swift
+/// `RenderSceneDemand`). Only a tick requested solely by the
+/// post-processing can reuse a scene.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SceneDemand {
+    /// A gesture, a scene animation or continuous rendering needs the full pipeline.
+    Updating,
+    /// Something changed. Draw a new scene and keep it if an effect needs it.
+    Invalidated,
+    /// Try to replay the previous scene. Rebuild it if it is unavailable.
+    Unchanged,
+}
+
+/// What a whole frame was drawn by, kept while a tick of the
+/// post-processing's animation may draw its scene again: the pictures and
+/// the draws are the output's (`Output::draw_animation`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SettledScene {
+    camera: CameraState,
+    padding: CameraPadding,
+    pixels_per_point: f64,
+    size: (u32, u32),
+    /// What the frame drew, which a tick draws none of again and reports as it was.
+    stats: FrameStats,
+}
+
 /// What a frame drew.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FrameStats {
@@ -421,6 +468,13 @@ pub struct MapEngine {
     uncovered_color: Option<[f64; 4]>,
     starfield: StarfieldSubsystem,
     horizon: HorizonSubsystem,
+    /// The post-processing's settings the frames are drawn by: the style file's, with the app's switch and weather.
+    post_processing: PostProcessingSettings,
+    /// What the last whole frame was drawn by, while a tick of its
+    /// animation can draw it again (`render_scene`).
+    settled: Option<SettledScene>,
+    /// The ticks drawn over a kept scene so far.
+    animation_ticks: u64,
     scene: SceneSettings,
     /// The darkness the app set over the style's, `None` while the style's holds (`set_darkness`).
     app_darkness: Option<f64>,
@@ -618,7 +672,7 @@ impl MapEngine {
     pub unsafe fn with_window(window: *mut std::ffi::c_void, width: u32, height: u32, pixels_per_point: f64, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let device = open_device(tiles)?;
         // Safety: the caller's word.
-        let output = unsafe { Output::window(&device, window.cast(), width.max(1), height.max(1), settings.smooths_edges(), settings.post_effects())? };
+        let output = unsafe { Output::window(&device, window.cast(), width.max(1), height.max(1), settings.smooths_edges(), tiles.cloud_mask.clone(), &settings.post_processing())? };
         MapEngine::new(device, output, pixels_per_point, tiles, settings)
     }
 
@@ -631,14 +685,14 @@ impl MapEngine {
     /// point: a still of the map, its labels and pins at a screen's sizes.
     pub fn offscreen_scaled(width: u32, height: u32, pixels_per_point: f64, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let device = open_device(tiles)?;
-        let output = Output::picture(&device, width.max(1), height.max(1), Turn::None, settings.smooths_edges(), settings.post_effects())?;
+        let output = Output::picture(&device, width.max(1), height.max(1), Turn::None, settings.smooths_edges(), tiles.cloud_mask.clone(), &settings.post_processing())?;
         MapEngine::new(device, output, pixels_per_point, tiles, settings)
     }
 
     /// The same, with the map turned by `turn` in the picture, as a window's is for a phone held sideways.
     pub fn offscreen_turned(width: u32, height: u32, turn: Turn, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         let device = open_device(tiles)?;
-        let output = Output::picture(&device, width.max(1), height.max(1), turn, settings.smooths_edges(), settings.post_effects())?;
+        let output = Output::picture(&device, width.max(1), height.max(1), turn, settings.smooths_edges(), tiles.cloud_mask.clone(), &settings.post_processing())?;
         MapEngine::new(device, output, 1.0, tiles, settings)
     }
 
@@ -726,6 +780,9 @@ impl MapEngine {
             uncovered_color: None,
             starfield,
             horizon,
+            post_processing: settings.post_processing(),
+            settled: None,
+            animation_ticks: 0,
             scene,
             app_darkness: None,
             hidden_model_ids: Arc::default(),
@@ -827,6 +884,8 @@ impl MapEngine {
         self.flat_tiles.set_city_lighting(scene.city_lighting.clone());
         self.flat_tiles.set_light(scene.light);
         self.flat_tiles.set_globe_light(scene.globe_light.clone());
+        // The clouds are lit by the globe's sun, and a kept scene by the one it was drawn under.
+        self.forget_scene();
         if scene.trees != self.scene.trees {
             self.flat_tiles.set_trees(scene.trees);
         }
@@ -955,6 +1014,21 @@ impl MapEngine {
         self.starfield.draws_encoded()
     }
 
+    /// The cloud draws recorded so far: whether the globe's clouds were drawn, for the tests.
+    pub fn cloud_draws(&self) -> u64 {
+        self.output.cloud_draws()
+    }
+
+    /// The frames drawn as ticks of the post-processing's animation alone, over a kept scene: for the tests.
+    pub fn animation_ticks(&self) -> u64 {
+        self.animation_ticks
+    }
+
+    /// The pictures of the frame's size the post-processing holds now: for the tests.
+    pub fn post_processing_pictures(&self) -> usize {
+        self.output.held_pictures()
+    }
+
     /// Whether a running engine takes `settings` (`set_settings`): not when
     /// the file asks for what an engine reads as it is made, which needs a
     /// new engine, made with `tiles` again. That is other glyphs, other
@@ -1035,9 +1109,7 @@ impl MapEngine {
         if let Err(error) = self.flat_tiles.set_ground_relief(self.output.pass(), settings) {
             log::error!("the ground relief was not changed: {error}");
         }
-        if let Err(error) = self.output.set_post_effects(settings.post_effects()) {
-            log::error!("the frame's post-processing was not changed: {error}");
-        }
+        self.apply_post_processing(settings.post_processing());
         self.attribution = self.credit_sources.resolved_attribution(settings);
         self.attribution_settings = settings.attribution.clone();
         self.motion = settings.camera_motion;
@@ -2101,6 +2173,76 @@ impl MapEngine {
         }
     }
 
+    /// Whether the last frame drew an effect of the post-processing that
+    /// moves, the globe's clouds or the weather (the Swift
+    /// `postProcessingActive`): the host goes on drawing with the camera
+    /// at rest, at the fades' own rate
+    /// (`RenderLoopSettings::label_fade_frames_per_second`), for as long as
+    /// it says so, and asks for those frames as ticks of the animation
+    /// alone (`SceneDemand::Unchanged`). It is no fade that ends, so
+    /// `is_fading` does not say it, and a host that waits for the map to
+    /// settle does not wait for it.
+    pub fn is_post_processing_active(&self) -> bool {
+        self.output.is_animated()
+    }
+
+    /// The post-processing's settings the frames are drawn by.
+    pub fn post_processing(&self) -> PostProcessingSettings {
+        self.post_processing
+    }
+
+    /// Takes other settings of the post-processing, with a whole frame next.
+    fn apply_post_processing(&mut self, settings: PostProcessingSettings) {
+        self.forget_scene();
+        self.post_processing = settings;
+        if let Err(error) = self.output.set_post_processing(&settings) {
+            log::error!("the frame's post-processing was not changed: {error}");
+        }
+    }
+
+    /// Other settings of the post-processing from the app's code, over the
+    /// style file's: the master switch, the weather, a slider on the
+    /// clouds. True when the scene kept for an animation goes on under
+    /// them (`update_post_processing_animation`) and the host need ask for
+    /// no frame: the tick it has scheduled draws by them. Otherwise the
+    /// next frame is a whole one, and the host asks for it.
+    pub fn set_post_processing(&mut self, settings: PostProcessingSettings) -> bool {
+        if settings == self.post_processing {
+            return self.settled.is_some();
+        }
+        if self.update_post_processing_animation(settings) {
+            return true;
+        }
+        self.apply_post_processing(settings);
+        false
+    }
+
+    /// An existing animation already has a tick scheduled. Its controls
+    /// can change without discarding the pictures it will draw over (the
+    /// Swift `updatePostProcessingAnimation`). False, with nothing
+    /// changed, when no scene is kept or the change adds or removes a draw.
+    pub fn update_post_processing_animation(&mut self, next: PostProcessingSettings) -> bool {
+        if self.settled.is_none() || !self.output.has_settled_scene() || !self.post_processing.can_update_animation(&next) {
+            return false;
+        }
+        self.post_processing = next;
+        true
+    }
+
+    /// Forgets the scene kept for an animation: the next frame is a whole one.
+    fn forget_scene(&mut self) {
+        self.settled = None;
+        self.output.forget_scene();
+    }
+
+    /// Lets go of what the engine can make again: the pictures the
+    /// post-processing holds, the scene kept for an animation among them.
+    /// For a host told its memory is short.
+    pub fn release_post_processing(&mut self) {
+        self.settled = None;
+        self.output.release_post_processing();
+    }
+
     /// How often the host draws, as the style file states it.
     pub fn render_loop_settings(&self) -> RenderLoopSettings {
         self.render_loop
@@ -2160,16 +2302,51 @@ impl MapEngine {
         map_camera::Presentation::resolve(&self.camera.camera_state(), &self.settings.presentation, None).transition
     }
 
-    /// Draws a frame and shows it.
+    /// Draws a frame and shows it: a whole one, with nothing kept of it.
+    /// What a still, a video and a host that knows no better draw.
     pub fn render(&mut self) -> Result<FrameStats, EngineError> {
-        let (stats, is_shown) = self.draw_frame()?;
+        self.render_scene(SceneDemand::Updating)
+    }
+
+    /// Draws a frame and shows it, by what the host knows of why it asked
+    /// for one (the Swift `RenderSceneDemand`). Only a tick asked for by
+    /// the post-processing alone (`SceneDemand::Unchanged`) may draw the
+    /// kept scene again, and only while it is the same scene: the camera
+    /// where it was, the size, nothing loading and nothing fading.
+    /// Otherwise the frame is a whole one, kept for the ticks after it
+    /// unless the map is in motion (`SceneDemand::Updating`).
+    pub fn render_scene(&mut self, demand: SceneDemand) -> Result<FrameStats, EngineError> {
+        if demand == SceneDemand::Unchanged
+            && let Some(stats) = self.draw_animation()?
+        {
+            return Ok(stats);
+        }
+        self.forget_scene();
+        let caches_scene = demand != SceneDemand::Updating;
+        let (stats, is_shown) = self.draw_frame(caches_scene)?;
         self.settle_tile_refreshes();
         if is_shown {
             return Ok(stats);
         }
         // The window changed under the frame, which is drawn again in its new pictures.
         self.remake_output(self.width, self.height)?;
-        Ok(self.draw_frame()?.0)
+        Ok(self.draw_frame(caches_scene)?.0)
+    }
+
+    /// A tick of the post-processing's animation alone, over the scene
+    /// kept from the last whole frame. `None`, with nothing drawn, when
+    /// there is no such scene or it is no longer the one on screen.
+    fn draw_animation(&mut self) -> Result<Option<FrameStats>, EngineError> {
+        let Some(scene) = self.settled.filter(|scene| scene.camera == self.camera.camera_state() && scene.padding == self.camera_padding && scene.pixels_per_point == self.pixels_per_point && scene.size == (self.width, self.height)) else { return Ok(None) };
+        // Tiles on their way and fades are the map's own frames.
+        if self.is_loading() || self.is_fading() {
+            return Ok(None);
+        }
+        let tick = PostProcessingTick { time: self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64()), settings: self.post_processing };
+        // A window that changed under the tick is drawn again whole, in its new pictures.
+        let drawn = self.output.draw_animation(&tick)?.filter(|is_shown| *is_shown).map(|_| scene.stats);
+        self.animation_ticks += u64::from(drawn.is_some());
+        Ok(drawn)
     }
 
     /// Where the camera's padding puts the point it looks at from the middle of the drawable.
@@ -2208,8 +2385,10 @@ impl MapEngine {
         self.flat_tiles.start_relief_frame(start, time_seconds)
     }
 
-    /// Draws a frame, and says whether the window took it.
-    fn draw_frame(&mut self) -> Result<(FrameStats, bool), EngineError> {
+    /// Draws a whole frame, and says whether the window took it. With
+    /// `caches_scene` the post-processing keeps what a tick of its
+    /// animation needs to draw the scene again.
+    fn draw_frame(&mut self, caches_scene: bool) -> Result<(FrameStats, bool), EngineError> {
         // What draws the models is made by the first frame that draws from their zoom.
         if self.model_tiles.is_none() && self.model_archive.source.is_some() && self.camera.planning_zoom() >= self.model_archive.minimum_zoom && !self.is_spherical() {
             self.ensure_model_tiles();
@@ -2339,7 +2518,10 @@ impl MapEngine {
         if self.show_coverage_grid {
             subsystems.push(&mut self.coverage_grid);
         }
-        let is_shown = self.output.draw(availability(view.presentation.surface_mode), clear_color, &self.shadow_targets, &context, &mut subsystems)?;
+        // The camera as the effects tied to it read it, and whether the scene is kept for their animation.
+        let post_scene = PostProcessingScene::new(&view, &self.scene.globe_light, &self.settings.presentation);
+        let post = PostFrame { settings: &self.post_processing, scene: Some(&post_scene), caches_scene };
+        let is_shown = self.output.draw(availability(view.presentation.surface_mode), clear_color, &self.shadow_targets, &context, &post, &mut subsystems)?;
         stats.tile_stats = self.flat_tiles.stats();
         self.projection = Some(ScreenProjection::new(&context));
         stats.pins_shown = self.pins.as_ref().map_or(0, |pins| pins.drawn_count() as usize);
@@ -2355,6 +2537,9 @@ impl MapEngine {
             stats.road_names_shown = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::road_names_shown);
             stats.labels_on_roofs = self.screen_labels.as_ref().map_or(0, ScreenLabelSubsystem::labels_on_roofs);
             stats.surface_names_shown = self.surface_labels.as_ref().map_or(0, SurfaceLabelSubsystem::shown_count);
+        }
+        if is_shown && self.output.has_settled_scene() {
+            self.settled = Some(SettledScene { camera: self.camera.camera_state(), padding: self.camera_padding, pixels_per_point: self.pixels_per_point, size: (self.width, self.height), stats });
         }
         Ok((stats, is_shown))
     }

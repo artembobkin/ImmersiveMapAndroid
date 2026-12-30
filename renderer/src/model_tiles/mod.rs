@@ -17,9 +17,8 @@
 //! its own (`cells`). Like the buildings, the models draw on the flat map
 //! only, from the settings' zoom on, each tile coming up out of the ground.
 //!
-//! Far from the camera the building tiles are coarser and their models
-//! lighter. Past the distance that wants models coarser than any there are,
-//! none draws, and the buildings stand there as plain boxes.
+//! Far from the camera the map's rings are coarser, the building tiles
+//! with them, and their models lighter.
 //!
 //! The models cast no shadow of their own: the map's buildings they stand in
 //! for cast it, as plain boxes a fraction as heavy.
@@ -61,7 +60,6 @@ use std::sync::{Arc, Mutex, Weak};
 use ash::vk;
 use map_camera::SurfaceMode;
 use map_frame::planner::Slot;
-use map_frame::pyramid::{self, Distance};
 use map_geo::matrix::{self, Mat4};
 use model_tile::{CompactTile, TileCell};
 
@@ -84,15 +82,6 @@ use crate::vulkan::pipeline::{Color, Cull, VertexBuffer};
 use crate::vulkan::ring::FRAMES;
 use crate::vulkan::shader::Shader;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Pass, Pipeline, PipelineDescription, Resource, VulkanError};
-
-/// How many zooms past the coarsest model tiles the distance may want
-/// before the models give way to the buildings' boxes: the coarsest models
-/// still draw where they are up to twice too fine for the screen.
-const ZOOMS_PAST_COARSEST_DRAWN: f64 = 1.0;
-
-/// The coarsest zoom a building tile carries models at (the Swift
-/// `ModelTileContents.zooms`): the buildings' own tiles start a zoom above.
-pub const COARSEST_MODEL_ZOOM: i32 = 12;
 
 /// The units of a tile's space along a side: the buildings' own.
 const TILE_EXTENT: f64 = 4096.0;
@@ -486,9 +475,6 @@ pub struct ModelTilesSubsystem {
     settings: ModelArchiveSettings,
     rise_seconds: f64,
     rise: ExtrusionRise<Slot>,
-    /// The tiles whose models the last frame stood: one of them is not given
-    /// up at the edge of the distance the models draw to.
-    shown: Vec<Slot>,
     records: Vec<u8>,
     items: Vec<Item>,
     /// Where the frame says what the models cast themselves, for the light's windows to be drawn by.
@@ -556,7 +542,6 @@ impl ModelTilesSubsystem {
             settings: settings.clone(),
             rise_seconds,
             rise: ExtrusionRise::new(),
-            shown: Vec::new(),
             records: Vec::new(),
             items: Vec::new(),
             casters,
@@ -613,12 +598,6 @@ impl ModelTilesSubsystem {
         let is_raised = settings.source.is_some() && view.presentation.surface_mode == SurfaceMode::Flat && context.planning_zoom >= settings.minimum_zoom;
         let mut drawn: Vec<(Slot, u8, &Arc<ModelTileMesh>)> =
             if is_raised { context.buildings.iter().filter_map(|(placement, tile)| Some((placement.place_in, placement.quarters, tile.models.as_ref()?))).collect() } else { Vec::new() };
-        // The models' tiles are of zooms 12 to 17, one zoom deeper than the coarsest buildings'.
-        let distance = Distance { eye: view.camera.eye, flat: view.presentation.flat, zoom_drop: settings.distance_zoom_drop, coarsest: COARSEST_MODEL_ZOOM };
-        let squares: Vec<Slot> = drawn.iter().map(|(square, _, _)| *square).collect();
-        self.shown = pyramid::without_past_coarsest(&squares, ZOOMS_PAST_COARSEST_DRAWN, context.planning_zoom, &distance, &self.shown);
-        let shown: HashSet<Slot> = self.shown.iter().copied().collect();
-        drawn.retain(|(square, _, _)| shown.contains(square));
         // The tiles whose parts the frame has no room for, known by their
         // meshes, before any of them hides a building.
         let past_limits = self.past_part_limits(context, &drawn);
@@ -627,14 +606,13 @@ impl ModelTilesSubsystem {
             // A tile of nothing but houses with parts draws nothing then.
             // One that holds other models too keeps them and their shadows.
             drawn.retain(|(_, _, mesh)| !(is_past(mesh) && mesh.part_owners() == Some(&mesh.model_ids)));
-            let kept: HashSet<Slot> = drawn.iter().map(|(square, _, _)| *square).collect();
-            self.shown.retain(|square| kept.contains(square));
         }
         {
+            let shown: Vec<Slot> = drawn.iter().map(|(square, _, _)| *square).collect();
             let standing = self.standing_buildings.lock().expect("the standing buildings");
             // Over standing buildings a tile takes the height of the ones that have stood the longest.
             let standing_since = |tile: &Slot| standing.iter().filter(|standing| standing.square.wrap == tile.wrap && share_ground(standing.square.tile, tile.tile)).map(|standing| standing.since).reduce(f64::min);
-            self.rise.advance_over(&self.shown, context.time_seconds, self.rise_seconds, buildings::squares_overlap, standing_since);
+            self.rise.advance_over(&shown, context.time_seconds, self.rise_seconds, buildings::squares_overlap, standing_since);
         }
         self.stats = ModelTileStats { standing: drawn.len(), drawn: 0, draw_calls: 0, with_parts: 0, past_part_limits: past_limits.len() };
         let depth_bias = settings.depth_bias_at(context.planning_zoom) as f32;

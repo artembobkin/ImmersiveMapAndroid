@@ -10,7 +10,6 @@
 //! so it runs and is tested on the machine it is written on too. A host
 //! hands the engine its window and its gestures.
 
-pub mod bloom;
 pub mod camera_follow;
 pub mod camera_motion;
 pub mod engine;
@@ -45,14 +44,14 @@ pub mod yuv;
 
 pub use tiles::loader::LabelSettings;
 pub use labels::system_glyphs::{GlyphChoice, GlyphHost, SystemFonts};
-pub use engine::{EngineError, FrameStats, MapEngine, OVERVIEW_CREDIT, OverviewSettings, OverviewSource, TileArchiveLocation, TileSettings};
+pub use engine::{EngineError, FrameStats, MapEngine, SceneDemand, OVERVIEW_CREDIT, OverviewSettings, OverviewSource, TileArchiveLocation, TileSettings};
 pub use map_style::support::{LabelFallbackPolicy, LabelLanguage};
 pub use globe::GlobeLightSettings;
 pub use relief::settings::{GroundReliefEncoding, GroundReliefSettings, ImmersiveMapTerrainSource, TerrainSurroundingsSettings};
 pub use relief::lifts::{TerrainSurroundings, TerrainSurroundingsKind};
 pub use map_camera::flight::{FlightAltitude, FlightRoute};
 pub use labels::prepare::LabelBaseSettings;
-pub use settings::{AttributionPosition, AttributionSettings, AttributionSize, BuildingTilesSettings, GestureSettings, LabelGlyphs, MapSettings, ModelArchiveSettings, ModelPartLimits, RoadArchiveSettings, RenderLoopSettings, SettingsError, TileDepth, TileLoadingSettings};
+pub use settings::{PostProcessingSettings, Weather, AttributionPosition, AttributionSettings, AttributionSize, BuildingTilesSettings, GestureSettings, LabelGlyphs, MapSettings, ModelArchiveSettings, ModelPartLimits, RoadArchiveSettings, RenderLoopSettings, SettingsError, TileDepth, TileLoadingSettings};
 pub use scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit};
 pub use model_tiles::ModelTileStats;
 pub use road_tiles::RoadTileStats;

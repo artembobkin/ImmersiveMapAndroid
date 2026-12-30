@@ -7,7 +7,9 @@ import kotlin.time.Duration
 import android.content.Context
 import android.graphics.Color
 import androidx.annotation.ColorInt
+import io.github.artembobkin.immersivemap.engine.PostProcessingState
 import io.github.artembobkin.immersivemap.engine.SettingChange
+import io.github.artembobkin.immersivemap.engine.Weather
 import io.github.artembobkin.immersivemap.engine.styleFileWith
 import org.json.JSONArray
 import org.json.JSONObject
@@ -81,6 +83,14 @@ enum class ImmersiveMapLabelFallbackPolicy(internal val key: String) {
     LOCAL_FIRST("localFirst"),
 }
 
+/** Rain or snow over the flat map, under the labels and the pins ([ImmersiveMapSettings.weather]). */
+enum class ImmersiveMapWeather {
+    /** No precipitation: what a map starts with. */
+    CLEAR,
+    RAIN,
+    SNOW,
+}
+
 /**
  * The map's settings: a style file and what an app's code sets over it, as
  * the Swift engine's `ImmersiveMapSettings` and its modifiers. Settings are
@@ -93,15 +103,56 @@ enum class ImmersiveMapLabelFallbackPolicy(internal val key: String) {
  * A modifier's argument left null stays as the file states it. What the
  * file may not hold (a zoom out of its range) shows in the map's place, as
  * a file that cannot be read does.
+ *
+ * Two things are the app's alone and in no style file: the weather
+ * ([weather]) and the master switch of the post-processing
+ * ([postProcessing]). Settings made of a file start with a clear sky and
+ * the switch on.
  */
 class ImmersiveMapSettings private constructor(
     /** The style file under the modifiers. */
     val styleFile: ImmersiveMapStyleFile,
     /** What the modifiers set: a setting's path in the file (`camera.maximumZoom`) and its value as JSON. */
     private val changes: Map<String, String>,
+    /** What no style file holds: the post-processing's master switch and the weather. */
+    private val live: Live,
 ) {
     /** The settings of a style file, with nothing set over it. */
-    constructor(styleFile: ImmersiveMapStyleFile) : this(styleFile, emptyMap())
+    constructor(styleFile: ImmersiveMapStyleFile) : this(styleFile, emptyMap(), Live())
+
+    /** The app's own state of the map: the Swift engine's defaults until a modifier names another. */
+    private data class Live(
+        val postProcessingEnabled: Boolean = true,
+        val weather: ImmersiveMapWeather = ImmersiveMapWeather.CLEAR,
+        val weatherIntensity: Double = 0.7,
+        val weatherWind: Double = 0.25,
+    )
+
+    /** The app's part of the post-processing as the engine takes it. */
+    internal fun postProcessingState() = PostProcessingState(
+        isEnabled = live.postProcessingEnabled,
+        weather = when (live.weather) {
+            ImmersiveMapWeather.CLEAR -> Weather.CLEAR
+            ImmersiveMapWeather.RAIN -> Weather.RAIN
+            ImmersiveMapWeather.SNOW -> Weather.SNOW
+        },
+        weatherIntensity = live.weatherIntensity,
+        weatherWind = live.weatherWind,
+    )
+
+    /** Whether [other] is drawn by the same style file with the same modifiers: the two may differ in the weather and the post-processing's switch alone. */
+    internal fun hasFileOf(other: ImmersiveMapSettings) = styleFile == other.styleFile && changes.entries.toList() == other.changes.entries.toList()
+
+    /**
+     * The clouds' coverage of [other] when it is all the two differ in:
+     * what a slider on [clouds] changes from one step to the next. Null
+     * when anything else differs, or either leaves the coverage to the file.
+     */
+    internal fun cloudCoverageAloneOf(other: ImmersiveMapSettings): Double? {
+        if (styleFile != other.styleFile || live != other.live || changes.keys.toList() != other.changes.keys.toList()) return null
+        if (changes.any { (path, value) -> path != CLOUD_COVERAGE && other.changes[path] != value }) return null
+        return other.changes[CLOUD_COVERAGE]?.toDoubleOrNull()
+    }
 
     /**
      * The bytes of the style file the map is drawn by: the file's own with
@@ -132,13 +183,13 @@ class ImmersiveMapSettings private constructor(
             all.remove(path)
             all[path] = value
         }
-        return ImmersiveMapSettings(styleFile, all)
+        return ImmersiveMapSettings(styleFile, all, live)
     }
 
     /** These settings with none of the named changes. */
     private fun without(vararg paths: String): ImmersiveMapSettings {
         if (paths.none { it in changes }) return this
-        return ImmersiveMapSettings(styleFile, LinkedHashMap(changes).apply { paths.forEach(::remove) })
+        return ImmersiveMapSettings(styleFile, LinkedHashMap(changes).apply { paths.forEach(::remove) }, live)
     }
 
     // The camera.
@@ -1002,10 +1053,6 @@ class ImmersiveMapSettings private constructor(
     /**
      * The zoom the buildings stand from and the seconds they rise out of
      * the ground in. A rise of zero stands them up at once.
-     * [buildingsDistanceZoomDrop] is how many zooms coarser the buildings
-     * are for each doubling of their distance from the camera, from 0, the
-     * zooms of the map's rings, to 8. It is 1 in the engine's style files,
-     * which keeps the detail the same size on the screen.
      * [buildingHeightColors] colours the standing buildings by the height of
      * their roofs, each colour mixed into the style's fill by its alpha and
      * read smoothly between two heights. An empty list leaves the style's fill.
@@ -1013,12 +1060,10 @@ class ImmersiveMapSettings private constructor(
     fun buildingExtrusion(
         buildingsMinimumZoom: Double? = null,
         riseSeconds: Double? = null,
-        buildingsDistanceZoomDrop: Double? = null,
         buildingHeightColors: List<ImmersiveMapBuildingHeightColor>? = null,
     ) = changed(
         "scene.extrusion.buildingsMinimumZoom" to buildingsMinimumZoom?.json(),
         "scene.extrusion.riseSeconds" to riseSeconds?.coerceAtLeast(0.0)?.json(),
-        "scene.extrusion.buildingsDistanceZoomDrop" to buildingsDistanceZoomDrop?.coerceIn(0.0, 8.0)?.json(),
         "scene.extrusion.buildingHeightColors" to buildingHeightColors?.joinToString(",", "[", "]") { (height, color) ->
             "{\"heightMeters\":${height.coerceAtLeast(0.0)},\"color\":[${color.red},${color.green},${color.blue},${color.alpha}]}"
         },
@@ -1358,24 +1403,17 @@ class ImmersiveMapSettings private constructor(
      *
      * [minimumZoom] is the camera zoom the models draw from, 12 in the
      * engine's style files. There are no models under zoom 12.
-     *
-     * [distanceZoomDrop] is how many zooms coarser the models wanted are
-     * for each doubling of their distance from the camera, from 0 to 8. Past
-     * the distance that wants them coarser than there are any, the plain
-     * buildings draw. It is 1 in the engine's style files.
      */
     fun modelArchiveSettings(
         memoryBudgetInBytes: Long? = null,
         diskCacheSizeInBytes: Long? = null,
         depthBias: ImmersiveMapZoomCurve? = null,
         minimumZoom: Double? = null,
-        distanceZoomDrop: Double? = null,
     ) = changed(
         "modelArchive.memoryBudgetInBytes" to memoryBudgetInBytes?.coerceAtLeast(0)?.json(),
         "modelArchive.diskCacheSizeInBytes" to diskCacheSizeInBytes?.coerceAtLeast(0)?.json(),
         "modelArchive.depthBias" to depthBias?.json,
         "modelArchive.minimumZoom" to minimumZoom?.json(),
-        "modelArchive.distanceZoomDrop" to distanceZoomDrop?.coerceIn(0.0, 8.0)?.json(),
     )
 
     // The roads as meshes.
@@ -1441,9 +1479,7 @@ class ImmersiveMapSettings private constructor(
      * With [isEnabled] false no road tile is asked for or drawn and the
      * map's own flat roads draw, the source staying named.
      * [minimumZoom] is the camera zoom the roads draw from: there are no
-     * road tiles under zoom 14. [distanceZoomDrop] is how many zooms
-     * coarser the roads' tiles are for each doubling of their distance
-     * from the camera, from 0 to 8. [memoryBudgetInBytes] is the GPU memory
+     * road tiles under zoom 14. [memoryBudgetInBytes] is the GPU memory
      * the loaded road tiles may hold and [diskCacheSizeInBytes] the quota
      * of those kept on disk. The colours of the materials and the paints
      * are the style file's (`roadArchive.materials`, `roadArchive.paints`).
@@ -1451,13 +1487,11 @@ class ImmersiveMapSettings private constructor(
     fun roadArchiveSettings(
         isEnabled: Boolean? = null,
         minimumZoom: Double? = null,
-        distanceZoomDrop: Double? = null,
         memoryBudgetInBytes: Long? = null,
         diskCacheSizeInBytes: Long? = null,
     ) = changed(
         "roadArchive.isEnabled" to isEnabled?.json(),
         "roadArchive.minimumZoom" to minimumZoom?.json(),
-        "roadArchive.distanceZoomDrop" to distanceZoomDrop?.coerceIn(0.0, 8.0)?.json(),
         "roadArchive.memoryBudgetInBytes" to memoryBudgetInBytes?.coerceAtLeast(0)?.json(),
         "roadArchive.diskCacheSizeInBytes" to diskCacheSizeInBytes?.coerceAtLeast(0)?.json(),
     )
@@ -1571,12 +1605,25 @@ class ImmersiveMapSettings private constructor(
     fun msaa(isEnabled: Boolean = true) = changed("postProcessing.multisampleCount" to (if (isEnabled) 4 else 1).json())
 
     /**
-     * The finished frame smoothed along its edges (FXAA), the labels and
-     * the pins with it. On in the engine's style files: the map's own
-     * lines are smoothed where they are drawn, and this softens the
-     * outlines of the buildings for one more pass over every pixel and a
-     * picture of the map's size to draw the frame into first. A map
-     * without it has neither: `fxaa(false)` turns it off.
+     * The master switch of the post-processing: the effects applied to the
+     * finished world before the labels and the pins are drawn over it
+     * ([fxaa], [bloom], [clouds], [weather]). Off, none of them runs
+     * whatever its own switch says, and the post-processing costs the
+     * frame nothing: no picture is held and no pass is run. On, each runs
+     * by its own switch. On until an app turns it off, and in no style
+     * file. It does not touch [msaa], which is part of the world's own pass.
+     */
+    fun postProcessing(isEnabled: Boolean) =
+        if (isEnabled == live.postProcessingEnabled) this else ImmersiveMapSettings(styleFile, changes, live.copy(postProcessingEnabled = isEnabled))
+
+    /**
+     * The finished world smoothed along its edges (FXAA), before the
+     * weather, the labels and the pins, which stay sharp over it. On in
+     * the engine's style files: the map's own lines are smoothed where
+     * they are drawn, and this softens the outlines of the buildings for
+     * one more draw over every pixel and a picture of the map's size to
+     * draw the world into first. A map without it has neither:
+     * `fxaa(false)` turns it off.
      */
     fun fxaa(isEnabled: Boolean = true) = changed("postProcessing.fxaaEnabled" to isEnabled.json())
 
@@ -1585,11 +1632,11 @@ class ImmersiveMapSettings private constructor(
      * illuminated spires. Off in the engine's style files. [threshold] is
      * how bright a pixel must be to glow (0 to 1), [intensity] how much of
      * the glow is added, [scatter] how far it spreads (0 a tight halo, 1
-     * the widest haze), and null leaves one as it is. The frame is read
-     * with its labels and pins in it, so a bright label glows too. It
-     * costs five passes over small pictures, one more over every pixel and
-     * a picture of the map's size to draw the frame into first, the last
-     * two shared with [fxaa] when both are on.
+     * the widest haze), and null leaves one as it is. The labels and the
+     * pins stay sharp over it. It costs five passes over small pictures,
+     * one more draw over every pixel and a picture of the map's size to
+     * draw the world into first, the last shared with [fxaa] when both
+     * are on.
      */
     fun bloom(isEnabled: Boolean = true, threshold: Float? = null, intensity: Float? = null, scatter: Float? = null) = changed(
         "postProcessing.bloomEnabled" to isEnabled.json(),
@@ -1598,6 +1645,47 @@ class ImmersiveMapSettings private constructor(
         "postProcessing.bloomScatter" to scatter?.json(),
     )
 
+    /**
+     * The clouds of the globe: a layer of them drifting over the planet,
+     * under the map's names and the pins, lit by the globe's sun. On in
+     * the engine's style files. [coverage] is how much of the globe they
+     * cover, from 0 for none to 1, and null leaves either as it is. They
+     * show on the globe alone, fading away as the camera comes down to
+     * the surface, and while they show the map is drawn at the rate of
+     * the labels' fades ([renderLoopSettings]) with the camera at rest. A
+     * resting globe is not drawn again for them: the finished world and
+     * the labels over it are kept, and only the clouds are drawn between
+     * the two. `clouds(false)` gives a still globe that draws nothing
+     * until it is moved. The picture is an archived one of the whole
+     * planet's clouds (NASA's Blue Marble), and not the weather of the
+     * day. Independent of [weather].
+     */
+    fun clouds(isEnabled: Boolean? = null, coverage: Double? = null) = changed(
+        "postProcessing.cloudsEnabled" to isEnabled?.json(),
+        CLOUD_COVERAGE to coverage?.takeIf { it.isFinite() }?.coerceIn(0.0, 1.0)?.json(),
+    )
+
+    /**
+     * Rain or snow falling over the map, under the labels and the pins.
+     * Precipitation shows on the flat map: it fades in over the first
+     * zoom level after the globe has unrolled, and with the globe off it
+     * shows at every zoom. A map starts with [ImmersiveMapWeather.CLEAR],
+     * which also stops it. The weather is the app's to say and is in no
+     * style file.
+     *
+     * The camera projects the falling drops and flakes: looking straight
+     * down foreshortens the trails. [intensity] runs from 0 (none) to 1
+     * (heavy) and [wind] from -1 (west) to 1 (east), and null leaves one
+     * as it is. While it falls the map is drawn at the rate of the
+     * labels' fades ([renderLoopSettings]) with the camera at rest, and a
+     * resting map is not drawn again for it: the finished world and the
+     * labels are kept, and only the weather moves between them.
+     */
+    fun weather(weather: ImmersiveMapWeather, intensity: Double? = null, wind: Double? = null): ImmersiveMapSettings {
+        val next = live.copy(weather = weather, weatherIntensity = intensity ?: live.weatherIntensity, weatherWind = wind ?: live.weatherWind)
+        return if (next == live) this else ImmersiveMapSettings(styleFile, changes, next)
+    }
+
     /** Both smoothings at once: [fxaa], and the samples a pixel of the world is drawn with, 1 or 4 ([msaa]). Null leaves one as it is. */
     fun postProcessingSettings(fxaaEnabled: Boolean? = null, multisampleCount: Int? = null) = changed(
         "postProcessing.fxaaEnabled" to fxaaEnabled?.json(),
@@ -1605,13 +1693,14 @@ class ImmersiveMapSettings private constructor(
     )
 
     override fun equals(other: Any?): Boolean =
-        other is ImmersiveMapSettings && styleFile == other.styleFile && changes.entries.toList() == other.changes.entries.toList()
+        other is ImmersiveMapSettings && hasFileOf(other) && live == other.live
 
-    override fun hashCode(): Int = 31 * styleFile.hashCode() + changes.hashCode()
+    override fun hashCode(): Int = 31 * (31 * styleFile.hashCode() + changes.hashCode()) + live.hashCode()
 
     companion object {
         /** The value of a setting the file states as none. */
         private const val NULL = "null"
+        private const val CLOUD_COVERAGE = "postProcessing.cloudCoverage"
         private const val TILE_ARCHIVE_URL = "tiles.network.tileArchiveURL"
         private const val MODEL_ARCHIVE_URL = "modelArchive.archiveURL"
         private const val BUILDING_ARCHIVE_URL = "buildingTiles.archiveURL"

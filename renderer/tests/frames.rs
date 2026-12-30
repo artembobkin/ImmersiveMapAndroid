@@ -12,10 +12,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use map_renderer::layers::{GeoJsonError, Layer, LayerSourceData, LayerSourceError, LayerStyles, NO_STYLE, PointStyle, PolygonStyle, PolylineStyle, ShapesBuilder, SourceShapes};
+use map_renderer::post_processing::effects::clouds::CloudMask;
 use map_renderer::tiles::trees::{TreeAssets, TreeKind};
 use map_renderer::versioned_tiles::source::Location;
 use map_renderer::vulkan::Turn;
-use map_renderer::{EngineError, MapEngine, MapSettings, SceneSettings, StarfieldSettings, TileArchiveLocation, TileSettings};
+use map_renderer::{EngineError, MapEngine, MapSettings, SceneDemand, SceneSettings, StarfieldSettings, TileArchiveLocation, TileSettings, Weather};
 
 /// The fixture archive, `fixtures.pmtiles` of the fixtures `FIXTURES`
 /// names, else of ImmersiveMap Web's checkout beside this one.
@@ -1349,6 +1350,425 @@ fn the_stars_shine_round_the_globe_and_never_on_it() {
     stars.set_camera_position(55.75, 37.62, 7.5, 0.0, 0.0).expect("the plane");
     validated_frame(&mut stars);
     assert_eq!(stars.star_draws(), before, "no stars on the plane");
+}
+
+/// The cloud cover a direction of the cube reads at `level`, 0 to 1: the
+/// texel the GPU's cube sampling picks, by the faces +X, -X, +Y, -Y, +Z, -Z.
+fn cloud_cover(mask: &CloudMask, level: u32, [x, y, z]: [f64; 3]) -> f64 {
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    let (face, s, t, major) = if ax >= ay && ax >= az {
+        if x > 0.0 { (0, -z, -y, ax) } else { (1, z, -y, ax) }
+    } else if ay >= az {
+        if y > 0.0 { (2, x, z, ay) } else { (3, x, -z, ay) }
+    } else if z > 0.0 {
+        (4, x, -y, az)
+    } else {
+        (5, -x, -y, az)
+    };
+    let place = mask.levels.iter().find(|place| place.level == level && place.layer == face).expect("the level of the face");
+    let side = place.size[0] as usize;
+    let texel = |along: f64| (((along / major + 1.0) / 2.0 * side as f64) as usize).min(side - 1);
+    f64::from(mask.texels[place.offset as usize + texel(t) * side + texel(s)]) / 255.0
+}
+
+/// How two series go together, -1 to 1.
+fn correlation(pairs: &[(f64, f64)]) -> f64 {
+    let count = pairs.len() as f64;
+    let (mean_a, mean_b) = (pairs.iter().map(|pair| pair.0).sum::<f64>() / count, pairs.iter().map(|pair| pair.1).sum::<f64>() / count);
+    let (mut both, mut a, mut b) = (0.0, 0.0, 0.0);
+    for (first, second) in pairs {
+        both += (first - mean_a) * (second - mean_b);
+        a += (first - mean_a).powi(2);
+        b += (second - mean_b).powi(2);
+    }
+    both / (a * b).sqrt()
+}
+
+#[test]
+fn the_clouds_drift_over_the_resting_globe_and_nowhere_else() {
+    let tiles = tile_settings().with_clouds(Arc::from(map_assets::CLOUD_MASK.bytes));
+    let clouded = MapSettings { clouds_enabled: true, cloud_coverage: 0.5, ..day() };
+    let (Some(mut cloudy), Some(mut plain)) = (engine_drawing(&tiles, &clouded), engine_drawing(&tiles, &MapSettings { clouds_enabled: false, ..day() })) else { return };
+    starless(&mut cloudy);
+    starless(&mut plain);
+    let frame = |engine: &mut MapEngine, zoom: f64, time: f64, name: &str| {
+        engine.set_frame_time(Some(time));
+        // Off the equator and off the first meridian: a cover laid on mirrored or turned would show.
+        engine.set_camera_position(25.0, 15.0, zoom, 0.0, 0.0).expect("the globe");
+        frame_with_tiles(engine);
+        let pixels = engine.read_pixels().expect("an offscreen frame");
+        keep_frame(&pixels, 1080, 1920, name);
+        pixels
+    };
+    let (with, without) = (frame(&mut cloudy, 1.5, 0.0, "clouds-z1.5"), frame(&mut plain, 1.5, 0.0, "cloudless-z1.5"));
+    assert!(cloudy.cloud_draws() > 0 && cloudy.is_post_processing_active(), "the clouds are drawn over the globe, and ask for the next frame");
+    assert!(plain.cloud_draws() == 0 && !plain.is_post_processing_active(), "no clouds, no draw and no frames for them");
+
+    // Space is left as it was, and the planet is not. Space is where no
+    // coordinate lies under a pixel, nor under the ones about it: the limb
+    // itself is a pixel wide.
+    let light = |pixels: &[u8], x: usize, y: usize| pixel_at(pixels, x, y).iter().map(|&channel| f64::from(channel)).sum::<f64>();
+    let changed = |x: usize, y: usize| !near(pixel_at(&with, x, y), pixel_at(&without, x, y), 1);
+    let on_planet: Vec<Vec<bool>> = (0..1920).step_by(4).map(|y| (0..1080).step_by(4).map(|x| cloudy.coordinate_at(x as f64 + 0.5, y as f64 + 0.5).is_some()).collect()).collect();
+    let (mut space, mut space_changed) = (0, 0);
+    for (row, places) in on_planet.iter().enumerate().skip(1).take(on_planet.len() - 2) {
+        for column in 1..places.len() - 1 {
+            if (row - 1..=row + 1).all(|row| on_planet[row][column - 1..=column + 1].iter().all(|&on| !on)) {
+                space += 1;
+                space_changed += usize::from(changed(column * 4, row * 4));
+            }
+        }
+    }
+    assert!(space > 10_000, "the frame shows space round the planet: {space} places");
+    assert_eq!(space_changed, 0, "no cloud off the planet");
+    let planet_changed = (0..1920).flat_map(|y| (0..1080).map(move |x| (x, y))).filter(|&(x, y)| changed(x, y)).count();
+    assert!(planet_changed > 50_000, "the clouds lie on the planet: {planet_changed} pixels changed");
+
+    // The clouds lie where the cover has them: each pixel of the sea, by
+    // the coordinate under it, is lighter by as much as the cover is dense
+    // there, turned by the drift. A cover mirrored, turned or drifting the
+    // other way would go with it not at all. The day's land is near white,
+    // where a cloud shows little. With no tiles to draw the planet is as
+    // dark as space, and every pixel of it shows them.
+    let mask = CloudMask::read(map_assets::CLOUD_MASK.bytes).expect("the cloud cover");
+    let follows = |engine: &MapEngine, with: &[u8], without: &[u8], time: f64| {
+        let [cos, sin] = map_renderer::post_processing::effects::clouds::drift(time);
+        let mut pairs = Vec::new();
+        for y in (0..1920).step_by(8) {
+            for x in (0..1080).step_by(8) {
+                let Some([latitude, longitude]) = engine.coordinate_at(x as f64 + 0.5, y as f64 + 0.5) else { continue };
+                // The middle of the disc: toward the limb the shader fades the clouds, and near the poles too.
+                let [dx, dy, dz] = map_renderer::globe::earth_direction(latitude, longitude);
+                let [ex, ey, ez] = map_renderer::globe::earth_direction(25.0, 15.0);
+                let under = pixel_at(without, x, y);
+                let shows = under[2] >= under[0].saturating_add(30) || is_background(&under);
+                if dx * ex + dy * ey + dz * ez < 0.75 || dy.abs() > 0.9 || !shows {
+                    continue;
+                }
+                // clouds.wgsl: the cube faces longitude zero at -Z, and the drift turns it round the pole axis.
+                let cube = [cos * dx - sin * dz, dy, -sin * dx - cos * dz];
+                pairs.push((cloud_cover(&mask, 0, cube), light(with, x, y) - light(without, x, y)));
+            }
+        }
+        assert!(pairs.len() > 1_000, "the planet's middle is in the frame: {} pixels", pairs.len());
+        correlation(&pairs)
+    };
+    let at_rest = follows(&cloudy, &with, &without, 0.0);
+    eprintln!("the clouds follow their cover by {at_rest:.3}");
+    assert!(at_rest > 0.7, "the clouds lie where the cover has them: {at_rest}");
+    // A cover that is not turned as the shader turns it does not go with the picture.
+    let unturned = follows(&cloudy, &with, &without, 450.0);
+    assert!(unturned < 0.4, "the picture is told from one turned a quarter: {unturned}");
+
+    // A quarter of the period on they have drifted a quarter of the way round, east.
+    let later = frame(&mut cloudy, 1.5, 450.0, "clouds-z1.5-later");
+    let drifted = follows(&cloudy, &later, &without, 450.0);
+    eprintln!("and a quarter round by {drifted:.3}");
+    assert!(drifted > 0.7, "the clouds drift round the pole axis: {drifted}");
+
+    // No coverage, no draw: the frame is the cloudless one.
+    let before = cloudy.cloud_draws();
+    cloudy.set_settings(&MapSettings { cloud_coverage: 0.0, ..clouded.clone() });
+    starless(&mut cloudy);
+    let bare = frame(&mut cloudy, 1.5, 450.0, "clouds-none");
+    assert!(cloudy.cloud_draws() == before && !cloudy.is_post_processing_active(), "no draw of no coverage");
+    let differing = (0..1920).flat_map(|y| (0..1080).map(move |x| (x, y))).filter(|&(x, y)| !near(pixel_at(&bare, x, y), pixel_at(&without, x, y), 2)).count();
+    assert!(differing < 200, "the frame without coverage is the cloudless one: {differing} pixels differ");
+    cloudy.set_settings(&clouded);
+    starless(&mut cloudy);
+
+    // They are gone before the globe begins to unroll, and there are none on the plane.
+    frame(&mut cloudy, 3.0, 0.0, "clouds-z3");
+    assert!(cloudy.cloud_draws() > before && cloudy.is_post_processing_active(), "still there at zoom 3");
+    let before = cloudy.cloud_draws();
+    for zoom in [6.0, 6.6, 7.5] {
+        cloudy.set_camera_position(25.0, 15.0, zoom, 0.0, 0.0).expect("a camera");
+        validated_frame(&mut cloudy);
+        assert!(cloudy.cloud_draws() == before && !cloudy.is_post_processing_active(), "no clouds at zoom {zoom}");
+    }
+}
+
+/// A map turned in its picture has the clouds where the upright one has them.
+#[test]
+fn the_clouds_turn_with_the_picture() {
+    let (width, height) = (600usize, 900usize);
+    let tiles = tile_settings().with_clouds(Arc::from(map_assets::CLOUD_MASK.bytes));
+    let draw = |turn: Turn| -> Option<Vec<u8>> {
+        let mut engine = match MapEngine::offscreen_turned(width as u32, height as u32, turn, &tiles, &MapSettings { clouds_enabled: true, cloud_coverage: 0.5, ..day() }) {
+            Ok(engine) => engine,
+            Err(EngineError::NoDevice(_)) => return None,
+            Err(error) => panic!("{error}"),
+        };
+        engine.set_frame_time(Some(100.0));
+        engine.set_camera_position(25.0, 15.0, 1.5, 0.3, 0.2).expect("a camera");
+        frame_with_tiles(&mut engine);
+        assert!(engine.cloud_draws() > 0);
+        Some(engine.read_pixels().expect("offscreen"))
+    };
+    let Some(upright) = draw(Turn::None) else { return };
+    let turned = draw(Turn::Quarter).expect("the device drew upright");
+    let at = |pixels: &[u8], row: usize, x: usize, y: usize| -> [u8; 3] { pixels[(y * row + x) * 4..][..3].try_into().expect("three channels") };
+    let differing = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).filter(|&(x, y)| !near(at(&turned, height, height - 1 - y, x), at(&upright, width, x, y), 8)).count();
+    assert!(differing * 1000 < width * height, "{differing} pixels of the turned picture are not the upright one's");
+}
+
+/// The pixels of two frames of the tests' size that are not each other's, to a tolerance.
+fn pixels_apart(a: &[u8], b: &[u8], tolerance: u8) -> usize {
+    (0..1920).flat_map(|y| (0..1080).map(move |x| (x, y))).filter(|&(x, y)| !near(pixel_at(a, x, y), pixel_at(b, x, y), tolerance)).count()
+}
+
+/// A whole frame the host asks for with the map at rest: drawn until the
+/// tiles are in, then once more as the frame that is kept for the ticks
+/// of the post-processing's animation.
+fn resting_frame(engine: &mut MapEngine) {
+    frame_with_tiles(engine);
+    engine.render_scene(SceneDemand::Invalidated).expect("a frame");
+    assert_eq!(engine.device().complaints(), 0, "the kept frame is not valid: the log says why");
+}
+
+/// A frame asked for by the post-processing alone, and its picture.
+fn tick(engine: &mut MapEngine, time: f64) -> Vec<u8> {
+    engine.set_frame_time(Some(time));
+    engine.render_scene(SceneDemand::Unchanged).expect("a tick");
+    assert_eq!(engine.device().complaints(), 0, "the tick is not valid: the log says why");
+    engine.read_pixels().expect("an offscreen frame")
+}
+
+/// With the globe at rest only the clouds are drawn again: over the world
+/// kept from the last whole frame and under the pins kept from it, and
+/// the picture is the one a whole frame draws at that time.
+#[test]
+fn a_tick_of_the_clouds_draws_over_the_kept_globe_what_a_whole_frame_draws() {
+    let tiles = tile_settings().with_clouds(Arc::from(map_assets::CLOUD_MASK.bytes));
+    let clouded = MapSettings { clouds_enabled: true, cloud_coverage: 0.5, ..day() };
+    let (Some(mut ticking), Some(mut whole)) = (engine_drawing(&tiles, &clouded), engine_drawing(&tiles, &clouded)) else { return };
+    for engine in [&mut ticking, &mut whole] {
+        // The stars twinkle by the frame's time, and are the kept world's: a tick leaves them as they were.
+        starless(engine);
+        engine.set_frame_time(Some(0.0));
+        engine.set_camera_position(25.0, 15.0, 1.5, 0.0, 0.0).expect("the globe");
+        // Something over the clouds, with or without the fixtures' names.
+        engine.set_pin_images(Arc::new(RedPins));
+        engine.set_pins(vec![map_renderer::pins::Pin { id: 7, latitude: 25.0, longitude: 15.0, ..Default::default() }]);
+        frame_with_tiles(engine);
+    }
+    // A frame of a map in motion keeps nothing: the world's picture, which FXAA reads, is all there is.
+    assert_eq!((ticking.post_processing_pictures(), ticking.animation_ticks()), (1, 0));
+    // No scene is kept yet: the frame asked for as a tick is a whole one, and it is kept.
+    let first = tick(&mut ticking, 0.0);
+    assert_eq!(ticking.animation_ticks(), 0, "nothing to draw a tick over");
+    // The world, the smoothed world under the clouds and the pins over them.
+    assert_eq!(ticking.post_processing_pictures(), 3);
+
+    let draws = ticking.cloud_draws();
+    let ticked = tick(&mut ticking, 450.0);
+    assert_eq!((ticking.animation_ticks(), ticking.cloud_draws()), (1, draws + 1), "the clouds alone are drawn");
+    keep_frame(&ticked, 1080, 1920, "clouds-tick");
+    whole.set_frame_time(Some(450.0));
+    validated_frame(&mut whole);
+    let drawn = whole.read_pixels().expect("an offscreen frame");
+    keep_frame(&drawn, 1080, 1920, "clouds-whole");
+    let apart = pixels_apart(&ticked, &drawn, 3);
+    assert!(apart < 200, "the tick's picture is the whole frame's: {apart} pixels differ");
+    let moved = pixels_apart(&ticked, &first, 3);
+    assert!(moved > 20_000, "and the clouds have drifted since the kept frame: {moved} pixels");
+    // The pin stands over the clouds in both.
+    assert_eq!(ticking.pin_at(540.0, 950.0), Some(7));
+
+    // A slider on the coverage goes on over the kept scene, and a switch does not.
+    let thinner = map_renderer::PostProcessingSettings { cloud_coverage: 0.2, ..ticking.post_processing() };
+    assert!(ticking.set_post_processing(thinner), "the animation took the coverage");
+    let thin = tick(&mut ticking, 450.0);
+    assert_eq!(ticking.animation_ticks(), 2);
+    whole.set_settings(&MapSettings { cloud_coverage: 0.2, ..clouded.clone() });
+    starless(&mut whole);
+    whole.set_frame_time(Some(450.0));
+    frame_with_tiles(&mut whole);
+    let apart = pixels_apart(&thin, &whole.read_pixels().expect("an offscreen frame"), 3);
+    assert!(apart < 200, "the thinner clouds are the whole frame's: {apart} pixels differ");
+
+    // A camera that moved is a whole frame, whatever the host asked for.
+    ticking.set_camera_position(25.0, 16.0, 1.5, 0.0, 0.0).expect("the globe");
+    tick(&mut ticking, 450.0);
+    assert_eq!(ticking.animation_ticks(), 2, "no tick over another camera's scene");
+    // Once what the new camera asked for is in, the frame is kept again.
+    resting_frame(&mut ticking);
+    tick(&mut ticking, 451.0);
+    assert_eq!(ticking.animation_ticks(), 3, "and the ticks go on over the new one");
+    // So is a frame of another size.
+    ticking.resize(1000, 1800);
+    ticking.render_scene(SceneDemand::Unchanged).expect("a frame");
+    assert_eq!((ticking.animation_ticks(), ticking.device().complaints()), (3, 0));
+    ticking.resize(1080, 1920);
+
+    // A map in motion lets go of the kept pictures, and the master switch of them all.
+    validated_frame(&mut ticking);
+    assert_eq!(ticking.post_processing_pictures(), 1);
+    assert!(!ticking.set_post_processing(map_renderer::PostProcessingSettings { is_enabled: false, ..ticking.post_processing() }));
+    validated_frame(&mut ticking);
+    assert!(ticking.post_processing_pictures() == 0 && !ticking.is_post_processing_active(), "off, the post-processing holds nothing and asks for no frame");
+    tick(&mut ticking, 452.0);
+    assert_eq!(ticking.animation_ticks(), 3, "nothing moves, nothing to tick");
+}
+
+/// The weather falls over the flat map and under what stands on it, a
+/// tick of it draws what a whole frame draws, and the globe has none.
+#[test]
+fn rain_and_snow_fall_over_the_flat_map_under_the_pins_and_not_over_the_globe() {
+    for (weather, name) in [(Weather::Rain, "rain"), (Weather::Snow, "snow")] {
+        let stormy = MapSettings { weather, weather_intensity: 1.0, weather_wind: 0.5, ..day() };
+        let (Some(mut wet), Some(mut dry)) = (engine_drawing(&tile_settings(), &stormy), engine()) else { return };
+        let frame = |engine: &mut MapEngine, time: f64| {
+            engine.set_frame_time(Some(time));
+            frame_with_tiles(engine);
+            engine.read_pixels().expect("an offscreen frame")
+        };
+        // Tilted and turned: the camera projects the fall.
+        for engine in [&mut wet, &mut dry] {
+            engine.set_camera_position(55.7539, 37.6208, 14.2, 0.4, 0.8).expect("Moscow");
+        }
+        let (wet_bare, dry_bare) = (frame(&mut wet, 10.0), frame(&mut dry, 10.0));
+        keep_frame(&wet_bare, 1080, 1920, name);
+        assert!(wet.is_post_processing_active() && !dry.is_post_processing_active(), "the {name} asks for the next frame, and a clear sky for none");
+        let falling = pixels_apart(&wet_bare, &dry_bare, 6);
+        eprintln!("the {name} shows in {falling} pixels");
+        assert!(falling > 20_000, "the {name} falls over the map: {falling} pixels");
+
+        // A pin stands over it: where the pin covers the map, the frame is the clear one's.
+        let place = dry.coordinate_at(540.0, 1100.0).expect("on the map");
+        for engine in [&mut wet, &mut dry] {
+            engine.set_pin_images(Arc::new(RedPins));
+            engine.set_pins(vec![map_renderer::pins::Pin { id: 7, latitude: place[0], longitude: place[1], ..Default::default() }]);
+        }
+        let (wet_pinned, dry_pinned) = (frame(&mut wet, 10.0), frame(&mut dry, 10.0));
+        keep_frame(&wet_pinned, 1080, 1920, &format!("{name}-pinned"));
+        let covered = |x: usize, y: usize| (y - 3..=y + 3).all(|y| (x - 3..=x + 3).all(|x| !near(pixel_at(&dry_pinned, x, y), pixel_at(&dry_bare, x, y), 40)));
+        let (mut pin, mut wet_under, mut wet_over) = (0, 0, 0);
+        for y in 800..1300 {
+            for x in 300..780 {
+                if covered(x, y) {
+                    pin += 1;
+                    wet_under += usize::from(!near(pixel_at(&wet_bare, x, y), pixel_at(&dry_bare, x, y), 6));
+                    wet_over += usize::from(!near(pixel_at(&wet_pinned, x, y), pixel_at(&dry_pinned, x, y), 3));
+                }
+            }
+        }
+        assert!(pin > 200 && wet_under > 0, "the {name} falls where the pin is put: {wet_under} of {pin} pixels");
+        assert_eq!(wet_over, 0, "no {name} over the pin");
+
+        // A tick draws the fall alone, between the kept map and the kept pin.
+        resting_frame(&mut wet);
+        assert_eq!(wet.post_processing_pictures(), 3, "the world, the smoothed world and the pin");
+        let ticked = tick(&mut wet, 37.5);
+        assert_eq!(wet.animation_ticks(), 1);
+        keep_frame(&ticked, 1080, 1920, &format!("{name}-tick"));
+        dry.set_settings(&stormy);
+        let drawn = frame(&mut dry, 37.5);
+        let apart = pixels_apart(&ticked, &drawn, 3);
+        assert!(apart < 200, "the tick's {name} is the whole frame's: {apart} pixels differ");
+        let moved = pixels_apart(&ticked, &wet_pinned, 6);
+        assert!(moved > 20_000, "and it has fallen on since the kept frame: {moved} pixels");
+
+        // The wind and the intensity are sliders, the kind of weather is the same draw, and a clear sky ends it.
+        let calm = map_renderer::PostProcessingSettings { weather_intensity: 0.4, weather_wind: -0.5, ..wet.post_processing() };
+        assert!(wet.set_post_processing(calm), "the animation took the sliders");
+        let other = if weather == Weather::Rain { Weather::Snow } else { Weather::Rain };
+        assert!(wet.set_post_processing(map_renderer::PostProcessingSettings { weather: other, ..calm }), "and the other weather");
+        tick(&mut wet, 38.0);
+        assert_eq!(wet.animation_ticks(), 2);
+        assert!(!wet.set_post_processing(map_renderer::PostProcessingSettings { weather: Weather::Clear, ..calm }), "a clear sky is another frame");
+        validated_frame(&mut wet);
+        assert!(!wet.is_post_processing_active());
+
+        // None over the globe.
+        wet.set_settings(&stormy);
+        dry.set_settings(&day());
+        for engine in [&mut wet, &mut dry] {
+            engine.set_camera_position(25.0, 15.0, 1.5, 0.0, 0.0).expect("the globe");
+            engine.set_pins(Vec::new());
+        }
+        let (wet_globe, dry_globe) = (frame(&mut wet, 10.0), frame(&mut dry, 10.0));
+        assert!(!wet.is_post_processing_active(), "no {name} over the globe, and no frames for it");
+        let apart = pixels_apart(&wet_globe, &dry_globe, 2);
+        assert!(apart < 200, "the globe under the {name} is the clear one: {apart} pixels differ");
+        tick(&mut wet, 11.0);
+        assert_eq!(wet.animation_ticks(), 2, "nothing to tick over the globe");
+    }
+}
+
+/// The names kept over the weather are the ones drawn straight over it:
+/// cut by the buildings where they run behind them, which the kept
+/// overlay reads from the world's depth a pass later.
+#[test]
+fn the_kept_road_names_hide_behind_the_buildings_under_the_weather() {
+    if fixture_archive().is_none() {
+        eprintln!("no fixtures, the kept road names' test is skipped");
+        return;
+    }
+    let mut hiding = MapSettings { weather: Weather::Snow, ..day() };
+    hiding.label_base.road_names_hide_behind_buildings_from_zoom = Some(15.7);
+    let mut never = hiding.clone();
+    never.label_base.road_names_hide_behind_buildings_from_zoom = None;
+    let tiles = tile_settings().with_labels(label_images());
+    let (Some(mut kept), Some(mut whole), Some(mut shows)) = (engine_drawing(&tiles, &hiding), engine_drawing(&tiles, &hiding), engine_drawing(&tiles, &never)) else { return };
+    let mut names = 0;
+    for engine in [&mut kept, &mut whole, &mut shows] {
+        starless(engine);
+        engine.set_camera_position(55.7560, 37.6260, 15.9, 0.6, 1.0).expect("Moscow");
+        // The names fade in by the engine's own clock, and the snow is then stopped at one time for all three.
+        frame_with_tiles(engine);
+        engine.set_frame_time(Some(10.0));
+        names = frame_with_tiles(engine).road_names_shown;
+    }
+    assert!(names > 0, "the lanes have their names");
+    let (drawn, shown) = (whole.read_pixels().expect("offscreen"), shows.read_pixels().expect("offscreen"));
+    let cut = pixels_apart(&drawn, &shown, 3);
+    assert!(cut > 100, "the buildings cut the names drawn straight: {cut} pixels");
+    // The frame that keeps its overlay, and a tick over it at the same time.
+    kept.render_scene(SceneDemand::Invalidated).expect("a frame");
+    assert_eq!(kept.device().complaints(), 0);
+    let first = kept.read_pixels().expect("offscreen");
+    let ticked = tick(&mut kept, 10.0);
+    assert_eq!(kept.animation_ticks(), 1);
+    keep_frame(&ticked, 1080, 1920, "road-names-kept");
+    for (picture, what) in [(&first, "kept frame"), (&ticked, "tick")] {
+        let apart = pixels_apart(picture, &drawn, 3);
+        eprintln!("the {what} differs from the whole frame in {apart} pixels");
+        assert!(apart * 10 < cut, "the {what} cuts the names as the whole frame does: {apart} pixels differ, and {cut} are cut");
+    }
+}
+
+/// A map turned in its picture has the weather where the upright one has it.
+#[test]
+fn the_weather_turns_with_the_picture() {
+    let (width, height) = (600usize, 900usize);
+    let draw = |turn: Turn| -> Option<(Vec<u8>, Vec<u8>)> {
+        let mut engine = match MapEngine::offscreen_turned(width as u32, height as u32, turn, &tile_settings(), &MapSettings { weather: Weather::Snow, weather_intensity: 1.0, ..day() }) {
+            Ok(engine) => engine,
+            Err(EngineError::NoDevice(_)) => return None,
+            Err(error) => panic!("{error}"),
+        };
+        engine.set_frame_time(Some(100.0));
+        engine.set_camera_position(55.7539, 37.6208, 14.2, 0.3, 0.6).expect("a camera");
+        frame_with_tiles(&mut engine);
+        assert!(engine.is_post_processing_active());
+        let whole = engine.read_pixels().expect("offscreen");
+        // And a tick over the kept scene, turned as the frame is.
+        engine.render_scene(SceneDemand::Invalidated).expect("a frame");
+        engine.set_frame_time(Some(130.0));
+        engine.render_scene(SceneDemand::Unchanged).expect("a tick");
+        assert_eq!((engine.animation_ticks(), engine.device().complaints()), (1, 0));
+        Some((whole, engine.read_pixels().expect("offscreen")))
+    };
+    let Some(upright) = draw(Turn::None) else { return };
+    let turned = draw(Turn::Quarter).expect("the device drew upright");
+    let at = |pixels: &[u8], row: usize, x: usize, y: usize| -> [u8; 3] { pixels[(y * row + x) * 4..][..3].try_into().expect("three channels") };
+    for (turned, upright, what) in [(&turned.0, &upright.0, "frame"), (&turned.1, &upright.1, "tick")] {
+        let differing = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).filter(|&(x, y)| !near(at(turned, height, height - 1 - y, x), at(upright, width, x, y), 8)).count();
+        assert!(differing * 200 < width * height, "{differing} pixels of the turned {what} are not the upright one's");
+    }
+    let fallen = (0..height).flat_map(|y| (0..width).map(move |x| (x, y))).filter(|&(x, y)| !near(at(&upright.0, width, x, y), at(&upright.1, width, x, y), 8)).count();
+    assert!(fallen * 50 > width * height, "the snow fell on between the two: {fallen} pixels");
 }
 
 #[test]

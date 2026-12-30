@@ -23,7 +23,7 @@ use map_renderer::layers::{FlatShapes, GeoJsonError, Layer, LayerSourceData, Lay
 use map_renderer::pins::{Pin, PinImages};
 use map_renderer::settings::PinShape;
 use map_renderer::tiles::trees::{TreeAssets, TreeKind};
-use map_renderer::{FlightAltitude, FlightRoute, GlyphChoice, GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, SystemFonts, TileSettings};
+use map_renderer::{FlightAltitude, FlightRoute, GlyphChoice, GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, PostProcessingSettings, SystemFonts, TileSettings};
 use ndk::native_window::NativeWindow;
 
 fn init_logging() {
@@ -688,9 +688,64 @@ impl LabelModifiers {
     }
 }
 
+/// Why the view asks for a frame, as far as the scene goes
+/// (`map_renderer::SceneDemand`). Only a frame asked for by the
+/// post-processing's animation alone may draw the kept scene again.
+#[derive(uniffi::Enum, Clone, Copy, PartialEq, Eq)]
+pub enum SceneDemand {
+    /// The camera moves, a finger is down, something fades, or every frame is forced: a whole frame, nothing kept.
+    Updating,
+    /// Something changed: a whole frame, kept for the animation after it.
+    Invalidated,
+    /// Nothing but the clouds or the weather moves: the kept scene with the animation at its new time.
+    Unchanged,
+}
+
+/// Precipitation on the flat map (`map_renderer::Weather`).
+#[derive(uniffi::Enum, Clone, Copy, PartialEq, Eq)]
+pub enum Weather {
+    Clear,
+    Rain,
+    Snow,
+}
+
+/// What an app's code says of the post-processing that no style file
+/// holds: its master switch and the weather (`MapSettings::weather`).
+#[derive(uniffi::Record, Clone, Copy, PartialEq)]
+pub struct PostProcessingState {
+    /// Off, no effect runs whatever its own switch says.
+    pub is_enabled: bool,
+    pub weather: Weather,
+    /// From 0 to 1.
+    pub weather_intensity: f64,
+    /// From -1 (west) to 1 (east).
+    pub weather_wind: f64,
+}
+
+impl PostProcessingState {
+    /// What a map starts with: the post-processing on and a clear sky.
+    fn initial() -> PostProcessingState {
+        PostProcessingState { is_enabled: true, weather: Weather::Clear, weather_intensity: PostProcessingSettings::WEATHER_INTENSITY, weather_wind: PostProcessingSettings::WEATHER_WIND }
+    }
+
+    /// These over the settings of a style file.
+    fn over(&self, settings: &mut MapSettings) {
+        settings.post_processing_enabled = self.is_enabled;
+        settings.weather = match self.weather {
+            Weather::Clear => map_renderer::Weather::Clear,
+            Weather::Rain => map_renderer::Weather::Rain,
+            Weather::Snow => map_renderer::Weather::Snow,
+        };
+        settings.weather_intensity = self.weather_intensity;
+        settings.weather_wind = self.weather_wind;
+    }
+}
+
 /// The engine with the window it draws to, which must outlive the surface made of it.
 struct Drawing {
     engine: MapEngine,
+    /// The app's part of the post-processing, kept through a change of the style file.
+    post_processing: PostProcessingState,
     /// The labels as the style file states them, under the modifiers.
     file_labels: LabelSettings,
     /// What the app brought to the engine, by which a new style file is
@@ -769,11 +824,15 @@ impl EngineTreeAssets {
 }
 
 /// What the app brings to an engine: where its tiles are kept, the
-/// overview, the labels' pictures and fonts, the trees' models.
-fn tile_settings(cache_dir: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, trees: EngineTreeAssets, settings: &MapSettings) -> TileSettings {
+/// overview, the labels' pictures and fonts, the trees' models, the
+/// globe's cloud cover.
+fn tile_settings(cache_dir: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, trees: EngineTreeAssets, cloud_mask: Option<Vec<u8>>, settings: &MapSettings) -> TileSettings {
     let mut tiles = TileSettings::new(Some(cache_dir.into()));
     if let Some(archive) = overview_archive {
         tiles = tiles.with_overview(Arc::from(archive));
+    }
+    if let Some(mask) = cloud_mask {
+        tiles = tiles.with_clouds(Arc::from(mask));
     }
     tiles = tiles.with_trees(trees.into_assets());
     tiles = tiles.with_system_fonts(Arc::new(Fonts(fonts)));
@@ -821,10 +880,12 @@ impl ImmersiveMapEngine {
     /// the POI sprites, their text as the file's `labels.glyphs` says: in the
     /// system's fonts, which `fonts` brings, or from the baked atlases of
     /// `labels`. The trees of the woods and the parks stand as the models
-    /// and the table of `trees` are there (`EngineTreeAssets`).
+    /// and the table of `trees` are there (`EngineTreeAssets`), and the
+    /// globe has its clouds when `cloud_mask` brings their cover, the
+    /// library's `blue_marble_clouds.ktx`, and the file says so.
     #[uniffi::constructor]
     #[allow(clippy::too_many_arguments)]
-    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, trees: EngineTreeAssets) -> Result<Arc<Self>, MapEngineError> {
+    pub fn new(window: i64, cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, trees: EngineTreeAssets, cloud_mask: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let failed = |reason: String| {
             log::error!("the engine could not be made: {reason}");
@@ -836,13 +897,13 @@ impl ImmersiveMapEngine {
         // Before anything is made of the window: with no file there is nothing to draw by.
         let settings = settings_of(&style_file, &system_language)?;
         let (width, height) = (width.max(1) as u32, height.max(1) as u32);
-        let tiles = tile_settings(cache_dir, overview_archive, labels.clone(), fonts, trees, &settings);
+        let tiles = tile_settings(cache_dir, overview_archive, labels.clone(), fonts, trees, cloud_mask, &settings);
         // Safety: the window is kept beside the engine and dropped after it.
         let engine = unsafe { MapEngine::with_window(window.ptr().as_ptr().cast(), width, height, f64::from(density), &tiles, &settings) }.map_err(|error| failed(error.to_string()))?;
         for line in engine.gpu_report().lines() {
             log::info!("{line}");
         }
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: Some(window), frame_pictures: Vec::new() }), labels, last_frame: Mutex::new(None) }))
+        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, post_processing: PostProcessingState::initial(), file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: Some(window), frame_pictures: Vec::new() }), labels, last_frame: Mutex::new(None) }))
     }
 
     /// An engine with no window, drawing to a picture of its own of
@@ -851,15 +912,15 @@ impl ImmersiveMapEngine {
     /// takes it, and the two share the tiles kept under `cache_dir`.
     #[uniffi::constructor]
     #[allow(clippy::too_many_arguments)]
-    pub fn offscreen(cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, trees: EngineTreeAssets) -> Result<Arc<Self>, MapEngineError> {
+    pub fn offscreen(cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, trees: EngineTreeAssets, cloud_mask: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
         init_logging();
         let settings = settings_of(&style_file, &system_language)?;
-        let tiles = tile_settings(cache_dir, overview_archive, labels.clone(), fonts, trees, &settings);
+        let tiles = tile_settings(cache_dir, overview_archive, labels.clone(), fonts, trees, cloud_mask, &settings);
         let engine = MapEngine::offscreen_scaled(width.max(1) as u32, height.max(1) as u32, f64::from(density), &tiles, &settings).map_err(|error| {
             log::error!("the engine could not be made: {error}");
             MapEngineError::Creation { reason: error.to_string() }
         })?;
-        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: None, frame_pictures: Vec::new() }), labels, last_frame: Mutex::new(None) }))
+        Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, post_processing: PostProcessingState::initial(), file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: None, frame_pictures: Vec::new() }), labels, last_frame: Mutex::new(None) }))
     }
 
     /// Holds the frames' clock at `seconds`, or lets it run again with
@@ -903,11 +964,25 @@ impl ImmersiveMapEngine {
         self.engine().resize(width.max(1) as u32, height.max(1) as u32);
     }
 
-    /// Draws a frame. The number of tiles drawn, -1 for a frame that failed.
+    /// Draws a whole frame, with nothing kept of it. The number of tiles drawn, -1 for a frame that failed.
     pub fn render(&self) -> i32 {
+        self.render_scene(SceneDemand::Updating)
+    }
+
+    /// Draws a frame by what the view knows of why it asks for one: a
+    /// whole frame, or, asked for by the post-processing's animation alone
+    /// with the scene of the last whole frame still on screen, a tick of
+    /// that animation over the kept scene (`MapEngine::render_scene`). The
+    /// number of tiles the scene drew, -1 for a frame that failed.
+    pub fn render_scene(&self, demand: SceneDemand) -> i32 {
+        let demand = match demand {
+            SceneDemand::Updating => map_renderer::SceneDemand::Updating,
+            SceneDemand::Invalidated => map_renderer::SceneDemand::Invalidated,
+            SceneDemand::Unchanged => map_renderer::SceneDemand::Unchanged,
+        };
         let (tiles, wants_font) = {
             let mut engine = self.engine();
-            let tiles = match engine.render() {
+            let tiles = match engine.render_scene(demand) {
                 Ok(stats) => {
                     let report = FrameReport {
                         tiles: stats.tiles as u32,
@@ -1245,11 +1320,13 @@ impl ImmersiveMapEngine {
     /// (`MapEngine::takes`): the view makes a new engine by that file, at
     /// this one's `camera_position`.
     pub fn set_style_file(&self, style_file: Vec<u8>, system_language: String) -> Result<bool, MapEngineError> {
-        let settings = settings_of(&style_file, &system_language)?;
+        let mut settings = settings_of(&style_file, &system_language)?;
         let mut drawing = self.engine();
         if !drawing.0.engine.takes(&drawing.0.tiles, &settings) {
             return Ok(false);
         }
+        // The app's switch and weather are no file's: they stay as the app set them.
+        drawing.0.post_processing.over(&mut settings);
         drawing.0.engine.set_settings(&settings);
         let labels = drawing.0.label_modifiers.over(&settings.labels);
         drawing.0.engine.set_label_settings(labels);
@@ -1451,7 +1528,10 @@ impl ImmersiveMapEngine {
 
     /// Lets go of the app's models, the building tiles and the road tiles the last frame did not draw: the system is short of memory.
     pub fn trim_models(&self) {
-        self.engine().trim_models();
+        let mut engine = self.engine();
+        engine.trim_models();
+        // The post-processing's pictures are made again by the next frame.
+        engine.release_post_processing();
     }
 
     /// The pin the last frame drew at a point, in points from the view's
@@ -1666,6 +1746,46 @@ impl ImmersiveMapEngine {
     pub fn render_loop(&self) -> RenderLoop {
         let settings = self.engine().render_loop_settings();
         RenderLoop { force_continuous_rendering: settings.force_continuous_rendering, interaction_frames_per_second: settings.interaction_frames_per_second, label_fade_frames_per_second: settings.label_fade_frames_per_second }
+    }
+
+    /// Whether the last frame drew an effect of the post-processing that
+    /// moves, the globe's clouds or the weather: the view goes on drawing
+    /// with the camera at rest, at the fades' own rate, and asks for those
+    /// frames as the animation's alone (`SceneDemand::Unchanged`). It is no
+    /// fade that ends, so `is_fading` does not say it.
+    pub fn is_post_processing_active(&self) -> bool {
+        self.engine().is_post_processing_active()
+    }
+
+    /// The app's part of the post-processing: its master switch and the
+    /// weather. True when the animation on screen goes on under it and
+    /// the view need ask for no frame (a slider on the weather's intensity
+    /// or wind, or rain turned to snow): the tick already scheduled draws
+    /// by it. False when the next frame is a whole one, which the view
+    /// asks for.
+    pub fn set_post_processing_state(&self, state: PostProcessingState) -> bool {
+        let mut drawing = self.engine();
+        drawing.0.post_processing = state;
+        let current = drawing.0.engine.post_processing();
+        // Through the settings' own fields, so the two ways in cannot drift apart.
+        let mut next = PostProcessingSettings { is_enabled: state.is_enabled, weather_intensity: state.weather_intensity, weather_wind: state.weather_wind, ..current };
+        next.weather = match state.weather {
+            Weather::Clear => map_renderer::Weather::Clear,
+            Weather::Rain => map_renderer::Weather::Rain,
+            Weather::Snow => map_renderer::Weather::Snow,
+        };
+        drawing.0.engine.set_post_processing(next)
+    }
+
+    /// Another coverage of the globe's clouds for an animation that goes
+    /// on: a slider's way in, with no style file read. True when the
+    /// clouds on screen took it. False, with nothing changed, when no
+    /// scene is kept or the change turns the clouds on or off: the view
+    /// then hands over the style file, as for any other setting.
+    pub fn update_cloud_coverage(&self, coverage: f64) -> bool {
+        let mut drawing = self.engine();
+        let next = PostProcessingSettings { cloud_coverage: coverage, ..drawing.0.engine.post_processing() };
+        drawing.0.engine.update_post_processing_animation(next)
     }
 
     /// Whether the frames to come are the labels' fades alone, the camera at rest: the view may draw them at the fades' own rate.

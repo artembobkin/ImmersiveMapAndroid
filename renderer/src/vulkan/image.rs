@@ -27,6 +27,9 @@ pub const SHADOW_MASK_FORMAT: vk::Format = vk::Format::R8G8_UNORM;
 /// A far tile's ground as a picture (`tiles::raster`).
 pub const RASTER_TILE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
+/// The faces of a cube (`Image::sampled_cube`).
+pub const CUBE_FACES: u32 = 6;
+
 /// An image with its memory and views, with nothing that frees them.
 pub(super) struct RawImage {
     raw: vk::Image,
@@ -148,13 +151,16 @@ impl Image {
     }
 
     /// The same of `layers` layers and `levels` levels, with a view of each
-    /// layer, or of the first level, beside the view of them all.
+    /// layer, or of the first level, beside the view of them all. A cube
+    /// is its six layers read by a direction, with the one view.
     #[allow(clippy::too_many_arguments)]
     fn layered(device: &Arc<Device>, name: &str, format: vk::Format, (width, height, layers, levels): (u32, u32, u32, u32), usage: vk::ImageUsageFlags, view_type: vk::ImageViewType, samples: vk::SampleCountFlags, wanted: &[vk::MemoryPropertyFlags]) -> Result<Image, VulkanError> {
         let failed = VulkanError::at(name);
         let aspects = aspects_of(format);
         let extent = vk::Extent3D { width, height, depth: 1 };
-        let info = vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format).extent(extent).mip_levels(levels).array_layers(layers).samples(samples).usage(usage);
+        let is_cube = view_type == vk::ImageViewType::CUBE;
+        let flags = if is_cube { vk::ImageCreateFlags::CUBE_COMPATIBLE } else { vk::ImageCreateFlags::empty() };
+        let info = vk::ImageCreateInfo::default().flags(flags).image_type(vk::ImageType::TYPE_2D).format(format).extent(extent).mip_levels(levels).array_layers(layers).samples(samples).usage(usage);
         let raw = device.raw();
         // Safety: what is made is put in `image` at once, which destroys it, whole or in part.
         unsafe {
@@ -177,7 +183,7 @@ impl Image {
             if aspects.contains(vk::ImageAspectFlags::STENCIL) {
                 parts.depth_view = view(vk::ImageAspectFlags::DEPTH, view_type, 0, layers, levels)?;
             }
-            for layer in 0..if layers > 1 || levels > 1 { layers } else { 0 } {
+            for layer in 0..if (layers > 1 || levels > 1) && !is_cube { layers } else { 0 } {
                 parts.layer_views.push(view(aspects, vk::ImageViewType::TYPE_2D, layer, 1, 1)?);
             }
             Ok(Image(Arc::new(image)))
@@ -201,10 +207,23 @@ impl Image {
     /// a compressed one, its blocks as the format lays them out. Any thread
     /// may, and the next frame draws with it.
     pub fn sampled_levels(device: &Arc<Device>, name: &str, format: vk::Format, (width, height): (u32, u32), layers: Option<u32>, texels: &[u8], levels: &[LevelTexels]) -> Result<Image, VulkanError> {
-        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
         let view = if layers.is_some() { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
+        Image::filled(device, name, format, (width, height, layers.unwrap_or(1)), view, texels, levels)
+    }
+
+    /// A cube the fragment shaders sample by a direction, `side` texels a
+    /// side with its smaller levels, filled whole from `texels` as
+    /// `sampled_levels` fills an array: the layers of `levels` are the
+    /// faces +X, -X, +Y, -Y, +Z, -Z.
+    pub fn sampled_cube(device: &Arc<Device>, name: &str, format: vk::Format, side: u32, texels: &[u8], levels: &[LevelTexels]) -> Result<Image, VulkanError> {
+        Image::filled(device, name, format, (side, side, CUBE_FACES), vk::ImageViewType::CUBE, texels, levels)
+    }
+
+    /// An image the shaders sample through a view of `view`, filled whole from `texels` by `levels`.
+    fn filled(device: &Arc<Device>, name: &str, format: vk::Format, (width, height, layers): (u32, u32, u32), view: vk::ImageViewType, texels: &[u8], levels: &[LevelTexels]) -> Result<Image, VulkanError> {
+        let usage = vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
         let level_count = levels.iter().map(|level| level.level + 1).max().unwrap_or(1);
-        let image = Image::layered(device, name, format, (width, height, layers.unwrap_or(1), level_count), usage, view, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
+        let image = Image::layered(device, name, format, (width, height, layers, level_count), usage, view, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
         let staging = RawBuffer::staging(device, name, texels)?;
         let regions = levels
             .iter()
@@ -325,6 +344,17 @@ impl Image {
         }
         let own = vk::MemoryPropertyFlags::DEVICE_LOCAL;
         Image::new(device, name, format, width, height, usage, vk::ImageViewType::TYPE_2D, samples, &[own | vk::MemoryPropertyFlags::LAZILY_ALLOCATED, own])
+    }
+
+    /// The world's depth of a map with post-processing, which the world's
+    /// pass leaves for the overlay's (`SceneDepth::Stored`): as
+    /// `transient_depth`, with memory of the phone's behind it.
+    pub fn kept_depth(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, samples: vk::SampleCountFlags, is_read: bool) -> Result<Image, VulkanError> {
+        let mut usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        if is_read {
+            usage |= vk::ImageUsageFlags::INPUT_ATTACHMENT;
+        }
+        Image::new(device, name, format, width, height, usage, vk::ImageViewType::TYPE_2D, samples, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])
     }
 
     /// The samples of a picture, which live in the tile memory of the pass

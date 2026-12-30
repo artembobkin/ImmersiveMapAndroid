@@ -283,13 +283,15 @@ class ImmersiveMapTourVideoRecorder {
         val engine = try {
             ImmersiveMapEngine.offscreen(
                 context.cacheDir.absolutePath, configuration.width, configuration.height, density, bytes, Locale.getDefault().toLanguageTag(),
-                OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModels.read(context),
+                OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModels.read(context), CloudMask.read(context),
             )
         } catch (failure: MapEngineException.StyleFile) {
             throw ImmersiveMapVideoExportException.ResourcesUnavailable(failure.message ?: "the style file could not be read")
         } catch (failure: MapEngineException) {
             throw ImmersiveMapVideoExportException.GraphicsUnavailable(failure.message ?: "no engine")
         }
+        // The weather and the post-processing's switch are in no style file.
+        engine.setPostProcessingState(scene.settings.postProcessingState())
         var encoder: VideoEncoder? = null
         try {
             if (scene.pins.isNotEmpty()) {

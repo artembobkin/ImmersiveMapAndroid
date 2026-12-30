@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Writes the core's assets (`map_assets::ASSETS`: the overview archive of
-//! the globe, the label atlases and the POI sprites with their layout) and
+//! the globe, the label atlases and the POI sprites with their layout, the
+//! trees' models, the globe's cloud cover) and
 //! the two style files the engines ship (`map_style_file::presets`: the
 //! day and the night) into a folder, from the core this engine is pinned
 //! to: the Gradle build packages the folder as the library's assets, and

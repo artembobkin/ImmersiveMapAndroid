@@ -240,13 +240,15 @@ class ImmersiveMapStillRecorder(context: Context) {
         val engine = try {
             ImmersiveMapEngine.offscreen(
                 context.cacheDir.absolutePath, configuration.width, configuration.height, configuration.pixelsPerDp, bytes, Locale.getDefault().toLanguageTag(),
-                OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModels.read(context),
+                OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModels.read(context), CloudMask.read(context),
             )
         } catch (failure: MapEngineException.StyleFile) {
             throw ImmersiveMapStillCaptureException.ResourcesUnavailable(failure.message ?: "the style file could not be read")
         } catch (failure: MapEngineException) {
             throw ImmersiveMapStillCaptureException.GraphicsUnavailable(failure.message ?: "no engine")
         }
+        // The weather and the post-processing's switch are in no style file.
+        engine.setPostProcessingState(settings.postProcessingState())
         // The engine lives for one capture.
         try {
             camera?.let { engine.setCameraPosition(it.latitudeDegrees, it.longitudeDegrees, it.zoom, it.bearing.toDouble(), it.pitch.toDouble()) }

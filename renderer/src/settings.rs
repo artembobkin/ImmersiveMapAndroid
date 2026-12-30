@@ -241,12 +241,6 @@ pub struct ModelArchiveSettings {
     pub depth_bias: ZoomCurve,
     /// The zoom the models are drawn from (`minimumZoom`).
     pub minimum_zoom: f64,
-    /// How many zooms coarser the models wanted are for each doubling of
-    /// their distance from the eye (`distanceZoomDrop`): past the distance
-    /// that wants them coarser than any there are, the buildings stand as
-    /// plain boxes. The zooms of the tiles themselves are the buildings'
-    /// (`ExtrusionSettings::buildings_distance_zoom_drop`).
-    pub distance_zoom_drop: f64,
 }
 
 impl ModelArchiveSettings {
@@ -276,8 +270,6 @@ struct ModelArchiveRepr {
     depth_bias: ZoomCurve,
     #[serde(rename = "minimumZoom")]
     minimum_zoom: f64,
-    #[serde(rename = "distanceZoomDrop")]
-    distance_zoom_drop: f64,
 }
 
 impl From<ModelArchiveRepr> for ModelArchiveSettings {
@@ -289,7 +281,6 @@ impl From<ModelArchiveRepr> for ModelArchiveSettings {
             disk_cache_size_in_bytes: repr.disk_cache_size_in_bytes.max(0.0) as u64,
             depth_bias: repr.depth_bias,
             minimum_zoom: repr.minimum_zoom,
-            distance_zoom_drop: repr.distance_zoom_drop,
         }
     }
 }
@@ -318,9 +309,6 @@ pub struct RoadArchiveSettings {
     pub is_enabled: bool,
     /// The camera zoom the roads draw from (`minimumZoom`).
     pub minimum_zoom: f64,
-    /// How many zooms coarser the roads' tiles are for each doubling of
-    /// their distance from the eye (`distanceZoomDrop`).
-    pub distance_zoom_drop: f64,
     /// The colour of each material a road tile names, by its code (`materials`).
     pub materials: [[f32; 3]; RoadArchiveSettings::MATERIALS],
     /// The colour of each paint a marking names, by its code (`paints`).
@@ -377,8 +365,6 @@ struct RoadArchiveRepr {
     is_enabled: bool,
     #[serde(rename = "minimumZoom")]
     minimum_zoom: f64,
-    #[serde(rename = "distanceZoomDrop")]
-    distance_zoom_drop: f64,
     materials: RoadMaterialsRepr,
     paints: RoadPaintsRepr,
 }
@@ -393,7 +379,6 @@ impl From<RoadArchiveRepr> for RoadArchiveSettings {
             disk_cache_size_in_bytes: repr.disk_cache_size_in_bytes.max(0.0) as u64,
             is_enabled: repr.is_enabled,
             minimum_zoom: repr.minimum_zoom,
-            distance_zoom_drop: repr.distance_zoom_drop,
             materials: [materials.asphalt, materials.concrete_deck, materials.boards, materials.cycle_lane, materials.body, materials.rail, materials.pier, materials.steel, materials.stone, materials.cable, materials.tunnel],
             paints: [paints.white, paints.yellow],
         }
@@ -548,6 +533,65 @@ impl TileDepth {
     }
 }
 
+/// Precipitation on the flat map, under the labels and the pins (the Swift `PostProcessingSettings.Weather`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Weather {
+    #[default]
+    Clear,
+    Rain,
+    Snow,
+}
+
+/// The post-processing's settings (the Swift `PostProcessingSettings`):
+/// what is done to the finished world before the overlay is drawn over it.
+/// The effects' own switches and values are the style file's, the master
+/// switch and the weather the app's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PostProcessingSettings {
+    /// The master switch: off, the post-processing holds no picture and runs no pass.
+    pub is_enabled: bool,
+    pub fxaa_enabled: bool,
+    pub bloom_enabled: bool,
+    pub bloom_threshold: f64,
+    pub bloom_intensity: f64,
+    pub bloom_scatter: f64,
+    pub clouds_enabled: bool,
+    /// From 0, where nothing is drawn, to 1, the densest.
+    pub cloud_coverage: f64,
+    pub weather: Weather,
+    /// From 0 to 1. Zero also stops the animation.
+    pub weather_intensity: f64,
+    /// From -1 (west) to 1 (east). At zero rain falls straight and snow drifts gently.
+    pub weather_wind: f64,
+}
+
+impl PostProcessingSettings {
+    /// The intensity and the wind a map starts with, the Swift settings' defaults.
+    pub const WEATHER_INTENSITY: f64 = 0.7;
+    pub const WEATHER_WIND: f64 = 0.25;
+
+    pub fn has_clouds(&self) -> bool {
+        self.clouds_enabled && self.cloud_coverage.is_finite() && self.cloud_coverage > 0.0
+    }
+
+    pub fn has_precipitation(&self) -> bool {
+        self.weather != Weather::Clear && self.weather_intensity.is_finite() && self.weather_intensity > 0.0
+    }
+
+    /// Whether a scene kept for an animation can go on under `next`: the
+    /// same draws stay, and only what a slider moves differs (the clouds'
+    /// coverage, the weather with its intensity and wind). Adding or
+    /// removing a draw needs a new frame plan.
+    pub fn can_update_animation(&self, next: &PostProcessingSettings) -> bool {
+        if !self.is_enabled || !(self.has_clouds() || self.has_precipitation()) || self.has_clouds() != next.has_clouds() || self.has_precipitation() != next.has_precipitation() {
+            return false;
+        }
+        let updated = PostProcessingSettings { cloud_coverage: next.cloud_coverage, weather: next.weather, weather_intensity: next.weather_intensity, weather_wind: next.weather_wind, ..*self };
+        // Compared as Swift's `==` does: a wind that is no number equals nothing, itself included.
+        updated == *next
+    }
+}
+
 /// Everything the renderer draws by, as one style file states it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MapSettings {
@@ -607,6 +651,22 @@ pub struct MapSettings {
     pub bloom_threshold: f64,
     pub bloom_intensity: f64,
     pub bloom_scatter: f64,
+    /// Whether the globe has its drifting clouds (`postProcessing.cloudsEnabled`, `clouds`).
+    pub clouds_enabled: bool,
+    /// How much of the globe the clouds cover while they are on, 0 to 1 (`postProcessing.cloudCoverage`).
+    pub cloud_coverage: f64,
+    /// The master switch of the post-processing: off, no effect runs
+    /// whatever its own switch says, and the world is drawn straight into
+    /// the frame. The app's to say, as its weather is: no style file holds
+    /// it, and a file read starts with it on.
+    pub post_processing_enabled: bool,
+    /// The weather the app chose, rain or snow over the flat map, with how
+    /// dense it falls (0 to 1) and the wind along the map's east (-1 west
+    /// to 1 east). A file read starts with a clear sky, as the Swift
+    /// engine's settings do.
+    pub weather: Weather,
+    pub weather_intensity: f64,
+    pub weather_wind: f64,
     /// How far past the ground the camera sees the far rings' pictures
     /// reach, as a share of it (`tiles.coverage.rasterBandMarginShare`).
     pub raster_band_margin_share: f64,
@@ -933,6 +993,8 @@ struct PostProcessingRepr {
     bloom_threshold: f64,
     bloom_intensity: f64,
     bloom_scatter: f64,
+    clouds_enabled: bool,
+    cloud_coverage: f64,
 }
 
 #[derive(Deserialize)]
@@ -1211,12 +1273,23 @@ impl MapSettings {
         self.multisample_count > 1
     }
 
-    /// What is done to a finished frame (`fxaa_enabled`, `bloom_enabled`
-    /// with the glow's values). A glow of no intensity adds nothing, so it
-    /// is not done.
-    pub fn post_effects(&self) -> crate::post_processing::PostEffects {
-        let bloom = crate::bloom::BloomValues { threshold: self.bloom_threshold as f32, scatter: self.bloom_scatter as f32, intensity: self.bloom_intensity as f32 };
-        crate::post_processing::PostEffects { fxaa: self.fxaa_enabled, bloom: (self.bloom_enabled && self.bloom_intensity > 0.0).then_some(bloom) }
+    /// What is done to the finished world before the labels and the pins
+    /// are drawn over it (`post_processing`): the file's effects with the
+    /// app's switch and weather.
+    pub fn post_processing(&self) -> PostProcessingSettings {
+        PostProcessingSettings {
+            is_enabled: self.post_processing_enabled,
+            fxaa_enabled: self.fxaa_enabled,
+            bloom_enabled: self.bloom_enabled,
+            bloom_threshold: self.bloom_threshold,
+            bloom_intensity: self.bloom_intensity,
+            bloom_scatter: self.bloom_scatter,
+            clouds_enabled: self.clouds_enabled,
+            cloud_coverage: self.cloud_coverage,
+            weather: self.weather,
+            weather_intensity: self.weather_intensity,
+            weather_wind: self.weather_wind,
+        }
     }
 
     pub fn from_style_file(bytes: &[u8], system_language: &str) -> Result<MapSettings, SettingsError> {
@@ -1371,6 +1444,12 @@ impl MapSettings {
             bloom_threshold: repr.post_processing.bloom_threshold,
             bloom_intensity: repr.post_processing.bloom_intensity,
             bloom_scatter: repr.post_processing.bloom_scatter,
+            clouds_enabled: repr.post_processing.clouds_enabled,
+            cloud_coverage: repr.post_processing.cloud_coverage,
+            post_processing_enabled: true,
+            weather: Weather::Clear,
+            weather_intensity: PostProcessingSettings::WEATHER_INTENSITY,
+            weather_wind: PostProcessingSettings::WEATHER_WIND,
             raster_band_margin_share: repr.tiles.coverage.raster_band_margin_share,
             rasterization: repr.tiles.rasterization,
             tile_loading: TileLoadingSettings {
@@ -1477,6 +1556,23 @@ mod tests {
         assert_eq!(resolved(Some(10), Some(12)), 10);
         assert_eq!(resolved(Some(10), None), 10);
         assert_eq!(resolved(None, None), 15, "the hosted tiles' depth until the header is read");
+    }
+
+    /// The globe's clouds are the file's: on and half the globe in the
+    /// files the engines ship, and whatever an app's code sets over them.
+    #[test]
+    fn the_clouds_are_the_files() {
+        for settings in [MapSettings::day("en"), MapSettings::night("en")] {
+            assert_eq!((settings.clouds_enabled, settings.cloud_coverage, settings.post_processing().has_clouds()), (true, 0.5, true));
+        }
+        let read = |changes: &[(String, String)]| MapSettings::from_style_file(&style_file_with(map_style_file::presets::DAY_FILE, changes).expect("the day's file with other clouds"), "en").expect("read back");
+        let thin = read(&[change("postProcessing.cloudCoverage", "0.25")]);
+        assert_eq!((thin.clouds_enabled, thin.cloud_coverage, thin.post_processing().has_clouds()), (true, 0.25, true));
+        // Off, they cover nothing, whatever the coverage says.
+        let off = read(&[change("postProcessing.cloudsEnabled", "false"), change("postProcessing.cloudCoverage", "0.75")]);
+        assert_eq!((off.clouds_enabled, off.cloud_coverage, off.post_processing().has_clouds()), (false, 0.75, false));
+        // A setting the file has no value of is refused: the renderer holds no default.
+        assert!(style_file_with(map_style_file::presets::DAY_FILE, &[change("postProcessing.cloudCoverage", "null")]).and_then(|file| MapSettings::from_style_file(&file, "en")).is_err());
     }
 
     /// What an app's code sets over a file is in the file the map is drawn
@@ -1599,6 +1695,8 @@ mod tests {
             ("postProcessing.bloomThreshold", "0.5"),
             ("postProcessing.bloomIntensity", "1.5"),
             ("postProcessing.bloomScatter", "0.25"),
+            ("postProcessing.cloudsEnabled", "false"),
+            ("postProcessing.cloudCoverage", "0.75"),
             ("tileGrid.zoomRange", "[3,18]"),
             ("tileGrid.minimumTileScreenPoints", "32"),
             ("tileGrid.labelMinimumTileScreenPoints", "64"),
@@ -1681,8 +1779,6 @@ mod tests {
             ("modelArchive.diskCacheSizeInBytes", "0"),
             ("modelArchive.depthBias", curve),
             ("modelArchive.minimumZoom", "13"),
-            ("modelArchive.distanceZoomDrop", "1.5"),
-            ("scene.extrusion.buildingsDistanceZoomDrop", "1.5"),
             ("buildingTiles.tileURLTemplate", r#""https://example.org/buildings/{z}/{x}/{y}.mvt""#),
             ("buildingTiles.tileURLTemplate", "null"),
             ("buildingTiles.archiveURL", r#""https://example.org/buildings.pmtiles""#),
@@ -1796,7 +1892,6 @@ mod tests {
             ("roadArchive.requestHeaders", r#"{"Authorization":"Bearer a"}"#),
             ("roadArchive.isEnabled", "true"),
             ("roadArchive.minimumZoom", "15"),
-            ("roadArchive.distanceZoomDrop", "2"),
             ("roadArchive.memoryBudgetInBytes", "1048576"),
             ("roadArchive.diskCacheSizeInBytes", "2097152"),
         ];
@@ -1813,7 +1908,7 @@ mod tests {
         let roads = &settings.road_archive;
         assert_eq!(roads.source, Some(Location::Archive("/data/roads.pmtiles".to_owned())));
         assert!(roads.draws() && roads.request_headers == [("Authorization".to_owned(), "Bearer a".to_owned())]);
-        assert_eq!((roads.minimum_zoom, roads.distance_zoom_drop, roads.memory_budget_in_bytes, roads.disk_cache_size_in_bytes), (15.0, 2.0, 1_048_576, 2_097_152));
+        assert_eq!((roads.minimum_zoom, roads.memory_budget_in_bytes, roads.disk_cache_size_in_bytes), (15.0, 1_048_576, 2_097_152));
         let lighting = &settings.scene.model_lighting;
         assert_eq!(lighting.darkness, 0.4);
         assert_eq!(lighting.lights, [ModelLight { on: 0.25, off: Some(0.75), color: None, brightness: 0.5 }, ModelLight { on: 0.5, off: None, color: Some([1.0, 0.5, 0.25]), brightness: 1.0 }]);
@@ -1824,6 +1919,7 @@ mod tests {
         assert!(!settings.labels.is_prepared);
         assert!(settings.fxaa_enabled);
         assert_eq!((settings.bloom_enabled, settings.bloom_threshold, settings.bloom_intensity, settings.bloom_scatter), (true, 0.5, 1.5, 0.25));
+        assert_eq!((settings.clouds_enabled, settings.cloud_coverage), (false, 0.75));
         assert_eq!(settings.overview.source, OverviewSource::Url("https://example.org/overview.pmtiles".to_owned()));
         assert_eq!(settings.ground_flattening, GroundFlatteningSettings { is_enabled: true, from_tile_zoom: Some(14), grid: 32, grid_by_tile_zoom: [(12, 128), (13, 64)].into() });
         let badge = &settings.attribution;
@@ -1907,7 +2003,7 @@ mod tests {
         assert_eq!(models.source, Some(Location::Addresses("https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile".to_owned())));
         assert!(models.request_headers.is_empty());
         assert_eq!((models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (134_217_728, 536_870_912));
-        assert_eq!((models.minimum_zoom, models.distance_zoom_drop), (12.0, 2.0));
+        assert_eq!(models.minimum_zoom, 12.0);
         assert_eq!([13.0, 14.0, 17.0].map(|zoom| models.depth_bias_at(zoom)), [0.0; 3]);
         assert_eq!(MapSettings::night("en").model_archive, models);
     }
@@ -1918,7 +2014,7 @@ mod tests {
         let roads = MapSettings::day("en").road_archive;
         assert_eq!(roads.source, None);
         assert!(roads.is_enabled && !roads.draws());
-        assert_eq!((roads.minimum_zoom, roads.distance_zoom_drop), (13.0, 1.5));
+        assert_eq!(roads.minimum_zoom, 13.0);
         assert_eq!((roads.materials[0], roads.paints[1]), ([0.42, 0.43, 0.46], [0.93, 0.76, 0.18]));
         assert_eq!(MapSettings::night("en").road_archive.source, None);
     }
@@ -1952,7 +2048,7 @@ mod tests {
             assert_eq!(buildings.source, Some(Location::Addresses("https://tiles.immersivemap.dev/buildings/2/{z}/{x}/{y}.mvt".to_owned())));
             assert_eq!((buildings.memory_budget_in_bytes, buildings.disk_cache_size_in_bytes), (64 << 20, 128 << 20));
             assert!(buildings.request_headers.is_empty());
-            assert_eq!((settings.scene.extrusion.buildings_minimum_zoom, settings.scene.extrusion.buildings_distance_zoom_drop), (11.0, 1.0));
+            assert_eq!(settings.scene.extrusion.buildings_minimum_zoom, 11.0);
             assert_eq!(buildings.part_limits, ModelPartLimits { tile_triangles: 150_000, tile_placements: 32_768, tile_shapes: 512, tile_bytes: 4 << 20, frame_triangles: 320_000, frame_placements: 65_536, frame_draw_calls: 1024 });
         }
     }

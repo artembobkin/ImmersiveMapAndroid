@@ -21,8 +21,8 @@
 //! The core reads a tile's bytes into an arena, metadata and roofs
 //! (`tile_parse::buildings::tile_parser`) and into the models' mesh
 //! (`CompactTile`) on the store's threads, and this uploads them. Each frame
-//! it names the tiles the map's rings show (`map_frame::pyramid`), coarser
-//! far from the eye, takes the ones that are in and what stands in for the rest (`map_frame::buildings::coverage`),
+//! it names the tiles the map's rings show (`map_frame::pyramid`),
+//! takes the ones that are in and what stands in for the rest (`map_frame::buildings::coverage`),
 //! so tiles of two zooms change places with no frame between them. Where the
 //! models draw it asks for the tiles next to those as well.
 //!
@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 use ash::vk;
 use map_frame::buildings::coverage::{self, BuildingPlacement, TileState};
 use map_frame::planner::Slot;
-use map_frame::pyramid::{self, Distance};
+use map_frame::pyramid;
 use map_frame::view::View;
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use map_style::style::{AnyMapStyle, MapStyleRuntime, TilePolygonStyle};
@@ -236,7 +236,7 @@ pub struct BuildingTiles {
     local: LocalTiles,
     /// The squares the last frame drew, for what stands in for a tile on its way.
     shown: HashSet<Slot>,
-    /// The squares over the ground in view the last frame wanted (`pyramid::squares`).
+    /// The squares over the ground in view the frame wants (`pyramid::squares`).
     wanted: Vec<Slot>,
     stats: BuildingTileStats,
 }
@@ -343,15 +343,14 @@ impl BuildingTiles {
     /// asks for the ones in view and places what is in. Where the map draws
     /// the models it wants the tiles next to those too: a model reaches over
     /// its tile's edge, and its shadow further still. `view` is the frame's, whose
-    /// finest targets the map stretches under a closer camera, and `distance`
-    /// how the tiles get coarser far from the eye. None off the flat map.
-    pub fn place(&mut self, targets: &[Slot], view: &View, camera_zoom: f64, distance: &Distance, on_flat_map: bool, draws_models: bool) -> Vec<PlacedBuildings> {
+    /// finest targets the map stretches under a closer camera. None off the flat map.
+    pub fn place(&mut self, targets: &[Slot], view: &View, camera_zoom: f64, on_flat_map: bool, draws_models: bool) -> Vec<PlacedBuildings> {
         self.stats = BuildingTileStats::default();
         let Some(store) = &mut self.store else { return Vec::new() };
         let now = Instant::now();
         store.take_landed(now);
         let zooms = COARSEST_ZOOM..=DEEPEST_ZOOM;
-        self.wanted = if on_flat_map { pyramid::squares(targets, view.target_zoom, camera_zoom, &zooms, distance, &self.wanted) } else { Vec::new() };
+        self.wanted = if on_flat_map { pyramid::squares(targets, view.target_zoom, camera_zoom, &zooms) } else { Vec::new() };
         let mut wanted = self.wanted.clone();
         if draws_models {
             // They end with the last ring that has building tiles.

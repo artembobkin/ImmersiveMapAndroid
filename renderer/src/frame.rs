@@ -8,19 +8,23 @@
 //!
 //! The web's passes are the shadow map's casters, the ground's shadow mask,
 //! the world, the scene depth's resolve, the post-processing and the
-//! overlay. This port has the world and the overlay so far, the two halves
-//! of one render pass (`vulkan::passes`): the others come with the
-//! subsystems that draw into them. The world draws over a depth and a
-//! stencil, the overlay over a depth of its own (the labels' halo
-//! ordering), and neither leaves the GPU. The road names hidden behind the
-//! buildings read the world's depth where the world left it
-//! (`FrameContext::scene_depth`).
+//! overlay. Here the world and the overlay are the two halves of one
+//! render pass (`vulkan::passes`) in a frame with no post-processing: the
+//! world draws over a depth and a stencil, the overlay over a depth of its
+//! own (the labels' halo ordering), and neither leaves the GPU. The road
+//! names hidden behind the buildings read the world's depth where the
+//! world left it (`FrameContext::scene_depth`).
+//!
+//! A frame with post-processing is two such passes with the effects'
+//! between them (`post_processing`, `Output::draw`): the world into a
+//! picture of the engine's own, then the overlay over what the effects
+//! made of it. The world's depth is then left by the first for the second,
+//! on the frames whose overlay reads it.
 
 use map_frame::view::View;
 
 use crate::render_layer::{RenderLayer, RenderPassAvailability, pass_layers};
 use crate::tiles::building_tiles::PlacedBuildings;
-use crate::vulkan::passes::{FramePass, Targets};
 use crate::vulkan::{Device, Frame, Image, Pass, VulkanError};
 
 /// The style's base colours (`BaseColors`) as a frame draws them.
@@ -138,53 +142,41 @@ pub fn update(base: RenderPassAvailability, context: &FrameContext, frame: &Fram
     Ok(FrameLayers { shadows: availability.shadow_casters && context.shadows.is_some(), shadow_windows: availability.shadow_windows, ground_shade: availability.ground_shade, world, overlay })
 }
 
-/// The picture a frame draws.
-pub struct Picture<'a> {
-    pub pass: &'a FramePass,
-    pub targets: &'a Targets,
-    /// Its place among the targets' pictures.
-    pub index: usize,
-    pub clear_color: [f32; 4],
-    /// What the shadows' passes draw into.
-    pub shadows: &'a crate::shadow_pass::ShadowTargets,
+/// Draws the layers of one half of a pass, in the plan's order, each by the subsystem that owns it.
+pub fn encode(layers: &[RenderLayer], pass: &mut Pass<'_>, context: &FrameContext, subsystems: &[&mut dyn RenderSubsystem]) {
+    for &layer in layers {
+        for subsystem in subsystems.iter().filter(|subsystem| subsystem.layers().contains(&layer)) {
+            subsystem.encode(layer, pass, context);
+        }
+    }
 }
 
-/// Records the frame's passes: the shadows' where the frame has them (what
-/// casts into each window of the light, then the ground's mask), and the
-/// frame's own, the world's layers, then the overlay's.
-pub fn draw(device: &Device, frame: &Frame, picture: &Picture, layers: &FrameLayers, context: &FrameContext, subsystems: &[&mut dyn RenderSubsystem]) {
-    let encode = |layers: &[RenderLayer], pass: &mut Pass<'_>| {
-        for &layer in layers {
-            for subsystem in subsystems.iter().filter(|subsystem| subsystem.layers().contains(&layer)) {
-                subsystem.encode(layer, pass, context);
-            }
-        }
-    };
+/// Records what comes before the frame's own passes: what the subsystems
+/// draw into images of their own, and the shadows' passes where the frame
+/// has them (what casts into each window of the light, then the ground's
+/// mask). The world's pass and the overlay's follow (`Output::draw`).
+pub fn prepare(device: &Device, frame: &Frame, targets: &crate::shadow_pass::ShadowTargets, layers: &FrameLayers, context: &FrameContext, subsystems: &[&mut dyn RenderSubsystem]) {
     for subsystem in subsystems {
         subsystem.prepare(device, frame, context);
     }
-    if layers.shadows {
-        let targets = picture.shadows;
-        // A window whose map holds what the frame reads is not drawn again.
-        let windows = [RenderLayer::ShadowCasters, RenderLayer::FarShadowCasters];
-        for (window, layer) in windows.into_iter().enumerate().filter(|(window, _)| layers.shadow_windows[*window]) {
-            let mut pass = Pass::begin_side(device, frame, targets.caster_pass(), targets.map_targets(), window, [0.0; 4]);
-            encode(&[layer], &mut pass);
-        }
-        // The roofs from above, then how much of the sky they block, before the mask that reads it.
-        if let Some(heights) = targets.shade_heights().filter(|_| layers.ground_shade) {
-            {
-                let mut pass = Pass::begin_side(device, frame, targets.caster_pass(), heights, 0, [0.0; 4]);
-                encode(&[RenderLayer::GroundShadeCasters], &mut pass);
-            }
-            targets.record_shade_coverage(device, frame);
-        }
-        // Lit where the mask's triangle leaves a pixel, which it does nowhere.
-        let mut pass = Pass::begin_side(device, frame, targets.mask_pass(), targets.mask_targets(), 0, [1.0; 4]);
-        encode(&[RenderLayer::GroundShadowMask], &mut pass);
+    if !layers.shadows {
+        return;
     }
-    let mut pass = Pass::begin(device, frame, picture.pass, picture.targets, picture.index, picture.clear_color);
-    encode(&layers.world, &mut pass);
-    pass.begin_overlay();
-    encode(&layers.overlay, &mut pass);
+    // A window whose map holds what the frame reads is not drawn again.
+    let windows = [RenderLayer::ShadowCasters, RenderLayer::FarShadowCasters];
+    for (window, layer) in windows.into_iter().enumerate().filter(|(window, _)| layers.shadow_windows[*window]) {
+        let mut pass = Pass::begin_side(device, frame, targets.caster_pass(), targets.map_targets(), window, [0.0; 4]);
+        encode(&[layer], &mut pass, context, subsystems);
+    }
+    // The roofs from above, then how much of the sky they block, before the mask that reads it.
+    if let Some(heights) = targets.shade_heights().filter(|_| layers.ground_shade) {
+        {
+            let mut pass = Pass::begin_side(device, frame, targets.caster_pass(), heights, 0, [0.0; 4]);
+            encode(&[RenderLayer::GroundShadeCasters], &mut pass, context, subsystems);
+        }
+        targets.record_shade_coverage(device, frame);
+    }
+    // Lit where the mask's triangle leaves a pixel, which it does nowhere.
+    let mut pass = Pass::begin_side(device, frame, targets.mask_pass(), targets.mask_targets(), 0, [1.0; 4]);
+    encode(&[RenderLayer::GroundShadowMask], &mut pass, context, subsystems);
 }

@@ -38,6 +38,7 @@ import io.github.artembobkin.immersivemap.engine.CameraSnapshot
 import io.github.artembobkin.immersivemap.engine.MapEngineException
 import io.github.artembobkin.immersivemap.engine.PathFollowBearing
 import io.github.artembobkin.immersivemap.engine.PathFollowOptions
+import io.github.artembobkin.immersivemap.engine.SceneDemand
 import io.github.artembobkin.immersivemap.engine.TileGridSelection
 import io.github.artembobkin.immersivemap.engine.styleFileSpaceIsTransparent
 import java.io.IOException
@@ -177,8 +178,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         set(value) {
             if (field == value) return
             field = value
-            render.post { takeSettings(value) }
-            requestFrame()
+            // A slider on an effect that is already moving asks for no frame: the tick it has scheduled draws by it.
+            render.post { if (!takeSettings(value)) requestFrame() }
         }
 
     /** The style file the map is drawn by, with nothing set over it: [settings] of the file alone. Main thread. */
@@ -1044,12 +1045,18 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         frameRequested = false
+        // Why this frame was asked for, and nothing asked for the next one yet.
+        val asked = sceneDemand
+        sceneDemand = SceneDemand.UNCHANGED
         val woke = System.nanoTime()
         engine?.let { engine ->
             // An animation moves the camera to the frame's time, and asks for the next frame while it goes on.
             val animating = engine.advanceAnimations(frameTimeNanos / NANOS_PER_SECOND)
             if (flightCompletion != null && !engine.isFlying() && !engine.isFollowingPath()) endFlight(landed = true)
-            val tiles = engine.render()
+            // A moving camera and a map under a finger are whole frames with nothing kept. Otherwise the
+            // frame is what it was asked as: only one the clouds or the weather alone asked for draws
+            // the kept scene again, with the animation at its new time.
+            val tiles = engine.renderScene(if (forcesFrames || animating || touchDown) SceneDemand.UPDATING else asked)
             onFrameRendered?.let { listener ->
                 // The frame shows at the refresh after the one that called for it.
                 val refresh = (NANOS_PER_SECOND / (display?.refreshRate?.takeIf { it > 0f } ?: DEFAULT_REFRESH_RATE)).toLong()
@@ -1084,13 +1091,22 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             }
             if (forcesFrames || animating || touchDown) {
                 // A moving camera is drawn at every refresh of the screen, and so is the map under a finger.
-                requestFrame()
+                requestFrame(0L, SceneDemand.UPDATING)
             } else if (engine.isFading()) {
                 // The labels' fades with the camera at rest are drawn at their own rate: fewer frames, less power.
-                requestFrame(if (engine.isFadingSlowly()) fadeFrameDelayMillis else 0L)
+                requestFrame(if (engine.isFadingSlowly()) fadeFrameDelayMillis else 0L, SceneDemand.UPDATING)
             } else if (engine.isLoading()) {
-                // Tiles are on their way: a frame a little later takes in the ones that landed.
-                requestFrame(LOADING_FRAME_DELAY_MILLIS)
+                // Tiles are on their way: a frame a little later takes in the ones that landed,
+                // or sooner the next one of the clouds or the weather. A whole frame either way.
+                val delay = if (engine.isPostProcessingActive()) minOf(LOADING_FRAME_DELAY_MILLIS, fadeFrameDelayMillis) else LOADING_FRAME_DELAY_MILLIS
+                requestFrame(delay, SceneDemand.INVALIDATED)
+            } else if (engine.isPostProcessingActive()) {
+                // The clouds drift and the rain falls with the camera at rest, at the fades' rate,
+                // over the scene the last whole frame left: nothing of the map is drawn again. A tile
+                // that failed is asked for again only by a whole frame, the one due when its pause is over.
+                val retry = engine.retryAfterMillis()
+                val whole = retry != null && retry <= fadeFrameDelayMillis
+                requestFrame(fadeFrameDelayMillis, if (whole) SceneDemand.INVALIDATED else SceneDemand.UNCHANGED)
             } else {
                 // Nothing is on its way, and a tile that failed is asked for again only by a
                 // frame: the one drawn when its pause is over. Without it the hole stays until
@@ -1192,21 +1208,35 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
     }
 
-    /** Draws by other settings from now on, making the engine when a surface waited for them. Render thread. */
-    private fun takeSettings(settings: ImmersiveMapSettings?) {
+    /**
+     * Draws by other settings from now on, making the engine when a surface waited for them.
+     * True when the animation on screen took them as it goes (the weather's or the clouds'
+     * slider) and no frame need be asked for: the scene kept under it stays. Render thread.
+     */
+    private fun takeSettings(settings: ImmersiveMapSettings?): Boolean {
+        val before = style
         style = settings
+        val drawing = engine
+        if (drawing != null && before != null && settings != null) {
+            // The weather and the post-processing's switch are in no style file: none is read for them.
+            if (before.hasFileOf(settings)) return drawing.setPostProcessingState(settings.postProcessingState())
+            val coverage = before.cloudCoverageAloneOf(settings)
+            if (coverage != null && drawing.updateCloudCoverage(coverage)) return true
+            // The engine keeps the app's part through the file it takes below.
+            drawing.setPostProcessingState(settings.postProcessingState())
+        }
         val bytes = readStyle()
         // Where the map is drawn is the settings' to say, and is another surface.
         val transparent = bytes != null && styleFileSpaceIsTransparent(bytes)
         if (drawsTransparent != transparent) {
             drawsTransparent = transparent
             main.post { showMapOn(transparent) }
-            return
+            return false
         }
         val current = engine
         if (current == null) {
             makeEngine()
-            return
+            return false
         }
         val taken = bytes?.let { file ->
             try {
@@ -1230,6 +1260,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             // With no file to draw by there is no map: the reason stands in its place.
             null -> destroyEngine()
         }
+        return false
     }
 
     /** Whether a frame is drawn at every refresh with nothing moving (`renderLoop.forceContinuousRendering`). Render thread only. */
@@ -1242,6 +1273,15 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
      * interval on a screen of any rate. Render thread only.
      */
     private var fadeFrameDelayMillis = 0L
+
+    /**
+     * Why the next frame is asked for, as far as the scene goes: the strongest reason of the
+     * requests since the last frame. Whatever asks for a frame from outside the loop (a setting,
+     * a pin, a tile that landed, a gesture's end) asks for a whole one, and only the loop's own
+     * request for the next tick of the clouds or the weather leaves the scene as it is. Render
+     * thread only.
+     */
+    private var sceneDemand = SceneDemand.INVALIDATED
 
     /** Takes what the view itself goes by of the style file the engine draws by. Render thread. */
     private fun readSettings(engine: ImmersiveMapEngine) {
@@ -1297,7 +1337,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             } else {
                 ImmersiveMapEngine(
                     window, context.cacheDir.absolutePath, surfaceWidth, surfaceHeight, density, bytes, systemLanguage(),
-                    OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModels.read(context),
+                    OverviewArchive.read(context), LabelImages.of(context), SystemFonts, TreeModels.read(context), CloudMask.read(context),
                 )
             }
         } catch (failure: MapEngineException) {
@@ -1307,6 +1347,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
         val made = engine ?: return
         report(null)
+        // The weather and the post-processing's switch are in no style file.
+        style?.let { made.setPostProcessingState(it.postProcessingState()) }
         readSettings(made)
         givePending(made)
         // A new engine has the file's labels: it takes what the app's code set over them.
@@ -1410,9 +1452,14 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     /** Asks for one frame at the next vsync. Any thread. */
     fun requestFrame() = requestFrame(0L)
 
-    /** Asks for one frame at the first vsync [delayMillis] from now. */
-    private fun requestFrame(delayMillis: Long) {
+    /**
+     * Asks for one frame at the first vsync [delayMillis] from now, a whole one unless [demand]
+     * says the scene stands as the last frame left it.
+     */
+    private fun requestFrame(delayMillis: Long, demand: SceneDemand = SceneDemand.INVALIDATED) {
         render.post {
+            // The strongest reason stands: a tick of the weather does not make a whole frame of one that was asked for.
+            if (demand.ordinal < sceneDemand.ordinal) sceneDemand = demand
             if (engine == null || parked) return@post
             val choreographer = Choreographer.getInstance()
             // A frame waiting a little for tiles gives way to one wanted at the next vsync: a drag
