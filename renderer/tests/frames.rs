@@ -1520,10 +1520,31 @@ fn pixels_apart(a: &[u8], b: &[u8], tolerance: u8) -> usize {
 /// A whole frame the host asks for with the map at rest: drawn until the
 /// tiles are in, then once more as the frame that is kept for the ticks
 /// of the post-processing's animation.
+///
+/// Without the fixtures the tiles' archive is not there. A tile that failed
+/// is asked for again by the first whole frame after its pause, which may be
+/// the kept one, and no tick is drawn over a tile on its way. So the frame
+/// is drawn again until it leaves nothing loading: the pause grows with
+/// each failure, past the time a frame takes.
 fn resting_frame(engine: &mut MapEngine) {
-    frame_with_tiles(engine);
-    engine.render_scene(SceneDemand::Invalidated).expect("a frame");
-    assert_eq!(engine.device().complaints(), 0, "the kept frame is not valid: the log says why");
+    let started = Instant::now();
+    loop {
+        frame_with_tiles(engine);
+        engine.render_scene(SceneDemand::Invalidated).expect("a frame");
+        assert_eq!(engine.device().complaints(), 0, "the kept frame is not valid: the log says why");
+        if !engine.is_loading() && !engine.is_fading() {
+            return;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "the map did not come to rest in a minute");
+    }
+}
+
+/// Keeps the scene again where the whole frame that kept it left a tile
+/// on its way (`resting_frame`): the ticks are drawn over a map at rest.
+fn come_to_rest(engine: &mut MapEngine) {
+    if engine.is_loading() || engine.is_fading() {
+        resting_frame(engine);
+    }
 }
 
 /// A frame asked for by the post-processing alone, and its picture.
@@ -1559,6 +1580,7 @@ fn a_tick_of_the_clouds_draws_over_the_kept_globe_what_a_whole_frame_draws() {
     assert_eq!(ticking.animation_ticks(), 0, "nothing to draw a tick over");
     // The world, the smoothed world under the clouds and the pins over them.
     assert_eq!(ticking.post_processing_pictures(), 3);
+    come_to_rest(&mut ticking);
 
     let draws = ticking.cloud_draws();
     let ticked = tick(&mut ticking, 450.0);
@@ -1754,7 +1776,7 @@ fn the_weather_turns_with_the_picture() {
         assert!(engine.is_post_processing_active());
         let whole = engine.read_pixels().expect("offscreen");
         // And a tick over the kept scene, turned as the frame is.
-        engine.render_scene(SceneDemand::Invalidated).expect("a frame");
+        resting_frame(&mut engine);
         engine.set_frame_time(Some(130.0));
         engine.render_scene(SceneDemand::Unchanged).expect("a tick");
         assert_eq!((engine.animation_ticks(), engine.device().complaints()), (1, 0));
