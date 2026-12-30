@@ -1618,12 +1618,11 @@ class ImmersiveMapSettings private constructor(
 
     /**
      * The finished world smoothed along its edges (FXAA), before the
-     * weather, the labels and the pins, which stay sharp over it. On in
+     * weather, the labels and the pins, which stay sharp over it. Off in
      * the engine's style files: the map's own lines are smoothed where
      * they are drawn, and this softens the outlines of the buildings for
      * one more draw over every pixel and a picture of the map's size to
-     * draw the world into first. A map without it has neither:
-     * `fxaa(false)` turns it off.
+     * draw the world into first. A map without it has neither.
      */
     fun fxaa(isEnabled: Boolean = true) = changed("postProcessing.fxaaEnabled" to isEnabled.json())
 
@@ -1647,7 +1646,7 @@ class ImmersiveMapSettings private constructor(
 
     /**
      * The clouds of the globe: a layer of them drifting over the planet,
-     * under the map's names and the pins, lit by the globe's sun. On in
+     * under the map's names and the pins, lit by the globe's sun. Off in
      * the engine's style files. [coverage] is how much of the globe they
      * cover, from 0 for none to 1, and null leaves either as it is. They
      * show on the globe alone, fading away as the camera comes down to
@@ -1655,8 +1654,8 @@ class ImmersiveMapSettings private constructor(
      * the labels' fades ([renderLoopSettings]) with the camera at rest. A
      * resting globe is not drawn again for them: the finished world and
      * the labels over it are kept, and only the clouds are drawn between
-     * the two. `clouds(false)` gives a still globe that draws nothing
-     * until it is moved. The picture is an archived one of the whole
+     * the two. Without them a still globe draws nothing until it is
+     * moved. The picture is an archived one of the whole
      * planet's clouds (NASA's Blue Marble), and not the weather of the
      * day. Independent of [weather].
      */

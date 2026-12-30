@@ -530,12 +530,12 @@ mod tests {
     /// The clouds are planned while they are on with a coverage above none, and never without the host's cover.
     #[test]
     fn the_clouds_run_by_their_switch_and_their_coverage() {
-        let day = crate::settings::day().post_processing();
+        let clouded = PostProcessingSettings { clouds_enabled: true, ..crate::settings::day().post_processing() };
         let effect = CloudEffect::new(None);
-        assert!(effect.is_enabled(&day));
-        assert!(!effect.is_enabled(&PostProcessingSettings { clouds_enabled: false, ..day }));
-        assert!(!effect.is_enabled(&PostProcessingSettings { cloud_coverage: 0.0, ..day }));
-        assert!(!effect.is_enabled(&PostProcessingSettings { cloud_coverage: f64::NAN, ..day }));
+        assert!(effect.is_enabled(&clouded));
+        assert!(!effect.is_enabled(&PostProcessingSettings { clouds_enabled: false, ..clouded }));
+        assert!(!effect.is_enabled(&PostProcessingSettings { cloud_coverage: 0.0, ..clouded }));
+        assert!(!effect.is_enabled(&PostProcessingSettings { cloud_coverage: f64::NAN, ..clouded }));
         // No scene, no clouds: they are tied to the camera.
         assert_eq!(effect.visibility(None), 0.0);
     }

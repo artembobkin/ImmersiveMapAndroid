@@ -1061,7 +1061,7 @@ fn tick(engine: &mut MapEngine, time: f64) {
 #[test]
 fn a_tick_of_the_clouds_draws_them_alone_over_the_kept_globe() {
     let tiles = tile_settings().with_clouds(Arc::from(map_assets::CLOUD_MASK.bytes));
-    let clouded = MapSettings { clouds_enabled: true, cloud_coverage: 0.5, ..day() };
+    let clouded = MapSettings { clouds_enabled: true, cloud_coverage: 0.5, fxaa_enabled: true, ..day() };
     let Some(mut ticking) = engine_drawing(&tiles, &clouded) else { return };
     ticking.set_frame_time(Some(0.0));
     ticking.set_camera_position(25.0, 15.0, 1.5, 0.0, 0.0).expect("the globe");
@@ -1120,7 +1120,7 @@ fn a_tick_of_the_clouds_draws_them_alone_over_the_kept_globe() {
 #[test]
 fn rain_and_snow_tick_over_the_flat_map_and_not_over_the_globe() {
     for (weather, name) in [(Weather::Rain, "rain"), (Weather::Snow, "snow")] {
-        let stormy = MapSettings { weather, weather_intensity: 1.0, weather_wind: 0.5, ..day() };
+        let stormy = MapSettings { weather, weather_intensity: 1.0, weather_wind: 0.5, fxaa_enabled: true, ..day() };
         let (Some(mut wet), Some(mut dry)) = (engine_drawing(&tile_settings(), &stormy), engine()) else { return };
         // Tilted and turned: the camera projects the fall.
         for engine in [&mut wet, &mut dry] {
@@ -1732,8 +1732,8 @@ fn a_tile_that_failed_is_asked_for_again_when_its_pause_ends_or_the_network_retu
     assert!(!engine.network_returned(), "nothing waits on the network twice");
 }
 
-/// The shipped files smooth their frames after they are drawn (FXAA), and
-/// a running engine takes the switch both ways. What the pass does to the
+/// A frame can be smoothed after it is drawn (FXAA, off in the shipped
+/// files), and a running engine takes the switch both ways. What the pass does to the
 /// picture is judged by eye.
 #[test]
 fn a_running_engine_takes_the_smoothing_on_and_off() {
@@ -1743,7 +1743,7 @@ fn a_running_engine_takes_the_smoothing_on_and_off() {
     engine.set_camera_position(55.752, 37.618, 15.9, 0.4, 1.0).expect("the city");
     frame_with_tiles(&mut engine);
     assert_eq!(engine.post_processing_pictures(), 0, "unsmoothed, the world goes straight into the target");
-    engine.set_settings(&day());
+    engine.set_settings(&MapSettings { fxaa_enabled: true, ..day() });
     validated_frame(&mut engine);
     assert_eq!(engine.post_processing_pictures(), 1, "the world's picture, which FXAA reads");
     engine.set_settings(&unsmoothed);
@@ -1759,9 +1759,9 @@ fn a_running_engine_takes_the_glow_on_and_off() {
     let Some(mut engine) = engine() else { return };
     engine.set_camera_position(55.752, 37.618, 15.9, 0.4, 1.0).expect("the city");
     frame_with_tiles(&mut engine);
-    let smoothed = engine.post_processing_pictures();
+    let plain = engine.post_processing_pictures();
     // A low threshold, so the day's pale ground glows too and the test needs no night.
-    let glowing = MapSettings { bloom_enabled: true, bloom_threshold: 0.3, bloom_intensity: 1.0, ..day() };
+    let glowing = MapSettings { bloom_enabled: true, bloom_threshold: 0.3, bloom_intensity: 1.0, fxaa_enabled: true, ..day() };
     engine.set_settings(&glowing);
     validated_frame(&mut engine);
     // Without FXAA the glow's last pass is its own.
@@ -1774,7 +1774,7 @@ fn a_running_engine_takes_the_glow_on_and_off() {
     assert_eq!(engine.post_processing_pictures(), 0, "no glow at no intensity: the world goes straight into the target");
     engine.set_settings(&day());
     validated_frame(&mut engine);
-    assert_eq!(engine.post_processing_pictures(), smoothed);
+    assert_eq!(engine.post_processing_pictures(), plain);
 }
 
 #[test]

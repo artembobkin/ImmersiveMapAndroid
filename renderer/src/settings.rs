@@ -1558,15 +1558,15 @@ mod tests {
         assert_eq!(resolved(None, None), 15, "the hosted tiles' depth until the header is read");
     }
 
-    /// The globe's clouds are the file's: on and half the globe in the
-    /// files the engines ship, and whatever an app's code sets over them.
+    /// The globe's clouds are the file's: off in the files the engines
+    /// ship, with half the globe for when they are turned on, and whatever an app's code sets over them.
     #[test]
     fn the_clouds_are_the_files() {
         for settings in [MapSettings::day("en"), MapSettings::night("en")] {
-            assert_eq!((settings.clouds_enabled, settings.cloud_coverage, settings.post_processing().has_clouds()), (true, 0.5, true));
+            assert_eq!((settings.clouds_enabled, settings.cloud_coverage, settings.post_processing().has_clouds()), (false, 0.5, false));
         }
         let read = |changes: &[(String, String)]| MapSettings::from_style_file(&style_file_with(map_style_file::presets::DAY_FILE, changes).expect("the day's file with other clouds"), "en").expect("read back");
-        let thin = read(&[change("postProcessing.cloudCoverage", "0.25")]);
+        let thin = read(&[change("postProcessing.cloudsEnabled", "true"), change("postProcessing.cloudCoverage", "0.25")]);
         assert_eq!((thin.clouds_enabled, thin.cloud_coverage, thin.post_processing().has_clouds()), (true, 0.25, true));
         // Off, they cover nothing, whatever the coverage says.
         let off = read(&[change("postProcessing.cloudsEnabled", "false"), change("postProcessing.cloudCoverage", "0.75")]);
