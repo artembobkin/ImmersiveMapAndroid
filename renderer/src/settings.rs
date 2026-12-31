@@ -29,7 +29,7 @@ use crate::versioned_tiles::source::Location;
 /// The map's hosted tiles as one archive (the Swift
 /// `ImmersiveMapTilesService.tileArchiveURL`). Its zoom 16 is buildings and
 /// models alone (`MapSettings::deepest_ground_zoom`).
-const HOSTED_ARCHIVE_URL: &str = "https://tiles.immersivemap.dev/20261231.pmtiles";
+const HOSTED_ARCHIVE_URL: &str = "https://tiles.immersivemap.dev/map.pmtiles";
 
 /// How a gesture of the host turns into a move of the camera, beyond what
 /// the camera state itself reads (`CameraSettings`): the style file's
