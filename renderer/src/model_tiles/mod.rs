@@ -54,7 +54,7 @@ pub mod lighting;
 pub mod parts;
 pub mod surfaces;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -133,6 +133,8 @@ pub struct ModelTileMesh {
     models: Vec<(String, Run)>,
     /// The same runs, each with the cell of the tile's buildings its model stands in.
     places: Vec<(Run, usize)>,
+    /// The cells each of the tile's models stands in, as a mask, by its id.
+    model_cells: BTreeMap<String, u64>,
     /// `None` for a tile whose every model draws by its parts.
     buffers: Option<(Buffer, Buffer)>,
     /// The meshes the tile's models cast their own shadows by, `None` for a tile none of whose models casts one.
@@ -231,6 +233,10 @@ impl ModelTileMesh {
         let ground = tile.into();
         let mut places: Vec<(Run, usize)> = contents.models.iter().map(|model| (model.first_index as u32..(model.first_index + model.index_count) as u32, building_cells::cell_of(&ground, model.latitude, model.longitude))).collect();
         places.sort_by_key(|(run, _)| run.start);
+        let mut model_cells: BTreeMap<String, u64> = BTreeMap::new();
+        for model in &contents.models {
+            *model_cells.entry(model.id.clone()).or_default() |= 1 << building_cells::cell_of(&ground, model.latitude, model.longitude);
+        }
         let shadow_models =
             shadow_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_shadow_index, model.shadow_index_count, [model.bounds_minimum, model.bounds_maximum], model.first_index)), contents.shadow_indices.len());
         let (instances, part_load) = match parts {
@@ -263,6 +269,7 @@ impl ModelTileMesh {
             model_ids: contents.models.iter().map(|model| model.id.clone()).collect(),
             models,
             places,
+            model_cells,
             buffers: if draws_painted { Some((vertices(&contents.vertices)?, indices(&contents.indices)?)) } else { None },
             shadow,
             instances,
@@ -642,9 +649,13 @@ impl ModelTilesSubsystem {
             // boxes, of this tile alone: a tile of another zoom may draw
             // the same house over the cell beside it.
             let left_out = mesh.part_owners().filter(|_| is_past(mesh));
-            if named.insert(mesh.tile) {
+            if named.insert((mesh.tile, cells)) {
                 // Only the houses the frame draws stand in for their buildings.
-                drawn_models.extend(mesh.model_ids.iter().filter(|id| left_out.is_none_or(|owners| !owners.contains(*id))).cloned());
+                // A tile with finer ones in it answers for the models of its
+                // own cells alone, or a building over a finer tile without its
+                // model would go with nothing in its place.
+                let own = mesh.model_cells.iter().filter(|(_, places)| *places & cells != 0).map(|(id, _)| id);
+                drawn_models.extend(own.filter(|id| left_out.is_none_or(|owners| !owners.contains(*id))).cloned());
             }
             let is_excluded = |id: &String| self.hidden.contains(id) || left_out.is_some_and(|owners| owners.contains(id));
             // Without the models the app has hidden, and not at all when those are all it holds.
