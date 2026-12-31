@@ -54,8 +54,8 @@ pub struct FrameContext<'a> {
     pub animated_zoom: f64,
     /// The frame's view of the shared core: presentation, render camera, coverage.
     pub view: &'a View<'a>,
-    /// The building tiles the frame draws, with the models in them, and where
-    /// (`FlatTilesSubsystem::place_buildings`): none off the flat map.
+    /// The tiles whose buildings and models the frame draws, and where
+    /// (`FlatTilesSubsystem::plan_tiles`): none off the flat map.
     pub buildings: &'a [PlacedBuildings],
     /// The projection-view the GPU draws with, its depth in the GPU's range.
     pub projection_view: [f32; 16],
@@ -75,7 +75,7 @@ pub struct FrameContext<'a> {
     pub ground_fog: crate::ground_fog::GroundFogUniform,
     /// The fog the buildings draw with: the ground's, or none where it does not veil them (`GroundFogSettings::veils_buildings`).
     pub building_fog: crate::ground_fog::GroundFogUniform,
-    /// What the models of the building tiles are lit by at the frame's darkness (`MapEngine::darkness`).
+    /// What the models of the map's buildings are lit by at the frame's darkness (`MapEngine::darkness`).
     pub model_lighting: crate::model_tiles::lighting::ModelTileLightingUniform,
     /// The world's depth, which the overlay may read at its own pixels.
     pub scene_depth: &'a Image,

@@ -6,7 +6,8 @@
 //! the canonical slot order, each span 256-byte aligned) in one buffer, and
 //! the views the drawers read: the ground, the road buckets and the bridge
 //! overlay, each with its style tables bound as storage, and the trees. The
-//! buildings are not in it: they come in tiles of their own (`building_tiles`).
+//! tile's buildings and models lie beside it in buffers of their own
+//! (`building_tiles::BuildingTileContents`), made with it and freed with it.
 //!
 //! The thread that parsed the tile makes it (`TileMaker`): the phone's one
 //! memory is written from there, and the thread that draws the frames is
@@ -18,6 +19,7 @@ use ash::vk;
 use tile_parse::unification::{ARENA_SPAN_ALIGNMENT, ArenaSpan, GroundStyleRun, RUN_FLATTENED, TileArenaMeta};
 
 use crate::labels::tile_labels::{LabelRuns, TileLabels};
+use super::building_tiles::{BuildingTileContents, BuildingTileMaker};
 use crate::vulkan::{Buffer, Device, Group, GroupLayout, Resource, VulkanError};
 
 /// The road structures and roles in the arena's order (the web's
@@ -123,9 +125,17 @@ pub struct GpuTile {
     pub trees: Option<TreeGeometry>,
     /// The tile's labels: their records, run styles and runs in the arena.
     pub labels: Arc<TileLabels>,
+    /// The buildings and models of the tile's place, `None` where it has
+    /// neither, under zoom 11 and on a map without buildings.
+    pub buildings: Option<Arc<BuildingTileContents>>,
 }
 
 impl GpuTile {
+    /// The bytes the tile holds on the GPU, its buildings and models with it.
+    pub fn cost(&self) -> u64 {
+        self.byte_length + self.buildings.as_ref().map_or(0, |buildings| buildings.cost())
+    }
+
     /// A road bucket by its structure and role, in the arena's orders.
     pub fn road(&self, structure: usize, role: usize) -> &GpuGeometryLayer {
         &self.roads[structure * ROAD_ROLES + role]
@@ -186,13 +196,16 @@ pub struct TileMaker {
     pub device: Arc<Device>,
     /// A layer's style tables (`TileLayouts::styles`).
     pub styles: GroupLayout,
+    /// Makes the tiles' buildings and models.
+    pub buildings: BuildingTileMaker,
 }
 
 impl TileMaker {
     /// Writes a prepared tile where the GPU reads it and makes its layers'
     /// views. Fails when the spans do not fit the arena, or there is no
-    /// memory for it: the tile is then taken as unreadable.
-    pub fn make(&self, arena: &[u8], meta: TileArenaMeta) -> Result<GpuTile, ArenaMismatch> {
+    /// memory for it: the tile is then taken as unreadable. `buildings` is
+    /// what the tile's building part was made into (`BuildingTileMaker::contents`).
+    pub fn make(&self, arena: &[u8], meta: TileArenaMeta, buildings: Option<BuildingTileContents>) -> Result<GpuTile, ArenaMismatch> {
         if meta.spans.len() <= TREES_SPAN {
             return Err(ArenaMismatch(format!("{} spans, fewer than the geometry layers' and the trees' {}", meta.spans.len(), TREES_SPAN + 1)));
         }
@@ -235,6 +248,6 @@ impl TileMaker {
             quarter_starts: meta.tree_quarter_starts.clone(),
         });
         let labels = TileLabels::new(buffer.clone(), meta.labels, label_runs);
-        Ok(GpuTile { byte_length: buffer.size(), buffer, ground, roads, bridge_overlay, trees, labels })
+        Ok(GpuTile { byte_length: buffer.size(), buffer, ground, roads, bridge_overlay, trees, labels, buildings: buildings.map(Arc::new) })
     }
 }

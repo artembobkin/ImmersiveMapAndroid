@@ -17,7 +17,10 @@
 //! GPU: a CPU read of the mapped arena can stall a phone for a whole frame.
 //!
 //! A working buffer is built in the frame the hidden buildings change and
-//! kept for as long as its tile lives. With nothing hidden (the models are
+//! kept for as long as its tile lives. The models that came or went reach
+//! only the tiles that name them: a city's hundreds of drawn models change
+//! with every tile that lands, and a tile with none of theirs is not looked
+//! at again. With nothing hidden (the models are
 //! gone, or not shown yet) the tile draws its own indices, and the working
 //! buffer waits: the same buildings hidden again cost nothing. The world
 //! pass and the shadow casters have buffers of their own: a building a model
@@ -40,10 +43,10 @@ use crate::vulkan::{Buffer, Device, Frame};
 pub enum HiddenIndices {
     /// The tile's own indices, whole: it holds no hidden building.
     Whole,
-    /// The working buffer, from its start, and where each quarter starts in
+    /// The working buffer, from its start, and where each cell starts in
     /// it, the count last (empty for a tile kept whole). `id` is one for
     /// each buffer made.
-    Working { id: u64, buffer: Buffer, index_count: u32, quarter_starts: Vec<u32> },
+    Working { id: u64, buffer: Buffer, index_count: u32, cell_starts: Vec<u32> },
     /// Nothing: every building of the tile is hidden, or the working buffer could not be made.
     Nothing,
 }
@@ -61,8 +64,8 @@ impl HiddenIndices {
 
 struct Entry {
     tile: Weak<BuildingTile>,
-    /// The hidden set the entry was last checked against.
-    generation: u64,
+    /// Whether a model the tile names came or went since the entry was checked.
+    is_stale: bool,
     /// The runs the working buffer holds, `None` for a tile that draws whole.
     runs: Option<Vec<IndexRun>>,
     indices: HiddenIndices,
@@ -74,10 +77,10 @@ pub struct HiddenBuildingIndexBuffers {
     /// The models drawn when one last was.
     models: Arc<BTreeSet<String>>,
     is_hiding: bool,
-    /// Moves on when the hidden buildings change: an entry of an older generation is checked again before it answers.
-    generation: u64,
     made: u64,
     entries: HashMap<u64, Entry>,
+    /// The tiles among the entries that name each model.
+    tiles_by_model: HashMap<String, Vec<u64>>,
     /// Only a renderer can record a transfer. A standalone caller of
     /// `indices` still gets a filled buffer immediately.
     pending: Option<Mutex<HashMap<u64, IndexCopy>>>,
@@ -101,14 +104,26 @@ impl HiddenBuildingIndexBuffers {
     /// lets go of the buffers of the tiles that are gone. With no models the
     /// last ones are kept, and the working buffers with them, for their return.
     pub fn update(&mut self, models: &Arc<BTreeSet<String>>) {
+        let held = self.entries.len();
         self.entries.retain(|_, entry| entry.tile.strong_count() > 0);
+        if self.entries.len() != held {
+            let entries = &self.entries;
+            self.tiles_by_model.retain(|_, tiles| {
+                tiles.retain(|tile| entries.contains_key(tile));
+                !tiles.is_empty()
+            });
+        }
         if let Some(pending) = &mut self.pending {
             pending.get_mut().expect("the index copies").retain(|id, _| self.entries.contains_key(id));
         }
         self.is_hiding = !models.is_empty();
         if self.is_hiding && !Arc::ptr_eq(models, &self.models) && **models != *self.models {
+            for tile in self.models.symmetric_difference(models).filter_map(|model| self.tiles_by_model.get(model)).flatten() {
+                if let Some(entry) = self.entries.get_mut(tile) {
+                    entry.is_stale = true;
+                }
+            }
             self.models = models.clone();
-            self.generation += 1;
         }
     }
 
@@ -117,17 +132,24 @@ impl HiddenBuildingIndexBuffers {
         if !self.is_hiding || tile.model_ranges.is_empty() {
             return HiddenIndices::Whole;
         }
-        if let Some(entry) = self.entries.get(&tile.id).filter(|entry| entry.generation == self.generation) {
+        if let Some(entry) = self.entries.get(&tile.id).filter(|entry| !entry.is_stale) {
             return entry.indices.clone();
         }
         let runs = index_runs(&tile.model_ranges, tile.index_count, &self.models);
         if let Some(entry) = self.entries.get_mut(&tile.id).filter(|entry| entry.runs == runs) {
             // Another set of models that takes the same buildings out of this tile: its working buffer stands.
-            entry.generation = self.generation;
+            entry.is_stale = false;
             return entry.indices.clone();
         }
         let indices = self.make_indices(device, tile, runs.as_deref());
-        self.entries.insert(tile.id, Entry { tile: Arc::downgrade(tile), generation: self.generation, runs, indices: indices.clone() });
+        if self.entries.insert(tile.id, Entry { tile: Arc::downgrade(tile), is_stale: false, runs, indices: indices.clone() }).is_none() {
+            for model in tile.model_ranges.keys() {
+                match self.tiles_by_model.get_mut(model) {
+                    Some(tiles) => tiles.push(tile.id),
+                    None => drop(self.tiles_by_model.insert(model.clone(), vec![tile.id])),
+                }
+            }
+        }
         indices
     }
 
@@ -137,7 +159,7 @@ impl HiddenBuildingIndexBuffers {
             copies.remove(&tile.id);
         }
         let Some(runs) = runs else { return HiddenIndices::Whole };
-        let layout = working_layout(runs, &tile.quarter_index_starts);
+        let layout = working_layout(runs, &tile.cell_index_starts);
         if layout.index_count == 0 {
             return HiddenIndices::Nothing;
         }
@@ -161,7 +183,7 @@ impl HiddenBuildingIndexBuffers {
         match buffer {
             Ok(buffer) => {
                 self.made += 1;
-                HiddenIndices::Working { id: self.made, buffer, index_count: layout.index_count, quarter_starts: layout.quarter_starts }
+                HiddenIndices::Working { id: self.made, buffer, index_count: layout.index_count, cell_starts: layout.cell_starts }
             }
             Err(error) => {
                 log::error!("{name}: {error}");

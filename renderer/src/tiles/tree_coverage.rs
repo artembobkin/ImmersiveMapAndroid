@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Which of the map's tiles draw their trees, and in which quarters. The
-//! trees come in the map's tiles and follow the ground those draw, unlike
-//! the buildings, which come in tiles of their own (`building_tiles`).
+//! trees follow the ground the map's tiles draw. The buildings of the same
+//! tiles are cut finer, by cells (`map_frame::buildings::coverage`).
 
 use std::collections::{HashMap, HashSet};
 

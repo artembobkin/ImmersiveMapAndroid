@@ -1,7 +1,7 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
-//! The parts the generated houses of a building tile repeat (the Swift
+//! The parts the generated houses of a tile repeat (the Swift
 //! `ModelTileInstanceMesh`, `ModelTilePartLoad` and `ModelPartLibrary`): a
 //! window's surround, a rail, a fire escape. A tile may carry them beside
 //! its models (`model_tile::instances`, the field 17 of the tile): each

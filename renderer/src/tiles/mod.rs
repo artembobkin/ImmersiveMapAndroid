@@ -6,7 +6,7 @@
 //! stand-ins while they load (the core's `map_frame::planner`), and drawn
 //! with the web's shaders and in the web's order (`pipelines`, `subsystem`),
 //! the trees standing on them (`trees`) and the buildings (`buildings`),
-//! which come in tiles of their own (`building_tiles`).
+//! which come in the same tiles with their models (`building_tiles`).
 
 pub mod archive;
 pub mod building_tiles;

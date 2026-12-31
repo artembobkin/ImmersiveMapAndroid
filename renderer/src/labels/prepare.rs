@@ -483,7 +483,7 @@ impl BaseLabelPrepare {
         };
         let mut out = LabelProjectionOutputs { horizon_visible: &mut self.horizon_visible, perspective_scales: &mut self.perspective_scales, anchors: &mut self.anchors, on_roofs: &mut self.on_roofs };
         if frame.flat {
-            project_flat_labels(&mut self.cache, &projection, &frame.flat_render_state, &frame.roofs.coverage, frame.ground(), spans, &mut out);
+            project_flat_labels(&mut self.cache, &projection, &frame.flat_render_state, frame.roofs, frame.ground(), spans, &mut out);
         } else {
             // The sphere's frame constants; its world matrix does not depend on the camera.
             let constants = GlobeFrameConstants::new(&frame.globe, &map_geo::matrix::IDENTITY);

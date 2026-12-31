@@ -34,13 +34,24 @@
 //! (`tile_parse::prepared_labels`), the text the atlases can draw, as the
 //! web's worker does.
 //!
+//! From zoom 11 on a tile carries the buildings and the models of its place
+//! (`model_tile::building_tile::building_part`). The worker that parses the
+//! ground parses them too and writes all of it where the GPU reads it, so a
+//! tile lands whole and no frame waits on its megabytes. A tile the app gives
+//! (`MapEngine::set_local_tiles`) takes the place of that part. The disk
+//! keeps the tile's bytes, so neither the switch of the buildings nor a given
+//! tile needs another file there.
+//!
 //! The workers run other work beside the map's tiles (`TileJobs`): the
 //! ground relief's terrain tiles are fetched and decoded on them
 //! (`relief::store::GroundReliefURLTerrainSource`), as the web's workers
 //! load terrain beside the tiles, with the same disk cache.
 
+use super::building_tiles::{self, ReadTile, Unmade};
 use super::gpu::{GpuTile, TileMaker, label_runs};
 use crate::labels::system_glyphs::{GlyphLease, SystemGlyphAtlas};
+use crate::settings::ModelPartLimits;
+use crate::versioned_tiles::local::{LocalTile, LocalTiles};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -52,6 +63,7 @@ use map_style::adaptation::{GlyphCoverage, TileLabelDecisions};
 use map_style::style::default::ProtomapsBasemapMapStyle;
 use map_style::style::{AnyMapStyle, MapStyleRuntime};
 use map_style::support::{LabelFallbackPolicy, LabelLanguage};
+use tile_parse::buildings::tile_parser::BuildingTileParser;
 use tile_parse::options::TileParseOptions;
 use tile_parse::parser::{PreparedTile, TileMvtParser};
 use text_layout::TextLayout;
@@ -70,6 +82,9 @@ pub fn key(tile: T) -> TileKey {
 /// A parsed tile, ready to draw.
 pub struct Prepared {
     pub tile: GpuTile,
+    /// The tag of the tile the app gave for the buildings, `None` for the
+    /// map tile's own (`LocalTile::tag`).
+    pub given: Option<String>,
     /// The tile's hold of its names' glyphs in the system's atlas, its
     /// vertices already moved to them (`TileLoader::use_system_glyphs`).
     pub glyphs: Option<GlyphLease>,
@@ -158,16 +173,26 @@ pub struct ParseSettings {
     /// the flattening's own settings, and its roads and lines take a vertex
     /// at every crossing of the grid, to rise with the terrain.
     pub ground_relief_tile_zoom: Option<i32>,
+    /// The limits of a tile's repeated parts where the map draws buildings
+    /// (`buildingTiles` names a source), `None` where it draws none: the
+    /// tiles then carry neither buildings nor models.
+    pub buildings: Option<ModelPartLimits>,
+    /// The deepest zoom whose tiles are ground, for an archive that goes on
+    /// with building tiles alone (`MapSettings::deepest_ground_zoom`), `None`
+    /// for a source whose every zoom is.
+    pub deepest_ground_zoom: Option<i32>,
 }
 
 impl ParseSettings {
     /// Whether a tile parsed with `other` is the one these settings make:
     /// the styles may differ in colours, which the frame reads from its
-    /// palette, and in nothing else.
+    /// palette, and in nothing else. The limits of a frame's parts are no
+    /// part of a tile.
     pub fn prepare_alike(&self, other: &ParseSettings) -> bool {
         // The same style is told without making its palettes.
-        let recoloured = ParseSettings { style: self.style.clone(), ..other.clone() };
-        *self == recoloured && styles_prepare_alike(&self.style, &other.style)
+        let recoloured = ParseSettings { style: self.style.clone(), buildings: self.buildings, ..other.clone() };
+        let parts = |settings: &ParseSettings| settings.buildings.map(|limits| limits.of_a_tile());
+        *self == recoloured && parts(self) == parts(other) && styles_prepare_alike(&self.style, &other.style)
     }
 }
 
@@ -320,6 +345,8 @@ struct Shared {
     cache: Option<DiskCache>,
     /// Whether the cache was checked against the archive's version, once its header was read.
     cache_checked: std::sync::Once,
+    /// The building tiles the app gave the map.
+    local: LocalTiles,
     /// The settings the workers parse with, with their revision, bumped at each change.
     settings: Mutex<(u64, ParseSettings)>,
     /// The layout the labels are set with, `None` when they cannot be laid
@@ -362,8 +389,8 @@ pub struct TileLoader {
 /// flattened as they say, or from the relief's tile zoom with the relief on.
 /// The trees stand from `tile_parse::trees::COARSEST_ZOOM`, as many a tile as the settings say,
 /// and a tile coarser than `deepest_zoom`, the tileset's deepest, keeps them
-/// by quarters. The buildings from zoom 11 on are in no tile of the map's
-/// (`building_tiles`).
+/// by quarters. Its buildings from zoom 11 on are parsed apart, of the same
+/// bytes (`building_tiles::read`).
 fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom: i32) -> TileMvtParser {
     let text = text.filter(|_| settings.labels.is_prepared);
     let labels = text.is_some();
@@ -384,6 +411,7 @@ fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom
         ground_flattening_grid_by_tile_zoom: flattening.grid_by_tile_zoom.iter().map(|(&zoom, &grid)| (zoom, clamped_grid(grid))).collect(),
         tree_minimum_source_zoom: (settings.trees_maximum_per_tile > 0).then_some(tile_parse::trees::COARSEST_ZOOM),
         tree_maximum_per_tile: settings.trees_maximum_per_tile.max(0),
+        buildings_enabled: settings.buildings.is_some(),
         ..TileParseOptions::basic(labels)
     };
     TileMvtParser::with_text_layout(runtime, decisions, options, text.cloned().unwrap_or_else(text_layout::bundled))
@@ -391,9 +419,11 @@ fn parser(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom
 
 /// The tileset's deepest zoom: the source's, an archive's once its header is
 /// read, the tiles service's until then (a tile read from the disk cache
-/// reads no header).
-fn deepest_zoom(shared: &Shared) -> i32 {
-    shared.source.max_zoom().map_or(super::buildings::PROVISIONAL_DEEPEST_ZOOM, i32::from)
+/// reads no header). An archive that goes on with building tiles alone ends
+/// where its ground does.
+fn deepest_zoom(shared: &Shared, settings: &ParseSettings) -> i32 {
+    let deepest = shared.source.max_zoom().map_or(super::buildings::PROVISIONAL_DEEPEST_ZOOM, i32::from);
+    settings.deepest_ground_zoom.map_or(deepest, |ground| deepest.min(ground))
 }
 
 /// The style's label opacity by zoom, which the label drawers read at frame time.
@@ -434,10 +464,47 @@ fn fetch(shared: &Shared, tile: T) -> Result<Vec<u8>, Outcome> {
 }
 
 /// The tile parsed from its bytes, or what became of it instead.
-fn parse(shared: &Shared, parser: &TileMvtParser, tile: T, mvt: Vec<u8>) -> Result<PreparedTile, Outcome> {
+fn parse(shared: &Shared, parsers: &Parsers, tile: T, mvt: Vec<u8>) -> Result<Parsed, Outcome> {
     let (z, x, y) = address(tile).ok_or(Outcome::Missing)?;
     let mvt = lay_overview(shared, z, x, y, mvt);
-    parser.parse(tile_parse::tile::Tile { x: tile.x, y: tile.y, z: tile.z }, &mvt).map_err(|error| Outcome::Failed(ArchiveError::Unreadable(format!("{error:?}"))))
+    let ground = parsers.ground.parse(tile.into(), &mvt).map_err(|error| Outcome::Failed(ArchiveError::Unreadable(format!("{error:?}"))))?;
+    let limits = parsers.buildings.as_ref().filter(|_| tile.z >= tile_parse::buildings::COARSEST_ZOOM);
+    let Some((parser, limits)) = limits else {
+        return Ok(Parsed { ground, buildings: None, given: None });
+    };
+    let given = shared.local.tile(tile);
+    let buildings = match &given {
+        Some(given) => building_tiles::read(parser, tile, &given.bytes, limits),
+        None => model_tile::building_tile::building_part(&mvt, tile_parse::buildings::LAYER_NAME)
+            .map_err(|error| error.to_string())
+            .and_then(|part| building_tiles::read(parser, tile, &part, limits)),
+    };
+    let buildings = buildings
+        .inspect_err(|error| log::warn!("the buildings of tile {z}/{x}/{y} cannot be read ({error}). Its ground is drawn without them and without its models."))
+        .ok();
+    Ok(Parsed { ground, buildings, given: given.map(|given: LocalTile| given.tag) })
+}
+
+/// What a worker parses with, made again as the settings change.
+struct Parsers {
+    ground: TileMvtParser,
+    /// The buildings' parser and the limits of a tile's parts, `None` on a map without buildings.
+    buildings: Option<(BuildingTileParser, ModelPartLimits)>,
+}
+
+impl Parsers {
+    fn new(settings: &ParseSettings, text: Option<&Arc<TextLayout>>, deepest_zoom: i32) -> Parsers {
+        Parsers { ground: parser(settings, text, deepest_zoom), buildings: settings.buildings.map(|limits| (building_tiles::parser(&settings.style), limits)) }
+    }
+}
+
+/// A tile parsed, before the GPU has any of it.
+struct Parsed {
+    ground: PreparedTile,
+    /// Its buildings and models, `None` where it has none or they cannot be read.
+    buildings: Option<ReadTile>,
+    /// The tag of the tile the app gave for them.
+    given: Option<String>,
 }
 
 /// Hands a tile over to the render thread and lets go of it: false when nobody is there to take it.
@@ -450,7 +517,8 @@ fn land(shared: &Shared, sender: &Sender<Landed>, landed: Landed) -> bool {
 }
 
 /// A parsed tile made one the GPU draws, its glyphs in the atlas.
-fn prepare(gpu: &LoaderGpu, mut parsed: PreparedTile) -> Outcome {
+fn prepare(gpu: &LoaderGpu, tile: T, parsed: Parsed) -> Outcome {
+    let Parsed { ground: mut parsed, buildings, given } = parsed;
     let (mut glyphs, mut glyphs_drawn, mut glyph_seconds) = (None, 0, 0.0);
     if let Some(atlas) = &gpu.glyphs
         && let Ok(runs) = label_runs(&parsed.meta)
@@ -461,8 +529,17 @@ fn prepare(gpu: &LoaderGpu, mut parsed: PreparedTile) -> Outcome {
         glyphs_drawn = drawn;
         glyph_seconds = started.elapsed().as_secs_f64();
     }
-    match gpu.maker.make(&parsed.arena, parsed.meta) {
-        Ok(tile) => Outcome::Ready(Box::new(Prepared { tile, glyphs, glyphs_drawn, glyph_seconds })),
+    let buildings = match buildings.map(|read| gpu.maker.buildings.contents(tile, read)).transpose() {
+        Ok(buildings) => buildings.flatten(),
+        Err(Unmade::Unreadable(why)) => {
+            log::warn!("the buildings of tile {}/{}/{} cannot be read ({why}). Its ground is drawn without them and without its models.", tile.z, tile.x, tile.y);
+            None
+        }
+        // The tile is one: without memory for its buildings it is asked for again whole.
+        Err(Unmade::NoMemory(why)) => return Outcome::Failed(ArchiveError::Unreadable(why)),
+    };
+    match gpu.maker.make(&parsed.arena, parsed.meta, buildings) {
+        Ok(tile) => Outcome::Ready(Box::new(Prepared { tile, given, glyphs, glyphs_drawn, glyph_seconds })),
         Err(why) => Outcome::Failed(ArchiveError::Unreadable(why.0)),
     }
 }
@@ -534,8 +611,8 @@ fn fetch_tiles(shared: Arc<Shared>, landed: Sender<Landed>) {
 /// A worker: parses the tiles, and runs the jobs beside them.
 fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
     let (mut revision, mut settings) = shared.settings.lock().expect("not poisoned").clone();
-    let mut deepest = deepest_zoom(&shared);
-    let mut parser = parser(&settings, shared.labels.as_ref(), deepest);
+    let mut deepest = deepest_zoom(&shared, &settings);
+    let mut parsers = Parsers::new(&settings, shared.labels.as_ref(), deepest);
     loop {
         let work = {
             let mut queue = shared.queue.lock().expect("not poisoned");
@@ -569,18 +646,18 @@ fn work(shared: Arc<Shared>, landed: Sender<Landed>) {
         // The settings changed since the last tile, or the archive's header
         // told its deepest zoom: this one is parsed with the new ones.
         let current = shared.settings.lock().expect("not poisoned").0;
-        if current != revision || deepest_zoom(&shared) != deepest {
+        if current != revision || deepest_zoom(&shared, &settings) != deepest {
             (revision, settings) = shared.settings.lock().expect("not poisoned").clone();
-            deepest = deepest_zoom(&shared);
-            parser = self::parser(&settings, shared.labels.as_ref(), deepest);
+            deepest = deepest_zoom(&shared, &settings);
+            parsers = Parsers::new(&settings, shared.labels.as_ref(), deepest);
             started = std::time::Instant::now();
         }
-        let parsed = parse(&shared, &parser, tile, mvt);
+        let parsed = parse(&shared, &parsers, tile, mvt);
         // Held until the tile is the loader's: it goes with the loader, not with this thread.
         let gpu = shared.gpu.read().expect("not poisoned");
         let outcome = match (gpu.as_ref(), parsed) {
             (_, Err(outcome)) => outcome,
-            (Some(gpu), Ok(parsed)) => prepare(gpu, parsed),
+            (Some(gpu), Ok(parsed)) => prepare(gpu, tile, parsed),
             (None, Ok(_)) if shared.has_gpu => return,
             (None, Ok(_)) => Outcome::Failed(ArchiveError::Unreadable("a loader without a GPU makes no tiles".to_owned())),
         };
@@ -620,6 +697,7 @@ impl TileLoader {
             overview_warned: std::sync::Once::new(),
             cache,
             cache_checked: std::sync::Once::new(),
+            local: LocalTiles::default(),
             settings: Mutex::new((0, settings)),
             labels,
             has_gpu: maker.is_some(),
@@ -743,9 +821,24 @@ impl TileLoader {
         landed
     }
 
-    /// The source's deepest zoom: an archive's once a worker has read its header.
+    /// The source's deepest zoom of ground: an archive's once a worker has read its header.
     pub fn max_zoom(&self) -> Option<u8> {
-        self.shared.source.max_zoom()
+        let deepest = self.shared.source.max_zoom()?;
+        let ground = self.shared.settings.lock().expect("not poisoned").1.deepest_ground_zoom;
+        Some(ground.and_then(|ground| u8::try_from(ground).ok()).map_or(deepest, |ground| deepest.min(ground)))
+    }
+
+    /// The building tiles the app gives the map, which the workers read in
+    /// place of what the map's tiles carry.
+    pub fn local_tiles(&self) -> &LocalTiles {
+        &self.shared.local
+    }
+
+    /// The tag of the tile the app gave for a tile's buildings, as a tile
+    /// parsed now would land with it (`Prepared::given`).
+    pub fn given_tag(&self, tile: T) -> Option<String> {
+        let carries = tile.z >= tile_parse::buildings::COARSEST_ZOOM && self.shared.settings.lock().expect("not poisoned").1.buildings.is_some();
+        carries.then(|| self.shared.local.tile(tile)).flatten().map(|given| given.tag)
     }
 
     /// What hands the workers jobs beside the map's tiles.
@@ -820,6 +913,8 @@ mod tests {
             trees_maximum_per_tile: 0,
             ground_flattening: settings.ground_flattening,
             ground_relief_tile_zoom: None,
+            buildings: Some(settings.building_tiles.part_limits),
+            deepest_ground_zoom: None,
         };
         let (day, night) = (of(crate::settings::MapSettings::day("en")), of(crate::settings::MapSettings::night("en")));
         assert_ne!(day, night);
@@ -827,7 +922,15 @@ mod tests {
         let mut toned = day.clone();
         toned.style.theme.features.building_tones = !toned.style.theme.features.building_tones;
         assert!(!day.prepare_alike(&toned));
-        assert!(!day.prepare_alike(&ParseSettings { trees_maximum_per_tile: 5, ..night }), "another setting of the parse beside the colours");
+        assert!(!day.prepare_alike(&ParseSettings { trees_maximum_per_tile: 5, ..night.clone() }), "another setting of the parse beside the colours");
+        assert!(!day.prepare_alike(&ParseSettings { buildings: None, ..night.clone() }), "the buildings off");
+        let limited = |change: fn(&mut ModelPartLimits)| {
+            let mut limits = night.buildings.expect("the shipped limits");
+            change(&mut limits);
+            ParseSettings { buildings: Some(limits), ..night.clone() }
+        };
+        assert!(day.prepare_alike(&limited(|limits| limits.frame_placements += 1)), "a frame's limits bake nothing");
+        assert!(!day.prepare_alike(&limited(|limits| limits.tile_placements += 1)));
     }
 
     fn tile(x: i32) -> T {

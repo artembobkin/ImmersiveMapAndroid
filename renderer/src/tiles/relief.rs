@@ -45,7 +45,7 @@ use crate::vulkan::{Buffer, Device, Frame, Group, GroupLayout, Pipeline, Pipelin
 
 type Runtime = GroundReliefRuntime<GroundReliefVulkanTextures, GroundReliefURLTerrainSource>;
 
-/// What names a building tile's lifts: its id (`BuildingTile::id`).
+/// What names the lifts of a tile's buildings: its id (`BuildingTile::id`).
 pub type LiftKey = u64;
 
 /// The depth bias the terrain casts with, by its slope and in steps of the

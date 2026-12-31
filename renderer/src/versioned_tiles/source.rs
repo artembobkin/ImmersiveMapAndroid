@@ -623,13 +623,13 @@ pub mod tests {
             })
         };
         let source = || VersionedTileSource::with(crate::tiles::building_tiles::KIND, Box::new(|| Archive::new(Box::new(FileRanges::new("/nonexistent/buildings.pmtiles")))), "buildings", Some(addresses()), Some(&cache), 1 << 20, false);
-        let tiles = [Tile { z: 14, x: 10707, y: 7005 }, Tile { z: 15, x: 21415, y: 14010 }];
+        let tiles = [Tile { z: 16, x: 42830, y: 28020 }, Tile { z: 16, x: 42831, y: 28021 }];
         let read = |source: &VersionedTileSource| tiles.map(|tile| match source.tile(tile) {
             Ok(Outcome::Tile(bytes)) => String::from_utf8(bytes).expect("the URL"),
             other => panic!("{other:?}"),
         });
         let first = read(&source());
-        assert_eq!(first, ["https://tiles.example.com/buildings/14/10707/7005.mvt", "https://tiles.example.com/buildings/15/21415/14010.mvt"]);
+        assert_eq!(first, ["https://tiles.example.com/buildings/16/42830/28020.mvt", "https://tiles.example.com/buildings/16/42831/28021.mvt"]);
         // A later session: the host answers 304 to both, and each has its own copy.
         assert_eq!(read(&source()), first);
         assert_eq!(source().tile(Tile { z: 10, x: 0, y: 0 }).ok(), Some(Outcome::ZoomMissing));

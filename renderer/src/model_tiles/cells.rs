@@ -5,16 +5,15 @@
 //! `ModelTileCells`). A tile's models are one mesh and one draw. They lie in
 //! its indices in the order of the cells of a grid over the tile
 //! (`CompactTile::cells`), along a Z-order curve, so a tile at the view's
-//! edge draws only the cells the camera may see (`visible`), and a tile
-//! standing in for finer ones the cells of the quarters still its own
-//! (`of_quarters`), one draw for every run of consecutive cells. No model is
-//! culled or drawn by itself.
+//! edge draws only the cells the camera may see (`visible`), one draw for
+//! every run of consecutive cells. No model is culled by itself. Which
+//! models a tile under finer ones keeps goes by the cells of its buildings
+//! (`map_frame::buildings::models::runs`), another grid, and the two are
+//! joined (`intersection`).
 
 use std::ops::Range;
 
 use model_tile::TileCell;
-
-use crate::tiles::buildings::{QUARTER_COUNT, QUARTERS_ALL};
 
 /// A run of a tile's indices, one draw.
 pub type Run = Range<u32>;
@@ -49,29 +48,6 @@ pub fn visible(cells: &[TileCell], is_visible: impl Fn(&TileCell) -> bool) -> Op
     (!is_whole).then_some(runs)
 }
 
-/// The runs of the cells over the quarters of the tile in `mask`
-/// (`tiles::buildings::QUARTERS_ALL`), or `None` for every quarter: the tile
-/// then draws whole. A quarter is a run of the cells, since they lie along a
-/// Z-order curve, and it holds the models of the finer tile over its ground
-/// and no others, since a model lies in the cell of its origin. So a tile
-/// standing in for finer ones leaves out the quarters of those that are in,
-/// models and buildings alike.
-pub fn of_quarters(cells: &[TileCell], mask: u8) -> Option<Vec<Run>> {
-    let per_quarter = cells.len() / QUARTER_COUNT;
-    if mask & QUARTERS_ALL == QUARTERS_ALL || per_quarter == 0 {
-        return None;
-    }
-    let mut runs = Vec::new();
-    for (on_curve, quarter_cells) in cells.chunks_exact(per_quarter).enumerate() {
-        // The curve counts the rows from the south, and a quarter's bit from the north.
-        let quarter = (on_curve & 1) | ((1 - (on_curve >> 1)) << 1);
-        if mask & (1 << quarter) != 0 {
-            append(&mut runs, run_of(&quarter_cells[0]).start..run_of(&quarter_cells[per_quarter - 1]).end);
-        }
-    }
-    Some(runs)
-}
-
 /// What `runs` and `others` both hold, each in the order of the indices with
 /// no run over another.
 pub fn intersection(runs: &[Run], others: &[Run]) -> Vec<Run> {
@@ -91,8 +67,6 @@ pub fn intersection(runs: &[Run], others: &[Run]) -> Vec<Run> {
 
 #[cfg(test)]
 mod tests {
-    use model_tile::CompactTile;
-
     use super::*;
 
     /// The cells of a grid of `side` a side, each with the triangles `count` gives it by its place on the curve.
@@ -132,38 +106,6 @@ mod tests {
     fn cells_with_nothing_between_them_are_one_run() {
         let cells = cells(2, |place| usize::from(place != 1));
         assert_eq!(visible(&cells, |cell| cell.bounds_minimum[0] < 3.0), Some(runs(&[(0, 6)])));
-    }
-
-    /// A quarter's bit is the tile's child of that place, and its run the cells of the models over that child's ground.
-    #[test]
-    fn a_quarter_is_the_run_of_the_cells_over_its_ground() {
-        for side in [2, 4, 8] {
-            let cells = cells(side, |_| 1);
-            for quarter in 0..QUARTER_COUNT {
-                let (east, south) = (quarter & 1, quarter >> 1);
-                let half = side / 2;
-                // The rows of the curve go from the south to the north.
-                let rows = if south == 1 { 0..half } else { half..side };
-                let mut places: Vec<usize> = rows.flat_map(|row| (east * half..(east + 1) * half).map(move |column| CompactTile::cell_order(column as u32, row as u32))).collect();
-                places.sort_unstable();
-                let mut expected = Vec::new();
-                for place in places {
-                    append(&mut expected, run_of(&cells[place]));
-                }
-                assert_eq!(expected.len(), 1);
-                assert_eq!(of_quarters(&cells, 1 << quarter), Some(expected), "quarter {quarter} of {side} cells a side");
-            }
-        }
-    }
-
-    #[test]
-    fn the_quarters_next_to_each_other_on_the_curve_are_one_run() {
-        let cells = cells(2, |_| 1);
-        assert_eq!(of_quarters(&cells, QUARTERS_ALL), None);
-        assert_eq!(of_quarters(&cells, 0), Some(Vec::new()));
-        assert_eq!(of_quarters(&cells, 0b1100), Some(runs(&[(0, 6)])), "the southern two");
-        assert_eq!(of_quarters(&cells, 0b0011), Some(runs(&[(6, 12)])), "the northern two");
-        assert_eq!(of_quarters(&cells, 0b0101), Some(runs(&[(0, 3), (6, 9)])), "the western two");
     }
 
     #[test]

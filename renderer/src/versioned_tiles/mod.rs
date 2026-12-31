@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: MIT
 
 //! Tiles that change under their addresses, loaded apart from the map's own
-//! (the Swift engine's `Tile/Loading/Versioned`): the buildings' with the
-//! models in them (`tiles::building_tiles`) and the roads' (`road_tiles`). Where their bytes come from
+//! (the Swift engine's `Tile/Loading/Versioned`): the closer buildings' with
+//! the models in them (`tiles::building_tiles`) and the roads' (`road_tiles`). Where their bytes come from
 //! and how they are kept on disk is `source`, which tiles are loaded and
 //! which are let go is `store`. What a tile is made into is its layer's.
 //! The tiles the app gives in place of a source's are `local`.

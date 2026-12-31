@@ -230,6 +230,7 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
     }
 
     /// Whether the source is known to have nothing in a tile.
+    #[cfg(test)]
     pub fn is_known_empty(&self, tile: Tile) -> bool {
         self.empty.contains(&tile)
     }

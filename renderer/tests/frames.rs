@@ -49,11 +49,9 @@ fn settings_of(file: fn(&str) -> MapSettings) -> MapSettings {
     settings
 }
 
-/// An archive to read the buildings from. The fixtures' map tiles are
-/// building tiles too: their layer of buildings has the name, the tags and
-/// the ids of the building tiles', and the other layers are passed over.
-/// They end at zoom 15, and a camera from zoom 16 on wants the buildings of
-/// 16: a test that looks at buildings keeps its camera under that.
+/// An archive to read the closer buildings from. Named for the map as well,
+/// it ends its ground at zoom 15 and goes on with buildings alone, or ends
+/// there, as the fixtures' does: the buildings of 15 then stay up close.
 fn building_archive(path: PathBuf) -> Location {
     Location::Archive(path.to_string_lossy().into_owned())
 }
@@ -1649,7 +1647,7 @@ fn the_road_names_keep_their_places_where_the_buildings_hide_them() {
     }
     let mut hiding = day();
     assert_eq!(hiding.label_base.road_names_hide_behind_buildings_from_zoom, Some(16.0), "the day's file hides them from 16");
-    // The fixtures have no buildings of zoom 16: the names hide from a little under it here.
+    // The cameras here keep to a zoom of the fixtures' own: the names hide from a little under 16.
     hiding.label_base.road_names_hide_behind_buildings_from_zoom = Some(15.7);
     let mut never = day();
     never.label_base.road_names_hide_behind_buildings_from_zoom = None;
@@ -1673,6 +1671,17 @@ fn the_road_names_keep_their_places_where_the_buildings_hide_them() {
 fn the_names_of_buildings_stand_on_their_roofs() {
     if fixture_archive().is_none() {
         eprintln!("no fixtures, the roof test is skipped");
+        return;
+    }
+    // A label takes its building's height from its tile, which an older fixture does not state.
+    let (x, y) = tile_at(15, 55.7539, 37.6208);
+    let states_roofs = fixture_archive().is_some_and(|path| {
+        use map_renderer::tiles::archive::{Archive, FileRanges};
+        let tile = Archive::new(Box::new(FileRanges::new(&path))).tile(15, x, y).expect("the archive reads");
+        tile.is_some_and(|tile| tile.windows(11).any(|word| word == b"roof_height"))
+    });
+    if !states_roofs {
+        eprintln!("the fixtures state no roofs, the roof test is skipped");
         return;
     }
     let Some(mut engine) = engine_with(&tile_settings().with_labels(label_images())) else { return };
@@ -2405,9 +2414,11 @@ fn model_tile_casting(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4
     model_tile::compact::assemble(zoom, x, y, pieces.iter().map(Vec::as_slice))
 }
 
-/// Has the map read the building tiles of `archive` and draw the models in
-/// them: any source of models turns them on, and its address is not read.
+/// Has the map read its tiles and the closer building tiles from `archive`
+/// and draw the models in them: any source of models turns them on, and its
+/// address is not read.
 fn read_models(settings: &mut MapSettings, archive: &Path) {
+    settings.tile_source = TileArchiveLocation::File(archive.to_owned().into());
     settings.building_tiles.source = Some(building_archive(archive.to_owned()));
     settings.model_archive.source = Some(Location::Archive("/nonexistent/models.pmtiles".to_owned()));
 }
@@ -2591,10 +2602,10 @@ fn archive_of_tiles(name: &str, zooms: &[u32], alphas: [u8; 3], data_of: impl Fn
     path
 }
 
-/// The models a building tile carries draw over the map, a tile a draw,
-/// from a tile that holds no building.
+/// The models a map tile carries draw over its ground, a tile a draw, from
+/// a tile that holds no building.
 #[test]
-fn the_building_tiles_draw_their_models_over_the_map() {
+fn the_tiles_draw_their_models_over_the_map() {
     let archive = model_archive_of("levels", &[14, 15], [255; 3], model_tile_of);
     let mut settings = day();
     read_models(&mut settings, &archive);
@@ -2621,10 +2632,11 @@ fn the_building_tiles_draw_their_models_over_the_map() {
     let stats = frame_with_models(&mut engine);
     assert_eq!(stats.model_tiles.drawn, 1, "{stats:?}");
 
-    // The archive has no tiles of zoom 16 and none of 13: no other zoom's stand in for them.
+    // Past the last zoom of the ground its tile stays, with its models, and the archive has no closer tile to put in its place.
     engine.set_camera_position(55.7539, 37.6208, 16.4, 0.4, 0.9).expect("closer still");
     let stats = frame_with_models(&mut engine);
-    assert_eq!((stats.model_tiles.drawn, stats.tile_stats.pending_building_tiles), (0, 0), "{stats:?}");
+    assert_eq!((stats.model_tiles.drawn, stats.tile_stats.pending_building_tiles), (1, 0), "{stats:?}");
+    // The archive has no tile of 13, and no other zoom's stands in for a tile that is not there.
     engine.set_camera_position(55.7539, 37.6208, 13.2, 0.4, 0.9).expect("farther");
     let stats = frame_with_models(&mut engine);
     assert_eq!((stats.model_tiles.drawn, stats.tile_stats.pending_building_tiles), (0, 0), "{stats:?}");
@@ -2668,16 +2680,8 @@ fn the_building_tiles_draw_their_models_over_the_map() {
 fn the_darkness_loads_no_tile_and_holds_through_a_change_of_the_style() {
     // A wall, the light of the code 0 in its own colour, and a sign (17) in the wall's.
     let coded = model_archive_of("lit", &[14], [255, 5, 175], model_tile_of);
-    // A missing basemap archive schedules retries on the wall clock. A retry
-    // during the evening frame would look like a load caused by the lighting.
-    // Give this test a real archive with its only tile outside the view.
-    let ground = coded.with_file_name("lighting-ground.pmtiles");
-    let tile = pmtiles::WriterTile { z: 15, x: 0, y: 0, data: building_tile_of(40) };
-    let bytes = pmtiles::write_archive(vec![tile], pmtiles::Compression::None, pmtiles::TileType::Mvt).expect("a basemap archive");
-    std::fs::write(&ground, bytes).expect("the basemap written");
     let settings = |base: MapSettings| {
         let mut settings = base;
-        settings.tile_source = TileArchiveLocation::File(ground.clone().into());
         read_models(&mut settings, &coded);
         settings.scene.extrusion.rise_seconds = 0.0;
         settings
@@ -2700,12 +2704,12 @@ fn the_darkness_loads_no_tile_and_holds_through_a_change_of_the_style() {
     assert_eq!(engine.darkness(), 1.0);
     engine.set_settings(&settings(day()));
     assert_eq!(engine.darkness(), 0.0);
-    let _ = (std::fs::remove_file(coded), std::fs::remove_file(ground));
+    let _ = std::fs::remove_file(coded);
 }
 
-/// A tile whose models are damaged, or say they are another tile's, draws nothing and stops nothing, its buildings with them.
+/// A tile whose models are damaged, or say they are another tile's, draws its ground alone and stops nothing: its buildings go with the models.
 #[test]
-fn a_tile_of_damaged_models_draws_nothing() {
+fn a_tile_of_damaged_models_draws_its_ground_alone() {
     type Damage = fn(&mut Vec<u8>);
     let damages: [(&str, Damage); 3] = [("cut", |tile| tile.truncate(tile.len() - 1)), ("elsewhere", |tile| tile[12] ^= 1), ("index", |tile| *tile.last_mut().expect("a byte") = 0xFF)];
     for (name, damage) in damages {
@@ -2779,7 +2783,7 @@ fn a_drawn_model_hides_the_buildings_that_name_it_at_every_zoom() {
     let mut without = with.clone();
     without.model_archive.source = None;
     let Some(mut engine) = engine_drawing(&tile_settings(), &without) else { return };
-    for zoom in [13.2, 14.2, 15.2, 16.5] {
+    for zoom in [13.2, 14.2, 15.2] {
         engine.set_camera_position(55.7539, 37.6208, zoom, 0.0, 0.0).expect("Moscow");
         for (settings, hidden) in [(&without, 0), (&with, 1), (&without, 0)] {
             engine.set_settings(settings);
@@ -2789,7 +2793,13 @@ fn a_drawn_model_hides_the_buildings_that_name_it_at_every_zoom() {
             assert_eq!((tiles.building_tiles, tiles.buildings), (1, 1), "camera {zoom}: {stats:?}");
         }
     }
-    // With no source there are no buildings: the map's own are not drawn in their place.
+    // Up close the tile of zoom 16 takes its cells of the map's tile, and each of the two leaves out what the drawn model stands in for.
+    engine.set_camera_position(55.7539, 37.6208, 16.5, 0.0, 0.0).expect("Moscow");
+    engine.set_settings(&with);
+    let stats = frame_with_models(&mut engine);
+    assert_eq!(stats.model_tiles.drawn, 1, "{stats:?}");
+    assert!(stats.tile_stats.hidden_building_tiles > 0 && stats.tile_stats.building_tiles > 0, "{stats:?}");
+    // With no source there are no buildings, those of the map's tiles neither.
     let mut none = without.clone();
     none.building_tiles.source = None;
     engine.set_settings(&none);
@@ -2811,11 +2821,12 @@ fn an_archive_that_is_not_there_leaves_the_map_drawing_and_is_asked_again() {
     // Five seconds after a first failure, and longer where the map's own tiles took so long that the pause passed once already.
     assert!(pause <= Duration::from_secs(60), "{pause:?}");
     assert!(engine.network_returned(), "the network's return asks at once");
-    assert!(validated_frame(&mut engine).tile_stats.pending_building_tiles > 0);
+    validated_frame(&mut engine);
+    assert!(engine.pending_tiles() > 0);
     frame_with_models(&mut engine);
 }
 
-/// The building tiles of the fixtures, which carry their models, beside the map's.
+/// The tiles of the fixtures with models in them, beside the map's.
 fn fixture_buildings() -> Option<PathBuf> {
     let path = fixture_archive()?.with_file_name("buildings.pmtiles");
     path.is_file().then_some(path)
@@ -2837,7 +2848,7 @@ fn the_fixture_models_of_moscow_stand_among_its_buildings() {
     let contents = model_tile::CompactTile::decode(models).expect("a model tile");
     let model = contents.models.iter().max_by_key(|model| model.index_count).expect("a model");
     eprintln!("the fixture's tile: {} models, {} indices", contents.models.len(), contents.indices.len());
-    // The fixture has building tiles of zoom 14 alone, which a camera at 14 shows.
+    // The fixture has tiles of zoom 14 alone, which a camera at 14 shows.
     engine.set_camera_position(model.latitude, model.longitude, 14.6, 0.4, 0.9).expect("the fixture's model");
     let stats = frame_with_models(&mut engine);
     eprintln!("the fixture's model tiles: {:?}", stats.model_tiles);

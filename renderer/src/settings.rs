@@ -12,6 +12,7 @@ use map_style::style::default::{ProtomapsBasemapMapStyle, ProtomapsBasemapTheme}
 use map_style::style::{Attribution, AttributionCredit};
 use map_style::support::{LabelFallbackPolicy, LabelLanguage, ZoomCurve};
 use serde::Deserialize;
+use tile_parse::buildings::CLOSER_ZOOM;
 
 /// The style files the engines ship.
 pub use map_style_file::presets::{DAY_FILE, NIGHT_FILE};
@@ -24,6 +25,11 @@ use crate::scene::SceneSettings;
 use crate::tiles::archive::ArchiveFile;
 use crate::tiles::loader::{GroundFlatteningSettings, LabelSettings};
 use crate::versioned_tiles::source::Location;
+
+/// The map's hosted tiles as one archive (the Swift
+/// `ImmersiveMapTilesService.tileArchiveURL`). Its zoom 16 is buildings and
+/// models alone (`MapSettings::deepest_ground_zoom`).
+const HOSTED_ARCHIVE_URL: &str = "https://tiles.immersivemap.dev/20261231.pmtiles";
 
 /// How a gesture of the host turns into a move of the camera, beyond what
 /// the camera state itself reads (`CameraSettings`): the style file's
@@ -219,8 +225,8 @@ pub struct TileLoadingSettings {
 
 /// The 3D models drawn over the map in place of some of its buildings,
 /// whether they draw and how: the style file's `modelArchive`. The models
-/// come in the building tiles (`BuildingTilesSettings`), lighter in the
-/// coarser ones, so a source here says only that the models draw: no store
+/// come in the map's tiles with its buildings (`BuildingTilesSettings`),
+/// lighter in the coarser ones, so a source here says only that the models draw: no store
 /// reads its address, its headers, its memory budget or its disk quota.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelArchiveSettings {
@@ -387,7 +393,7 @@ impl From<RoadArchiveRepr> for RoadArchiveSettings {
 
 /// How much of the modelled parts of the houses the engine takes: the
 /// settings file's `buildingTiles.partLimits` (the Swift engine's
-/// `ModelPartLimits`). A building tile may carry the parts its generated
+/// `ModelPartLimits`). A tile may carry the parts its generated
 /// houses repeat (a window's surround, a rail, a fire escape), each shape
 /// once with the places it stands at, and a house without its parts is
 /// drawn by its painted walls.
@@ -418,7 +424,7 @@ pub struct ModelPartLimits {
 
 impl ModelPartLimits {
     /// The limits a tile is loaded by, which the frame does not read: a
-    /// change of one of them loads the building tiles again, and a change
+    /// change of one of them loads the tiles again, and a change
     /// of the frame's alone loads nothing (the Swift `withFrameLimits(of:)`).
     pub fn of_a_tile(&self) -> [u64; 4] {
         [self.tile_triangles, self.tile_placements, self.tile_shapes, self.tile_bytes]
@@ -458,23 +464,26 @@ impl From<ModelPartLimitsRepr> for ModelPartLimits {
     }
 }
 
-/// The map's buildings from zoom 11 on and how their tiles are kept: the
-/// settings file's `buildingTiles`. The buildings come in tiles of their
-/// own, at zooms 11 to 17, with the 3D models of the tile's place in the
-/// same tile (`tiles::building_tiles`).
+/// The map's buildings from zoom 11 on, whether they draw and what they may
+/// take: the settings file's `buildingTiles`. Up to zoom 15 they are a part
+/// of the map's own tiles, with the 3D models of the tile's place, and near
+/// the eye tiles of zoom 16 from the source named here draw in their place
+/// (`tiles::building_tiles`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildingTilesSettings {
-    /// Where the tiles are: a PMTiles archive (`archiveURL`), or a tile by
+    /// Where the closer tiles are: a PMTiles archive (`archiveURL`), or a tile by
     /// its address (`tileURLTemplate`) where no archive is named. `None`
-    /// draws no buildings from zoom 11 on, and no models.
+    /// draws no buildings from zoom 11 on, those of the map's own tiles
+    /// neither, and no models.
     pub source: Option<Location>,
     /// The headers sent with each request.
     pub request_headers: Vec<(String, String)>,
-    /// The GPU memory the loaded tiles may hold, their buildings and their
-    /// models. The tiles in view stay whatever they cost, and the ones left
+    /// The GPU memory the buildings and the models of the loaded tiles may
+    /// hold, the map's and the closer ones together. The tiles in view stay whatever they cost, and the ones left
     /// behind stay until the total passes this, the longest unused going first.
     pub memory_budget_in_bytes: u64,
-    /// The disk the tiles read may take.
+    /// The disk the closer tiles read may take. The map's tiles have a quota
+    /// of their own (`TileLoadingSettings::disk_bytes`).
     pub disk_cache_size_in_bytes: u64,
     /// How much of the modelled parts of a tile's houses the engine takes (`partLimits`).
     pub part_limits: ModelPartLimits,
@@ -1273,6 +1282,27 @@ impl MapSettings {
         self.multisample_count > 1
     }
 
+    /// The limits the parts of a tile's houses are parsed by where the map
+    /// draws buildings, `None` where `building_tiles` names no source: its
+    /// tiles then carry none, and no models.
+    pub fn parsed_buildings(&self) -> Option<ModelPartLimits> {
+        self.building_tiles.source.as_ref().map(|_| self.building_tiles.part_limits)
+    }
+
+    /// The deepest zoom of an archive that is ground, where the archive goes
+    /// on with the closer buildings alone (the Swift `resolvingArchiveDepth`):
+    /// the hosted one does, and so does one named for the map and for its
+    /// buildings. `None` for any other source, whose every tile is ground.
+    pub fn deepest_ground_zoom(&self) -> Option<i32> {
+        let is_shared = match (&self.tile_source, &self.building_tiles.source) {
+            (TileArchiveLocation::Url(url), _) if url == HOSTED_ARCHIVE_URL => true,
+            (TileArchiveLocation::Url(url), Some(Location::Archive(buildings))) => url == buildings,
+            (TileArchiveLocation::File(file), Some(Location::Archive(buildings))) => ArchiveFile::of_location(buildings).as_ref() == Some(file),
+            _ => false,
+        };
+        is_shared.then_some(CLOSER_ZOOM - 1)
+    }
+
     /// What is done to the finished world before the labels and the pins
     /// are drawn over it (`post_processing`): the file's effects with the
     /// app's switch and weather.
@@ -2040,12 +2070,29 @@ mod tests {
         assert_eq!(source(&[("archiveURL", r#""https://tiles.immersivemap.dev/models.pmtiles""#)]), Some(Location::Archive("https://tiles.immersivemap.dev/models.pmtiles".to_owned())));
     }
 
+    /// An archive that goes on with the closer buildings alone ends its ground before them, and no other source does.
+    #[test]
+    fn an_archive_with_the_closer_buildings_ends_its_ground_before_them() {
+        let depth = |tiles: TileArchiveLocation, buildings: Option<Location>| {
+            let mut settings = MapSettings { tile_source: tiles, ..MapSettings::day("en") };
+            settings.building_tiles.source = buildings;
+            settings.deepest_ground_zoom()
+        };
+        let archive = |url: &str| Some(Location::Archive(url.to_owned()));
+        let own = "https://example.com/city.pmtiles";
+        assert_eq!(depth(TileArchiveLocation::Url(HOSTED_ARCHIVE_URL.to_owned()), None), Some(15));
+        assert_eq!(depth(TileArchiveLocation::Url(own.to_owned()), archive(own)), Some(15));
+        assert_eq!(depth(TileArchiveLocation::File(std::path::PathBuf::from("/data/city.pmtiles").into()), archive("file:///data/city.pmtiles")), Some(15));
+        assert_eq!(depth(TileArchiveLocation::Url(own.to_owned()), archive("https://example.com/buildings.pmtiles")), None);
+        assert_eq!(MapSettings::day("en").deepest_ground_zoom(), None);
+    }
+
     /// The shipped files stand the hosted buildings from zoom 11 on, and take the parts of their houses within the limits they state.
     #[test]
     fn the_shipped_files_draw_the_hosted_buildings() {
         for settings in [MapSettings::day("en"), MapSettings::night("en")] {
             let buildings = settings.building_tiles;
-            assert_eq!(buildings.source, Some(Location::Addresses("https://tiles.immersivemap.dev/buildings/2/{z}/{x}/{y}.mvt".to_owned())));
+            assert_eq!(buildings.source, Some(Location::Addresses("https://tiles.immersivemap.dev/map/{z}/{x}/{y}.mvt".to_owned())));
             assert_eq!((buildings.memory_budget_in_bytes, buildings.disk_cache_size_in_bytes), (64 << 20, 128 << 20));
             assert!(buildings.request_headers.is_empty());
             assert_eq!(settings.scene.extrusion.buildings_minimum_zoom, 11.0);

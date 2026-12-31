@@ -29,8 +29,8 @@ pub struct TileTextLabels {
     pub count: usize,
     /// The anchor as a share of the tile, (0, 0) north-west.
     pub uv: Vec<[f32; 2]>,
-    /// The element whose building the label stands on, 0 for a label on the ground.
-    pub building_feature_id: Vec<u64>,
+    /// The height in metres of the roof the label stands on, 0 for a label on the ground.
+    pub roof_metres: Vec<f32>,
     /// The collision box in layout points.
     pub size_points: Vec<[f32; 2]>,
     pub ranks: BaseLabelRanks,
@@ -55,7 +55,7 @@ impl TileTextLabels {
         TileTextLabels {
             count: inputs.len(),
             uv: inputs.iter().map(|input| input.uv).collect(),
-            building_feature_id: inputs.iter().map(|input| input.building_feature_id).collect(),
+            roof_metres: inputs.iter().map(|input| input.roof_metres).collect(),
             size_points: inputs.iter().map(|input| input.label_size_points).collect(),
             keys: inputs.iter().map(|input| input.key).collect(),
             min_camera_zoom: inputs.iter().map(|input| input.min_camera_zoom).collect(),

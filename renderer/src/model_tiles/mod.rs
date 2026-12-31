@@ -2,23 +2,24 @@
 // SPDX-License-Identifier: MIT
 
 //! The models of the map's buildings, drawn (the Swift engine's
-//! `ModelTileRenderSubsystem`). They come in the building tiles, the models
-//! of a place in the tile of the place (`tiles::building_tiles`), so they
+//! `ModelTileRenderSubsystem`). They come in the map's tiles with the
+//! buildings of their place (`tiles::building_tiles`), so they
 //! have no source, no store and no planner of their own: a frame draws the
-//! models of the building tiles it places (`FrameContext::buildings`), over
-//! the same ground and in the same quarters. The settings say whether they
+//! models of the tiles it places (`FrameContext::buildings`), over
+//! the same ground and in the same cells, and those of the tiles beside the
+//! view, whose models reach into it. The settings say whether they
 //! draw at all and how (`ModelArchiveSettings`).
 //!
 //! A tile's models are one mesh in the tile's space with its colours in its
 //! vertices, so a tile is one draw under the matrix the map's own buildings
 //! of that tile take, and the models lie on the flat map as the buildings
 //! do. A tile at the view's edge draws the cells of its grid the camera may
-//! see, and a tile standing in for finer ones the cells of the quarters still
-//! its own (`cells`). Like the buildings, the models draw on the flat map
+//! see (`cells`), and a tile under finer ones the models of the cells still
+//! its own (`map_frame::buildings::models`). Like the buildings, the models draw on the flat map
 //! only, from the settings' zoom on, each tile coming up out of the ground.
 //!
-//! Far from the camera the map's rings are coarser, the building tiles
-//! with them, and their models lighter.
+//! Far from the camera the map's rings are coarser, and the models in their
+//! tiles lighter.
 //!
 //! The models cast no shadow of their own: the map's buildings they stand in
 //! for cast it, as plain boxes a fraction as heavy.
@@ -62,6 +63,7 @@ use map_camera::SurfaceMode;
 use map_frame::planner::Slot;
 use map_geo::matrix::{self, Mat4};
 use model_tile::{CompactTile, TileCell};
+use tile_parse::buildings::cells as building_cells;
 
 use cells::Run;
 use lighting::LIGHTING_BYTES;
@@ -111,7 +113,7 @@ pub const DRAW_BYTES: usize = 80;
 
 const SHADER: &str = "scene-models/shaders/model-tile.wgsl";
 
-/// The models of a building tile on the GPU: one vertex buffer and one index
+/// The models of a tile on the GPU: one vertex buffer and one index
 /// buffer for every model of the tile, and one draw.
 pub struct ModelTileMesh {
     pub tile: Tile,
@@ -129,6 +131,8 @@ pub struct ModelTileMesh {
     /// The tile's models in the order of the index buffer, each with its
     /// run of it: what the frame leaves a hidden model out by.
     models: Vec<(String, Run)>,
+    /// The same runs, each with the cell of the tile's buildings its model stands in.
+    places: Vec<(Run, usize)>,
     /// `None` for a tile whose every model draws by its parts.
     buffers: Option<(Buffer, Buffer)>,
     /// The meshes the tile's models cast their own shadows by, `None` for a tile none of whose models casts one.
@@ -175,7 +179,7 @@ struct ShadowModel {
     id: String,
     /// Its run of the shadow indices.
     indices: Run,
-    /// The first of its indices in the picture: what says which quarter of the tile it stands in.
+    /// The first of its indices in the picture: what says whether the tile still draws it.
     first_index: u32,
     /// Its box, in tile space.
     bounds_minimum: [f32; 3],
@@ -224,6 +228,9 @@ impl ModelTileMesh {
         let vertices = |bytes: &[u8]| Buffer::with_contents(device, &name, vk::BufferUsageFlags::VERTEX_BUFFER, bytes);
         let indices = |indices: &[u32]| Buffer::with_contents(device, &name, vk::BufferUsageFlags::INDEX_BUFFER, &bytes_of(indices));
         let models = model_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_index, model.index_count)));
+        let ground = tile.into();
+        let mut places: Vec<(Run, usize)> = contents.models.iter().map(|model| (model.first_index as u32..(model.first_index + model.index_count) as u32, building_cells::cell_of(&ground, model.latitude, model.longitude))).collect();
+        places.sort_by_key(|(run, _)| run.start);
         let shadow_models =
             shadow_ranges(contents.models.iter().map(|model| (model.id.as_str(), model.first_shadow_index, model.shadow_index_count, [model.bounds_minimum, model.bounds_maximum], model.first_index)), contents.shadow_indices.len());
         let (instances, part_load) = match parts {
@@ -255,6 +262,7 @@ impl ModelTileMesh {
             position_matrix: contents.position_matrix().map(f64::from),
             model_ids: contents.models.iter().map(|model| model.id.clone()).collect(),
             models,
+            places,
             buffers: if draws_painted { Some((vertices(&contents.vertices)?, indices(&contents.indices)?)) } else { None },
             shadow,
             instances,
@@ -452,7 +460,7 @@ pub fn placement(flat: &map_geo::FlatRenderState, tile: Tile, wrap: i32) -> (Mat
     let scale = size / TILE_EXTENT;
     ([scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, x, y, 0.0, 1.0], scale)
 }
-/// The models of the building tiles, drawn.
+/// The models of the map's buildings, drawn.
 pub struct ModelTilesSubsystem {
     device: Arc<Device>,
     pipelines: Pipelines,
@@ -560,8 +568,8 @@ impl ModelTilesSubsystem {
     }
 
     /// Takes other limits of the parts. Those of a frame hold from the next
-    /// frame on. Those of a tile are the building tiles' to load by
-    /// (`BuildingTiles::set_settings`).
+    /// frame on. Those of a tile are the tiles' to load by
+    /// (`FlatTilesSubsystem::set_building_tiles`).
     pub fn set_part_limits(&mut self, limits: ModelPartLimits) {
         self.part_limits = limits;
     }
@@ -596,8 +604,8 @@ impl ModelTilesSubsystem {
         // The tiles are in the flat map's space and draw there alone. Below
         // their zoom, and on a map with the models off, they stand in for no building.
         let is_raised = settings.source.is_some() && view.presentation.surface_mode == SurfaceMode::Flat && context.planning_zoom >= settings.minimum_zoom;
-        let mut drawn: Vec<(Slot, u8, &Arc<ModelTileMesh>)> =
-            if is_raised { context.buildings.iter().filter_map(|(placement, tile)| Some((placement.place_in, placement.quarters, tile.models.as_ref()?))).collect() } else { Vec::new() };
+        let mut drawn: Vec<(Slot, u64, &Arc<ModelTileMesh>)> =
+            if is_raised { context.buildings.iter().filter_map(|placed| Some((placed.placement.place_in, placed.placement.cells, placed.contents.models.as_ref()?))).collect() } else { Vec::new() };
         // The tiles whose parts the frame has no room for, known by their
         // meshes, before any of them hides a building.
         let past_limits = self.past_part_limits(context, &drawn);
@@ -629,10 +637,10 @@ impl ModelTilesSubsystem {
         let mut named = HashSet::new();
         // The cuts of the tiles this frame draws: the others' are let go of.
         let mut known_cuts = std::mem::take(&mut self.cuts);
-        for (square, quarters, mesh) in drawn {
+        for (square, cells, mesh) in drawn {
             // The models a frame past its limits leaves to the buildings'
             // boxes, of this tile alone: a tile of another zoom may draw
-            // the same house over the quarter beside it.
+            // the same house over the cell beside it.
             let left_out = mesh.part_owners().filter(|_| is_past(mesh));
             if named.insert(mesh.tile) {
                 // Only the houses the frame draws stand in for their buildings.
@@ -654,8 +662,8 @@ impl ModelTilesSubsystem {
             };
             let whole: Vec<Run> = std::iter::once(0..mesh.index_count).collect();
             let mut runs = cut.map_or_else(|| whole.clone(), |cut| cut.to_vec());
-            // Of a tile standing in for finer ones, the quarters its buildings draw in.
-            let own = cells::of_quarters(&mesh.cells, quarters);
+            // Of a tile with finer ones over it, the cells its buildings draw in.
+            let own = map_frame::buildings::models::runs(mesh.places.iter().cloned(), cells);
             if let Some(own) = &own {
                 runs = cells::intersection(&runs, own);
             }
@@ -680,7 +688,7 @@ impl ModelTilesSubsystem {
             // their shadow meshes, in the camera's view or not: a shadow
             // falls where its model is not.
             if let Some(shadow) = mesh.shadow.as_ref().filter(|_| height_scale >= 1.0) {
-                // While finer tiles come in over some of its quarters, only
+                // While finer tiles lie over some of its cells, only
                 // the models the tile still draws cast by it.
                 let casts = |model: &ShadowModel| !is_excluded(&model.id) && own.as_ref().is_none_or(|own| own.iter().any(|run| run.contains(&model.first_index)));
                 let every_run = shadow_runs(&shadow.models, casts);
@@ -707,7 +715,7 @@ impl ModelTilesSubsystem {
                 continue;
             }
             // Of a tile at the view's edge, the cells the camera may see. The
-            // depth is not tested, as for the buildings' quarters: a model is
+            // depth is not tested, as for the buildings' cells: a model is
             // drawn nearer than it stands (`ModelArchiveSettings::depth_bias`).
             // A tile coming up out of the ground stands lowered, so its cells
             // are tested from there up to where they will stand.
@@ -751,7 +759,7 @@ impl ModelTilesSubsystem {
     /// first and the nearest of them first (`parts::past_the_frame`): what
     /// the view's edge and the app's hidden models take off a tile only
     /// lowers what it costs.
-    fn past_part_limits(&self, context: &FrameContext, drawn: &[(Slot, u8, &Arc<ModelTileMesh>)]) -> HashSet<usize> {
+    fn past_part_limits(&self, context: &FrameContext, drawn: &[(Slot, u64, &Arc<ModelTileMesh>)]) -> HashSet<usize> {
         let view = context.view;
         let mut past = HashSet::new();
         let mut candidates: Vec<(usize, Candidate)> = Vec::new();
@@ -955,7 +963,7 @@ mod tests {
         assert_eq!(outside(hole(10.0)), vec![6..15]);
         assert_eq!(outside(hole(9.0)), vec![0..15]);
         assert_eq!(CompactTile::SHADOW_VERTEX_STRIDE, 8);
-        // Of a tile standing in for finer ones, the casters whose pieces lie in the quarters it still draws.
+        // Of a tile with finer ones over it, the casters whose pieces lie in the cells it still draws.
         let within = |own: Run| shadow_runs(&models, |model| own.contains(&model.first_index));
         assert_eq!(within(0..60), vec![0..6]);
         assert_eq!(within(60..120), vec![6..15]);

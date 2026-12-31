@@ -1,7 +1,7 @@
 // Copyright (c) 2025-2026 Artem Bobkin.
 // SPDX-License-Identifier: MIT
 
-//! What the flat map's buildings are drawn with: the tiles' quarters in
+//! What the flat map's buildings are drawn with: the tiles' parts in
 //! view, the rise (`ExtrusionRise`), the pipeline (the web's
 //! `StandingPipelines`, the buildings' half), and what the buildings tell
 //! the frame (`FrameRoofs`, `StandingBuildings`). The tiles they come in are
@@ -28,8 +28,8 @@ use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
 use ash::vk;
-use map_frame::buildings::roofs::BuildingRoofCoverage;
-use map_frame::planner::Slot;
+use map_frame::buildings::coverage;
+use map_frame::planner::{Slot, T};
 
 use crate::versioned_tiles::share_ground;
 use crate::vulkan::passes::{FramePass, Subpass};
@@ -45,7 +45,8 @@ pub const PROVISIONAL_DEEPEST_ZOOM: i32 = 15;
 pub const EXTRUDED_VERTEX_STRIDE: u64 = 12;
 
 /// The four quarters of a tile, the squares of its children: 0 north-west,
-/// 1 north-east, 2 south-west, 3 south-east (x east, y south).
+/// 1 north-east, 2 south-west, 3 south-east (x east, y south). The trees keep
+/// to them, and what is out of view is told by them.
 pub const QUARTER_COUNT: usize = 4;
 /// Every quarter: the mask a whole tile draws with.
 pub const QUARTERS_ALL: u8 = 0b1111;
@@ -101,30 +102,6 @@ impl CasterTurns {
     pub fn clear(&mut self) {
         *self = CasterTurns::default();
     }
-}
-
-/// The runs of `starts` (five quarter starts, the last the count) that
-/// `mask` draws, consecutive quarters joined. Empty `starts` is a tile kept
-/// whole, `whole` its range.
-pub fn quarter_runs(starts: &[u32], whole: (u32, u32), mask: u8) -> Vec<(u32, u32)> {
-    if starts.len() != QUARTER_COUNT + 1 {
-        return if mask == QUARTERS_ALL { vec![whole] } else { Vec::new() };
-    }
-    let mut runs: Vec<(u32, u32)> = Vec::new();
-    for quarter in 0..QUARTER_COUNT {
-        if mask & (1 << quarter) == 0 {
-            continue;
-        }
-        let (start, end) = (starts[quarter], starts[quarter + 1]);
-        if end <= start {
-            continue;
-        }
-        match runs.last_mut() {
-            Some(last) if last.1 == start => last.1 = end,
-            _ => runs.push((start, end)),
-        }
-    }
-    runs
 }
 
 /// The height no building or tree reaches, in the flat world's units: 2 km
@@ -426,19 +403,37 @@ pub fn caster_pipeline(device: &Arc<Device>, pass: &FramePass, layouts: &Buildin
 /// normals come out of the scaled matrix.
 pub const FLAT_HEIGHT_SCALE: f64 = 0.001;
 
-/// The roofs of the buildings the frame draws, as far as they have risen:
-/// what a label on a roof stands at, and where no tree stands.
+/// The tile units of z the basemap's style packs a metre of a building's
+/// height into at its anchor zoom (`ExtrusionStyle::height_scale`).
+const EXTRUSION_UNITS_PER_METRE: f64 = 8.0;
+
+/// The world units a metre of a building stands for along z: the tile zoom
+/// cancels between the vertices' heights and the tile's matrix (the style's
+/// anchor zoom of 16), so one constant serves every tile.
+pub fn world_units_per_building_metre(render_map_size: f64) -> f64 {
+    EXTRUSION_UNITS_PER_METRE * render_map_size / (4096.0 * 65536.0)
+}
+
+/// How far the buildings the frame draws have risen: what a label on a roof stands by.
 #[derive(Debug, Default)]
 pub struct FrameRoofs {
-    pub coverage: BuildingRoofCoverage,
-    /// Moves when `coverage` would answer otherwise: the labels on the roofs are placed again then.
+    /// Each drawn tile with its rise, 0 to 1, 0 for one lying flat.
+    pub rises: Vec<(T, f32)>,
+    /// Moves when `rises` does: the labels on the roofs are placed again then.
     pub signature: u64,
+}
+
+impl FrameRoofs {
+    /// How far the buildings over a label's tile have risen (`coverage::rise_over`).
+    pub fn rise_over(&self, tile: T) -> f32 {
+        coverage::rise_over(self.rises.iter().copied(), tile)
+    }
 }
 
 /// The frame's roofs, written by the tiles as they place the buildings and read by the labels after them.
 pub type SharedRoofs = Arc<Mutex<Arc<FrameRoofs>>>;
 
-/// A building tile standing over its ground, and since when it has risen out of it.
+/// A tile's buildings standing over its ground, and since when it has risen out of it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StandingBuildings {
     pub square: Slot,
@@ -452,8 +447,6 @@ pub type SharedStanding = Arc<Mutex<Vec<StandingBuildings>>>;
 
 #[cfg(test)]
 mod tests {
-    use map_frame::planner::T;
-
     use super::*;
 
     #[test]
@@ -504,17 +497,6 @@ mod tests {
 
     fn square(z: i32, x: i32, y: i32) -> Slot {
         Slot { tile: T { z, x, y }, wrap: 0 }
-    }
-
-    #[test]
-    fn quarter_runs_join_consecutive_quarters() {
-        let starts = [0, 10, 20, 30, 40];
-        assert_eq!(quarter_runs(&starts, (0, 40), QUARTERS_ALL), vec![(0, 40)]);
-        assert_eq!(quarter_runs(&starts, (0, 40), 0b1011), vec![(0, 20), (30, 40)]);
-        assert_eq!(quarter_runs(&[0, 10, 10, 30, 40], (0, 40), 0b0110), vec![(10, 30)]);
-        // A tile kept whole draws whole or nothing.
-        assert_eq!(quarter_runs(&[], (5, 50), QUARTERS_ALL), vec![(5, 50)]);
-        assert!(quarter_runs(&[], (5, 50), 0b0111).is_empty());
     }
 
     #[test]

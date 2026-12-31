@@ -65,7 +65,7 @@ use crate::vulkan::shader::Shader;
 use crate::vulkan::{Binding, Buffer, Device, Frame, Group, GroupLayout, Pass, Pipeline, PipelineDescription, Resource, VulkanError};
 
 /// The zooms there are road tiles of, a pyramid over the same ground as the
-/// building tiles', lighter in the coarser ones (the core's `COARSEST_ZOOM` and
+/// map's buildings, lighter in the coarser ones (the core's `COARSEST_ZOOM` and
 /// `DEEPEST_ZOOM`). A camera closer than the deepest zoom sees the deepest
 /// zoom's tiles, and one farther than the coarsest sees the map's own flat
 /// roads.

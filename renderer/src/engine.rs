@@ -36,9 +36,10 @@
 //! (`TileSettings::with_overview`), is laid into the tiles of zooms 0 to 7,
 //! and its credit joins the tile source's (`visible_credits`).
 //!
-//! On the plane, from zoom 11 on, the buildings come in tiles of their own
-//! (`tiles::building_tiles`), from the source the style file names. From
-//! the zoom it names they stand out of the ground, rising when they first
+//! On the plane, from zoom 11 on, the map's tiles carry its buildings and
+//! their models (`tiles::building_tiles`), and near the eye tiles of zoom 16
+//! from the source the style file names draw in their place. From the zoom
+//! the file names they stand out of the ground, rising when they first
 //! show. Their zoom and their rise are the scene's (`SceneSettings::extrusion`), and the host
 //! keeps drawing while they rise (`is_fading`).
 
@@ -81,7 +82,6 @@ use crate::model_tiles::lighting::ModelTileLightingUniform;
 use crate::model_tiles::{ModelTileStats, ModelTilesSubsystem};
 use crate::road_tiles::{RoadTileStats, RoadTilesSubsystem};
 use crate::versioned_tiles::Tile as VersionedTile;
-use crate::versioned_tiles::local::LocalTiles;
 use crate::versioned_tiles::store::Refreshed;
 use crate::scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit, SceneModelsSubsystem};
 use crate::screen::{ProjectionBasis, ScreenProjection};
@@ -312,7 +312,7 @@ impl TileSettings {
         let cache = self.cache_dir.as_ref().filter(|_| loading.keeps_on_disk).and_then(|dir| DiskCache::open(dir, &source.identity(), loading.disk_bytes, time_to_live, loading.clears_disk_on_launch).map_err(|why| log::warn!("no tile cache in {}: {why}", dir.display())).ok());
         let overview = self.overview(&settings.overview);
         let limits = LoaderLimits { parses: self.loader_threads.unwrap_or_else(|| TileLoader::default_threads(loading.maximum_concurrent_loads)), fetches: loading.maximum_concurrent_fetches, waiting: loading.maximum_waiting };
-        TileLoader::new(source, overview, cache, limits, ParseSettings { style: settings.style.clone(), labels: LabelSettings { is_enabled: true, ..settings.labels.clone() }, trees_maximum_per_tile: 0, ground_flattening: settings.ground_flattening.clone(), ground_relief_tile_zoom: crate::relief::settings::ground_relief_parse_tile_zoom(&settings.ground_relief) }, labels, maker)
+        TileLoader::new(source, overview, cache, limits, ParseSettings { style: settings.style.clone(), labels: LabelSettings { is_enabled: true, ..settings.labels.clone() }, trees_maximum_per_tile: 0, ground_flattening: settings.ground_flattening.clone(), ground_relief_tile_zoom: crate::relief::settings::ground_relief_parse_tile_zoom(&settings.ground_relief), buildings: settings.parsed_buildings(), deepest_ground_zoom: settings.deepest_ground_zoom() }, labels, maker)
     }
 }
 
@@ -409,7 +409,7 @@ pub struct FrameStats {
     pub layers_pending: usize,
     /// The app's models the frame draws.
     pub scene_models_shown: usize,
-    /// The building tiles whose models stand in the frame and draw.
+    /// The tiles whose models stand in the frame and draw.
     pub model_tiles: ModelTileStats,
     /// The road archive's tiles: wanted, on their way, drawn, and the bytes they hold.
     pub road_tiles: RoadTileStats,
@@ -452,7 +452,7 @@ pub struct MapEngine {
     /// The app's 3D models, made when the map first has one, and what reads their files.
     scene_models: Option<SceneModelsSubsystem>,
     model_files: Arc<dyn ModelFiles>,
-    /// What draws the models of the building tiles, made by the first frame
+    /// What draws the models of the map's buildings, made by the first frame
     /// that draws from the models' zoom, and the settings they are drawn by.
     model_tiles: Option<ModelTilesSubsystem>,
     model_archive: crate::settings::ModelArchiveSettings,
@@ -478,10 +478,8 @@ pub struct MapEngine {
     scene: SceneSettings,
     /// The darkness the app set over the style's, `None` while the style's holds (`set_darkness`).
     app_darkness: Option<f64>,
-    /// The ids of the models of the building tiles the app has hidden (`set_hidden_model_ids`).
+    /// The ids of the models of the map's buildings the app has hidden (`set_hidden_model_ids`).
     hidden_model_ids: Arc<std::collections::BTreeSet<String>>,
-    /// The building tiles the app gives in place of the source's (`set_local_tiles`).
-    local_building_tiles: LocalTiles,
     /// The tickets of the refreshes of the building tiles on their way.
     tile_refreshes: Vec<u64>,
     /// The refreshes that ended, until the host takes them (`take_tile_refreshes`).
@@ -724,8 +722,6 @@ impl MapEngine {
             (made(coverage_grid), made(starfield), made(horizon), labels.map(made), flat_tiles)
         });
         let (coverage_grid, starfield, horizon, mut screen_labels, mut flat_tiles) = (coverage_grid?, starfield?, horizon?, screen_labels.transpose()?, flat_tiles?);
-        let local_building_tiles = LocalTiles::default();
-        flat_tiles.set_local_building_tiles(local_building_tiles.clone());
         // The grid's shader reads all four channels of the field: the system's glyphs have one.
         let tile_grid_atlas = label_atlases.as_ref().filter(|atlases| atlases.field.channels == 4).map(|atlases| atlases.text.clone());
         let mut surface_labels = None;
@@ -786,7 +782,6 @@ impl MapEngine {
             scene,
             app_darkness: None,
             hidden_model_ids: Arc::default(),
-            local_building_tiles,
             tile_refreshes: Vec::new(),
             tile_refreshes_ended: Vec::new(),
             last_refresh_ticket: 0,
@@ -927,8 +922,10 @@ impl MapEngine {
         &self.hidden_model_ids
     }
 
-    /// Reads the building tiles again, which carry the models, for a server
-    /// whose tiles may have changed (the Swift engine's `ImmersiveMapModelTilesController.refresh`).
+    /// Reads the closer building tiles again, zoom 16, for a server whose
+    /// tiles may have changed (the Swift engine's `ImmersiveMapModelTilesController.refresh`).
+    /// The map's own tiles, which carry the buildings and the models up to
+    /// zoom 15, are not asked about: they stay as the disk keeps them.
     /// The tiles in view draw as they are until their new contents are on
     /// the GPU, and give way to them between two frames, with no rise out
     /// of the ground. Each is asked for by its ETag, so one that has not
@@ -937,18 +934,20 @@ impl MapEngine {
     /// the server has them. Other request headers in the settings read the
     /// tiles again in this way by themselves.
     ///
-    /// Answers a ticket: `take_tile_refreshes` names it once every building
-    /// tile in view has its answer and a frame has drawn the new ones.
+    /// Answers a ticket: `take_tile_refreshes` names it once every such
+    /// tile the camera takes has its answer and a frame has drawn the new ones.
     pub fn refresh_model_tiles(&mut self) -> u64 {
         self.flat_tiles.refresh_building_tiles();
         self.await_tile_refresh()
     }
 
-    /// Draws building tiles of the app's own in place of the ones the source
+    /// Draws building tiles of the app's own in place of the ones the map
     /// has at the same addresses, of the same format, with the models in them
     /// or without, each with its bytes inflated, empty for a tile with nothing
-    /// in it. The tiles given take the place of all those
-    /// given before. An address no longer given is the source's again. What
+    /// in it. From zoom 11 to 15 one takes the place of the buildings and the
+    /// models of the map's tile, whose ground stays, and at zoom 16 of the
+    /// closer tile. The tiles given take the place of all those
+    /// given before. An address no longer given is the map's again. What
     /// is drawn at an address stays until its new tile is on the GPU, and
     /// no other tile is asked for. The tiles stay through a change of the
     /// settings and a refresh, and are not kept on disk.
@@ -956,12 +955,7 @@ impl MapEngine {
     /// Answers a ticket as `refresh_model_tiles` does, `None` when the
     /// tiles are the ones given before.
     pub fn set_local_tiles(&mut self, buildings: impl IntoIterator<Item = (VersionedTile, Vec<u8>)>) -> Option<u64> {
-        let changed = self.local_building_tiles.set(buildings);
-        if changed.is_empty() {
-            return None;
-        }
-        self.flat_tiles.refresh_building_tiles_at(&changed);
-        Some(self.await_tile_refresh())
+        self.flat_tiles.set_local_tiles(buildings).then(|| self.await_tile_refresh())
     }
 
     fn await_tile_refresh(&mut self) -> u64 {
@@ -1130,9 +1124,9 @@ impl MapEngine {
         if let Some(grid) = &mut self.tile_grid {
             grid.set_settings(&self.tile_grid_settings);
         }
-        self.flat_tiles.set_building_tiles(&settings.building_tiles);
+        self.flat_tiles.set_building_tiles(settings);
         self.model_archive = settings.model_archive.clone();
-        // The limits of a frame hold from the next one on. Those of a tile load the building tiles again, above.
+        // The limits of a frame hold from the next one on. Those of a tile load the tiles again, above.
         self.part_limits = settings.building_tiles.part_limits;
         if let Some(tiles) = &mut self.model_tiles {
             tiles.set_settings(&self.model_archive, self.scene.extrusion.rise_seconds);
@@ -1386,14 +1380,14 @@ impl MapEngine {
         self.scene_models.as_ref().map_or(0, SceneModelsSubsystem::pending)
     }
 
-    /// The building tiles whose models stand in the last frame, in view or
+    /// The tiles whose models stand in the last frame, in view or
     /// not. None is on its way alone: a tile's models come with its buildings
     /// (`pending_tiles`).
     pub fn standing_model_tiles(&self) -> usize {
         self.model_tiles.as_ref().map_or(0, |tiles| tiles.stats().standing)
     }
 
-    /// Lets go of the app's models, the building tiles and the road tiles the last frame did not draw: the system is short of memory.
+    /// Lets go of the app's models, the tiles with buildings and the road tiles the last frame did not draw: the system is short of memory.
     pub fn trim_models(&mut self) {
         self.flat_tiles.trim_buildings();
         if let Some(models) = &mut self.scene_models {
@@ -2493,8 +2487,8 @@ impl MapEngine {
         self.shadow_targets.prepare_shade(shadows.as_ref().and_then(|shadows| shadows.shade.map(|shade| shade.resolution)))?;
         let (shadow_map, shadow_mask) = (self.shadow_targets.map().clone(), self.shadow_targets.mask().clone());
         let shade_coverage = self.shadow_targets.shade_coverage().cloned();
-        // The models draw from the building tiles, and before the map's tiles, which draw the buildings.
-        let buildings = self.flat_tiles.place_buildings(&view, self.camera.planning_zoom(), self.model_archive.source.is_some());
+        // The models draw from the map's tiles, and before them.
+        let buildings = self.flat_tiles.plan_tiles(&view, self.camera.planning_zoom(), self.model_archive.source.is_some());
         let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), animated_zoom, view: &view, buildings: &buildings, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, model_lighting, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask, shade_coverage: shade_coverage.as_ref(), ground: ground.as_ref() };
         let clear_color = frame_clear_color(globe_handover, &self.scene.space, self.camera.planning_zoom(), self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))).map(|value| value as f32);
         let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield];

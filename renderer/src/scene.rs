@@ -106,8 +106,8 @@ pub struct GroundFogSettings {
     pub base_altitude_meters: f64,
 }
 
-/// The buildings of the flat map (the web's `ExtrusionSettings`), which come
-/// in tiles of their own from zoom 11 on (`BuildingTilesSettings`).
+/// The buildings of the flat map (the web's `ExtrusionSettings`), which its
+/// tiles carry from zoom 11 on (`BuildingTilesSettings`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtrusionSettings {

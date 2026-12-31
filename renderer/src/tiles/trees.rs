@@ -3,7 +3,7 @@
 
 //! The trees of the flat map's woods and parks (the web's
 //! `TreeSubsystem`, `TreeModelStore` and `treeInstanceRanges`, the Swift
-//! `TreeRenderSubsystem`, `TreeDrawer` and `TreeBuildingClearance`): the
+//! `TreeRenderSubsystem` and `TreeDrawer`): the
 //! engine's tree models, one for each kind of tree, instanced over each
 //! tile's trees (the arena's tree instances, placed by the parser), opaque
 //! into the world pass after the buildings. The trees draw from the map's
@@ -20,9 +20,8 @@
 //! slot of its own (`tree_tile_bytes`): the model's height and its kind's
 //! colours.
 //!
-//! A tree stands in no building: the buildings come in tiles of their own,
-//! so a tile's trees under the roofs drawn over it are left out of the
-//! frame (`TreeClearance`).
+//! A tree stands in no building: the parser keeps a tile's trees off the
+//! footprints of the same tile.
 //!
 //! A tree far from the camera draws as a quad with a picture of its model
 //! (`tree_sprite_pipeline`): a tree is its model while it stands at least
@@ -44,12 +43,10 @@
 //! shadows (`tree_shadow_pipeline`). The silhouette is drawn again when the
 //! sun moves.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use ash::vk;
-use map_frame::buildings::roofs::{BuildingRoofCoverage, Source};
-use map_frame::buildings::trees::trees_off_buildings;
 use map_frame::planner::T;
 use map_frame::tree_brush::TreeBrush;
 use map_frame::tree_detail::{self, TreeSide};
@@ -477,63 +474,6 @@ fn kinds(zones: Option<&TreeZones>, tile: T) -> &'static [(TreeKind, TreeShare)]
     zones.map_or(&[(TreeKind::Broadleaf, TreeShare::All)], |zones| zones.kinds(tile.z, tile.x, tile.y))
 }
 
-/// A tile's trees as a frame draws them: the arena's own, or a copy without the ones in buildings.
-#[derive(Clone)]
-pub struct StandingTrees {
-    pub buffer: Buffer,
-    /// Bytes into the buffer of the first tree.
-    pub byte_offset: u64,
-    pub count: u32,
-    /// Where each quarter's trees start, the last the count: empty for a tile kept whole.
-    pub quarter_starts: Vec<u32>,
-}
-
-struct Cleared {
-    /// The buildings the trees were cleared of.
-    sources: BTreeSet<Source>,
-    /// `None` for a tile none of whose trees is left.
-    trees: Option<StandingTrees>,
-}
-
-/// The trees of each drawn tile off the buildings drawn over it, worked out
-/// when those change and kept while the tile lives. A tile is told from
-/// another of its key by its place among the tiles that landed.
-#[derive(Default)]
-pub struct TreeClearance {
-    entries: HashMap<(TileKey, u64), Cleared>,
-}
-
-impl TreeClearance {
-    /// What is left of the trees of `tile` in `arena` off the buildings of `roofs`, `None` for nothing.
-    pub fn trees(&mut self, device: &Arc<Device>, tile: T, landed: u64, arena: &Buffer, own: &TreeGeometry, roofs: &BuildingRoofCoverage) -> Option<StandingTrees> {
-        let sources = roofs.sources(tile);
-        let key = ((tile.z, tile.x, tile.y), landed);
-        if let Some(entry) = self.entries.get(&key).filter(|entry| entry.sources == sources) {
-            return entry.trees.clone();
-        }
-        let whole = || StandingTrees { buffer: arena.clone(), byte_offset: own.byte_offset, count: own.count, quarter_starts: own.quarter_starts.clone() };
-        let cleared = if sources.is_empty() { None } else { trees_off_buildings(tile, &arena.bytes(own.byte_offset, u64::from(own.count) * TREE_INSTANCE_STRIDE), &own.quarter_starts, roofs) };
-        let trees = match cleared {
-            None => Some(whole()),
-            Some(cleared) if cleared.instances.is_empty() => None,
-            Some(cleared) => match Buffer::with_contents(device, "trees off buildings", vk::BufferUsageFlags::VERTEX_BUFFER, &cleared.instances) {
-                Ok(buffer) => Some(StandingTrees { buffer, byte_offset: 0, count: (cleared.instances.len() as u64 / TREE_INSTANCE_STRIDE) as u32, quarter_starts: cleared.quarter_starts }),
-                Err(error) => {
-                    log::warn!("the trees of {}/{}/{} keep off no building: {error}", tile.z, tile.x, tile.y);
-                    Some(whole())
-                }
-            },
-        };
-        self.entries.insert(key, Cleared { sources, trees: trees.clone() });
-        trees
-    }
-
-    /// Lets go of the copies of the tiles that are gone.
-    pub fn retain(&mut self, is_live: impl Fn(TileKey, u64) -> bool) {
-        self.entries.retain(|&(tile, landed), _| is_live(tile, landed));
-    }
-}
-
 /// A tile's trees as a frame draws them by their detail: the buffer its
 /// instances are read from, and the runs of them drawn as models and as
 /// sprites. Half-open, in trees.
@@ -554,8 +494,6 @@ struct SplitKey {
 }
 
 struct Split {
-    /// The buffer the heights and the split were read from.
-    source: (vk::Buffer, u64, u32),
     heights: (f32, f32),
     key: Option<SplitKey>,
     /// The near trees, then the far ones.
@@ -586,20 +524,14 @@ impl TreeDetail {
         }
     }
 
-    /// The runs of `ranges` of `standing` by their detail, the eye in the tile's own units.
-    pub fn runs(&mut self, device: &Arc<Device>, key: (TileKey, u64, i32), standing: &StandingTrees, ranges: &[(u32, u32)], eye: [f32; 3], ratio: f32) -> TreeRuns {
-        let whole = |models: bool| TreeRuns { buffer: standing.buffer.clone(), byte_offset: standing.byte_offset, models: if models { ranges.to_vec() } else { Vec::new() }, sprites: if models { Vec::new() } else { ranges.to_vec() } };
+    /// The runs of `ranges` of the trees `standing` in `arena` by their detail, the eye in the tile's own units.
+    pub fn runs(&mut self, device: &Arc<Device>, key: (TileKey, u64, i32), (arena, standing): (&Buffer, &TreeGeometry), ranges: &[(u32, u32)], eye: [f32; 3], ratio: f32) -> TreeRuns {
+        let whole = |models: bool| TreeRuns { buffer: arena.clone(), byte_offset: standing.byte_offset, models: if models { ranges.to_vec() } else { Vec::new() }, sprites: if models { Vec::new() } else { ranges.to_vec() } };
         if !(ratio > 0.0 && ratio.is_finite()) {
             return whole(true);
         }
-        let source = (standing.buffer.raw(), standing.byte_offset, standing.count);
-        let instances = || standing.buffer.bytes(standing.byte_offset, u64::from(standing.count) * TREE_INSTANCE_STRIDE);
-        let split = self.splits.entry(key).or_insert_with(|| Split { source, heights: tree_detail::heights(&instances()), key: None, bytes: Vec::new(), near: 0, copy: None, is_drawn: false });
-        if split.source != source {
-            split.source = source;
-            split.heights = tree_detail::heights(&instances());
-            split.key = None;
-        }
+        let instances = || arena.bytes(standing.byte_offset, u64::from(standing.count) * TREE_INSTANCE_STRIDE);
+        let split = self.splits.entry(key).or_insert_with(|| Split { heights: tree_detail::heights(&instances()), key: None, bytes: Vec::new(), near: 0, copy: None, is_drawn: false });
         let eye = tree_detail::stepped_eye(eye);
         match tree_detail::side(split.heights, eye, ratio) {
             TreeSide::Near => return whole(true),

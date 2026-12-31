@@ -10,17 +10,17 @@
 //! world.
 //!
 //! The flat map and the globe through its unroll. On the flat map a label
-//! naming a building is lifted onto its roof, as far as the building drawn
-//! under it has risen (`BuildingRoofCoverage::roof_of_label`). On the ground relief a label
+//! naming a building is lifted onto its roof, whose height the tile says, as
+//! far as the buildings drawn there have risen (`FrameRoofs::rise_over`). On the ground relief a label
 //! stands on the ground of its tile as it is drawn (`GroundHeights::tile_lift`,
 //! the Swift `GroundReliefTileLift`), its roof over that.
 
-use map_frame::buildings::roofs::BuildingRoofCoverage;
 use map_geo::unroll;
 use map_geo::{FlatRenderState, GlobeUniform};
 
 use super::cache::{BaseLabelCache, record};
 use crate::relief::lifts::{GroundHeights, TileLift};
+use crate::tiles::buildings::{FrameRoofs, world_units_per_building_metre};
 
 /// What a projection reads of the frame.
 pub struct LabelProjectionFrame<'a> {
@@ -55,7 +55,7 @@ fn perspective_scale(focus_depth: f64, minimum: f64, clip_w: f64) -> f32 {
 }
 
 /// Projects the labels of `spans` on the flat map, on `ground` when the frame is on the relief.
-pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFrame, flat: &FlatRenderState, roofs: &BuildingRoofCoverage, ground: Option<&GroundHeights>, spans: &[usize], out: &mut LabelProjectionOutputs) {
+pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFrame, flat: &FlatRenderState, roofs: &FrameRoofs, ground: Option<&GroundHeights>, spans: &[usize], out: &mut LabelProjectionOutputs) {
     let m = frame.projection_view;
     // The view depth of the point the camera looks at: the world origin.
     let focus_depth = m[15];
@@ -64,6 +64,9 @@ pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFr
     // Each tile record's origin and size in render units, and the lift of its ground on the relief.
     let origins: Vec<[f64; 3]> = cache.records.iter().map(|tile| flat.tile_origin_and_size(tile.owner.tile.x, tile.owner.tile.y, tile.owner.tile.z, tile.owner.wrap)).collect();
     let lifts: Vec<Option<TileLift>> = ground.map_or_else(Vec::new, |ground| cache.records.iter().map(|tile| ground.tile_lift(tile.owner.tile, tile.owner.wrap)).collect());
+    // The lift of a metre of roof over each tile, as far as the buildings there have risen.
+    let metre = world_units_per_building_metre(flat.render_map_size);
+    let roof_metres: Vec<f64> = cache.records.iter().map(|tile| metre * f64::from(roofs.rise_over(tile.owner.tile))).collect();
     for pair in spans.as_chunks::<2>().0 {
         for index in pair[0]..pair[1].min(cache.label_count) {
             let r = index * record::FLOATS;
@@ -74,13 +77,10 @@ pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFr
             let (x, y) = (ox + u * size, oy + (1.0 - v) * size);
             // The relief under the label lifts it, roof or ground.
             let mut z = lifts.get(slot).copied().flatten().map_or(0.0, |lift| lift.world_units(u, v));
-            // A label naming a building stands on its roof, as far as it has
-            // risen, in the tile's 4096 units: the extrusion mesh's scale.
-            let building = cache.building_feature_id[index];
-            let roof = if building == 0 { 0.0 } else { f64::from(roofs.roof_of_label(building, cache.records[slot].owner.tile, cache.uv[index])) };
-            let on_roof = roof > 0.0;
-            z += roof * size / 4096.0;
-            out.on_roofs[index] = u8::from(on_roof);
+            // A label naming a building stands on its roof.
+            let roof = f64::from(cache.roof_metres[index]) * roof_metres[slot];
+            z += roof;
+            out.on_roofs[index] = u8::from(roof > 0.0);
             let cx = m[0] * x + m[4] * y + m[8] * z + m[12];
             let cy = m[1] * x + m[5] * y + m[9] * z + m[13];
             let cw = m[3] * x + m[7] * y + m[11] * z + m[15];
