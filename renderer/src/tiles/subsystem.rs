@@ -765,9 +765,10 @@ fn zero_uniform(device: &Arc<Device>, name: &str, size: u64) -> Result<Buffer, V
     Buffer::with_contents(device, name, vk::BufferUsageFlags::UNIFORM_BUFFER, &vec![0; size as usize])
 }
 
-/// A one-texel image of `value`, the same for an image.
+/// A one-texel image of `value`, the same for an image. It stands in for
+/// the relief's heights, which the vertices read.
 fn texel(device: &Arc<Device>, name: &str, value: [u8; 4]) -> Result<Image, VulkanError> {
-    Image::sampled(device, name, vk::Format::R8G8B8A8_UNORM, 1, 1, Some(&value))
+    Image::sampled_by_vertices(device, name, vk::Format::R8G8B8A8_UNORM, 1, 1, Some(&value))
 }
 
 /// Room for `records` draw records, and their group.
