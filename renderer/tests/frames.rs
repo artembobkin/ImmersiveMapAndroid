@@ -2821,9 +2821,9 @@ fn an_archive_that_is_not_there_leaves_the_map_drawing_and_is_asked_again() {
     // Five seconds after a first failure, and longer where the map's own tiles took so long that the pause passed once already.
     assert!(pause <= Duration::from_secs(60), "{pause:?}");
     assert!(engine.network_returned(), "the network's return asks at once");
-    validated_frame(&mut engine);
-    assert!(engine.pending_tiles() > 0);
+    assert_eq!(engine.retry_after(), None, "no tile waits out a pause");
     frame_with_models(&mut engine);
+    assert!(engine.retry_after().is_some(), "asked again, and failed again");
 }
 
 /// The tiles of the fixtures with models in them, beside the map's.
