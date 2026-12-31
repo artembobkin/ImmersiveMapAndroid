@@ -40,8 +40,8 @@ impl GroundReliefVulkanTextures {
         GroundReliefVulkanTextures { device: device.clone(), next_id: 0 }
     }
 
-    fn texture(&mut self, name: &str, format: vk::Format, size: usize, bytes: &[u8]) -> Option<ReliefTexture> {
-        match Image::sampled(&self.device, name, format, size as u32, size as u32, Some(bytes)) {
+    fn texture(&mut self, name: &str, image: Result<Image, VulkanError>) -> Option<ReliefTexture> {
+        match image {
             Ok(image) => {
                 self.next_id += 1;
                 Some(ReliefTexture { id: self.next_id, image })
@@ -62,7 +62,10 @@ impl GroundReliefTextures for GroundReliefVulkanTextures {
     type Texture = ReliefTexture;
 
     fn heights(&mut self, size: usize, halves: &[u16]) -> Option<ReliefTexture> {
-        self.texture("ground relief heights", vk::Format::R16_SFLOAT, size, &bytes_of_halves(halves))
+        // The vertices rise by them.
+        let name = "ground relief heights";
+        let image = Image::sampled_by_vertices(&self.device, name, vk::Format::R16_SFLOAT, size as u32, size as u32, Some(&bytes_of_halves(halves)));
+        self.texture(name, image)
     }
 
     fn write_heights(&mut self, texture: &ReliefTexture, x: usize, y: usize, width: usize, height: usize, values: &[u16]) {
@@ -72,7 +75,9 @@ impl GroundReliefTextures for GroundReliefVulkanTextures {
     }
 
     fn occlusion(&mut self, resolution: usize, bytes: &[u8]) -> Option<ReliefTexture> {
-        self.texture("ground relief occlusion", vk::Format::R8_UNORM, resolution, bytes)
+        let name = "ground relief occlusion";
+        let image = Image::sampled(&self.device, name, vk::Format::R8_UNORM, resolution as u32, resolution as u32, Some(bytes));
+        self.texture(name, image)
     }
 
     fn release(&mut self, texture: ReliefTexture) {

@@ -62,6 +62,8 @@ impl RawImage {
 pub(super) struct Upload {
     image: vk::Image,
     aspects: vk::ImageAspectFlags,
+    /// The stages whose shaders read the image (`Inner::readers`).
+    readers: vk::PipelineStageFlags,
     work: Work,
 }
 
@@ -115,6 +117,8 @@ struct Inner {
     /// The levels, each half the one before: one for an image without them.
     levels: u32,
     memory_flags: vk::MemoryPropertyFlags,
+    /// The stages whose shaders read it: what an upload waits for and what waits for it.
+    readers: vk::PipelineStageFlags,
 }
 
 impl Drop for Inner {
@@ -165,7 +169,7 @@ impl Image {
         // Safety: what is made is put in `image` at once, which destroys it, whole or in part.
         unsafe {
             let handle = raw.create_image(&info, None).map_err(failed)?;
-            let mut image = Inner { device: device.clone(), image: Some(RawImage { raw: handle, memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), depth_view: vk::ImageView::null(), layer_views: Vec::new() }), aspects, width, height, levels, memory_flags: vk::MemoryPropertyFlags::empty() };
+            let mut image = Inner { device: device.clone(), image: Some(RawImage { raw: handle, memory: vk::DeviceMemory::null(), view: vk::ImageView::null(), depth_view: vk::ImageView::null(), layer_views: Vec::new() }), aspects, width, height, levels, memory_flags: vk::MemoryPropertyFlags::empty(), readers: vk::PipelineStageFlags::FRAGMENT_SHADER };
             let parts = image.image.as_mut().expect("made above");
             let requirements = raw.get_image_memory_requirements(handle);
             let properties = device.memory_properties();
@@ -193,7 +197,20 @@ impl Image {
     /// An image the fragment shaders sample, holding `texels`, the top row
     /// first, or zeros.
     pub fn sampled(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, texels: Option<&[u8]>) -> Result<Image, VulkanError> {
-        let image = Image::new(device, name, format, width, height, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
+        Image::sampled_in(device, name, format, (width, height), texels, vk::PipelineStageFlags::FRAGMENT_SHADER)
+    }
+
+    /// The same, sampled by the vertex shaders as well. A frame that writes
+    /// it holds its vertices back until the write is done, and with them
+    /// what a tiled GPU does ahead of the last frame's fragments: only an
+    /// image vertices do read is made so.
+    pub fn sampled_by_vertices(device: &Arc<Device>, name: &str, format: vk::Format, width: u32, height: u32, texels: Option<&[u8]>) -> Result<Image, VulkanError> {
+        Image::sampled_in(device, name, format, (width, height), texels, vk::PipelineStageFlags::VERTEX_SHADER | vk::PipelineStageFlags::FRAGMENT_SHADER)
+    }
+
+    fn sampled_in(device: &Arc<Device>, name: &str, format: vk::Format, (width, height): (u32, u32), texels: Option<&[u8]>, readers: vk::PipelineStageFlags) -> Result<Image, VulkanError> {
+        let mut image = Image::new(device, name, format, width, height, vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
+        Arc::get_mut(&mut image.0).expect("the one handle of a new image").readers = readers;
         image.clear();
         if let Some(texels) = texels {
             image.write(name, [0, 0], [width, height], texels)?;
@@ -234,7 +251,7 @@ impl Image {
                     .image_extent(vk::Extent3D { width: level.size[0], height: level.size[1], depth: 1 })
             })
             .collect();
-        device.upload([Upload { image: image.raw(), aspects: image.0.aspects, work: Work::Fill { staging, regions } }]);
+        device.upload([Upload { image: image.raw(), aspects: image.0.aspects, readers: image.0.readers, work: Work::Fill { staging, regions } }]);
         Ok(image)
     }
 
@@ -366,7 +383,7 @@ impl Image {
     }
 
     fn clear(&self) {
-        self.0.device.upload([Upload { image: self.raw(), aspects: self.0.aspects, work: Work::Clear }]);
+        self.0.device.upload([Upload { image: self.raw(), aspects: self.0.aspects, readers: self.0.readers, work: Work::Clear }]);
     }
 
     /// Writes `size` texels at `at`, tightly packed, the top row first. The
@@ -378,7 +395,7 @@ impl Image {
     /// The same into one layer of an image of several.
     pub fn write_layer(&self, name: &str, layer: u32, at: [u32; 2], size: [u32; 2], texels: &[u8]) -> Result<(), VulkanError> {
         let staging = RawBuffer::staging(&self.0.device, name, texels)?;
-        self.0.device.upload([Upload { image: self.raw(), aspects: self.0.aspects, work: Work::Copy { staging, layer, at, size } }]);
+        self.0.device.upload([Upload { image: self.raw(), aspects: self.0.aspects, readers: self.0.readers, work: Work::Copy { staging, layer, at, size } }]);
         Ok(())
     }
 
@@ -466,7 +483,8 @@ pub(super) fn record_uploads(device: &Device, commands: vk::CommandBuffer) {
     let nothing = (vk::ImageLayout::UNDEFINED, vk::AccessFlags::empty());
     let written = (vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE);
     let sampled = (vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL, vk::AccessFlags::SHADER_READ);
-    let (shaders, copies) = (vk::PipelineStageFlags::FRAGMENT_SHADER, vk::PipelineStageFlags::TRANSFER);
+    let shaders = uploads.iter().fold(vk::PipelineStageFlags::empty(), |stages, upload| stages | upload.readers);
+    let copies = vk::PipelineStageFlags::TRANSFER;
     let raw = device.raw();
     // Safety: the images are live until the frame being recorded is done, and so are the staging buffers, left to the trash here.
     unsafe {
