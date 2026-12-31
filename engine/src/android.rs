@@ -1397,14 +1397,14 @@ impl ImmersiveMapEngine {
         self.engine().set_hidden_model_ids(ids);
     }
 
-    /// Reads the building tiles again, which carry the models, the ones in view drawn until their new
+    /// Reads the closer building tiles again, the ones in view drawn until their new
     /// contents are in. The ticket `take_tile_refreshes` names once it is
     /// done (`MapEngine::refresh_model_tiles`).
     pub fn refresh_model_tiles(&self) -> u64 {
         self.engine().refresh_model_tiles()
     }
 
-    /// Draws building tiles of the app's own, which may carry models, in place of the source's at the same
+    /// Draws building tiles of the app's own, which may carry models, in place of the map's at the same
     /// addresses, these in place of all given before. A ticket as
     /// `refresh_model_tiles` gives, none when the tiles are the ones given
     /// before (`MapEngine::set_local_tiles`).
@@ -1514,19 +1514,19 @@ impl ImmersiveMapEngine {
     /// The files of the app's models the last frame showed whose mesh has
     /// not finished loading (the Swift `pendingSceneModelMeshCount`): what a
     /// still of the map waits for beside its tiles. The models of the
-    /// building tiles come with those, which `pending_tile_count` counts.
+    /// map's buildings come with those, which `pending_tile_count` counts.
     pub fn pending_scene_model_mesh_count(&self) -> u32 {
         self.engine().pending_scene_models() as u32
     }
 
-    /// The building tiles whose models stand in the last frame: those over
+    /// The tiles whose models stand in the last frame: those over
     /// the ground in view and the ones next to them. Zero with the models
     /// off, on the globe and below the zoom the models appear at.
     pub fn model_tile_count(&self) -> u32 {
         self.engine().standing_model_tiles() as u32
     }
 
-    /// Lets go of the app's models, the building tiles and the road tiles the last frame did not draw: the system is short of memory.
+    /// Lets go of the app's models, the tiles with buildings and the road tiles the last frame did not draw: the system is short of memory.
     pub fn trim_models(&self) {
         let mut engine = self.engine();
         engine.trim_models();

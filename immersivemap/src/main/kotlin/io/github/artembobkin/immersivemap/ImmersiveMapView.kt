@@ -927,7 +927,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
     }
 
     /**
-     * The models of the building tiles the app hides by their ids, none with
+     * The models of the map's buildings the app hides by their ids, none with
      * null: the app sets them through the controller. Main thread.
      */
     var modelTiles: ImmersiveMapModelTilesController? = null

@@ -7,9 +7,9 @@ import kotlin.coroutines.resume
 import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
- * How a refresh of the building tiles, which carry the models, ended
- * ([ImmersiveMapModelTilesController.refresh]): [Current] when every
- * building tile in view is as the server has it, and [Incomplete] when some could
+ * How a refresh of the tiles ended ([ImmersiveMapModelTilesController.refresh],
+ * [ImmersiveMapModelTilesController.setLocalTiles]): [Current] when every
+ * tile it asked for is as it should be, and [Incomplete] when some could
  * not be read and stay as they were.
  */
 enum class ImmersiveMapModelTilesRefreshOutcome { Current, Incomplete }
@@ -22,7 +22,7 @@ enum class ImmersiveMapModelTilesRefreshOutcome { Current, Incomplete }
 class ImmersiveMapLocalTile(val z: Int, val x: Int, val y: Int, val bytes: ByteArray)
 
 /**
- * The app's handle on the 3D models of the building tiles, as the Swift
+ * The app's handle on the 3D models of the map's buildings, as the Swift
  * engine's `ImmersiveMapModelTilesController`. Given to the map as
  * [ImmersiveMap]'s `modelTiles` or [ImmersiveMapView.modelTiles], it hides
  * single models by their ids:
@@ -49,9 +49,10 @@ class ImmersiveMapLocalTile(val z: Int, val x: Int, val y: Int, val bytes: ByteA
  * refresh of the tiles. A still and a tour's video are drawn by renderers
  * of their own with no controller, and draw every model.
  *
- * The models come in the building tiles, the models of a place in the tile
- * of the place. When the server's tiles may have changed, [refresh] reads them again
- * with the ones drawn staying until the new ones are in, and
+ * The models of a place come in the map's tile of the place, and near the
+ * camera in a closer building tile, zoom 16. When the server's closer
+ * tiles may have changed, [refresh] reads them again with the ones drawn
+ * staying until the new ones are in, and
  * [setLocalTiles] draws tiles the app put together itself before the
  * server has them.
  *
@@ -83,8 +84,10 @@ class ImmersiveMapModelTilesController {
     }
 
     /**
-     * Reads the building tiles again, their buildings and their models, for
-     * a server whose tiles may have changed. The tiles in view draw as they are until their new contents
+     * Reads the closer building tiles again, those of zoom 16, for a server
+     * whose tiles may have changed. The map's own tiles, which carry the
+     * buildings and the models up to zoom 15, are not asked about: they stay
+     * as the disk keeps them. The tiles in view draw as they are until their new contents
      * are on the GPU, and give way to them between two frames, with no
      * rise out of the ground. Each is asked for by its ETag, so one that
      * has not changed is an HTTP 304 and is not loaded again. One the
@@ -95,7 +98,7 @@ class ImmersiveMapModelTilesController {
      * settings ([ImmersiveMapSettings.buildingTiles]): a change of the headers alone reads the tiles again
      * in this way by itself.
      *
-     * Returns once every building tile in view has its answer and the new
+     * Returns once every such tile in view has its answer and the new
      * ones have been drawn: [ImmersiveMapModelTilesRefreshOutcome.Current],
      * or `Incomplete` when a tile could not be read or the controller is
      * given to no map. A tile that could not be read stays and is asked
@@ -113,22 +116,24 @@ class ImmersiveMapModelTilesController {
     }
 
     /**
-     * Draws building tiles of the app's own in place of the ones the source
+     * Draws building tiles of the app's own in place of the ones the map
      * has at the same addresses, of the same format, with the models of the
-     * place in them or without. For an app that puts a tile together itself
+     * place in them or without. From zoom 11 to 15 one takes the place of
+     * the buildings and the models in the map's tile, whose ground stays,
+     * and at zoom 16 of the closer building tile. For an app that puts a tile together itself
      * and shows it before its server has it.
      *
      * [buildings] are the tiles. [models] are not read: a tile of models is
      * given inside the building tile of its place.
      *
      * The tiles given take the place of all those given before. An address
-     * no longer given is the source's again. What is drawn at an address stays until its new tile is on
+     * no longer given is the map's again. What is drawn at an address stays until its new tile is on
      * the GPU, and no other tile is asked for. The tiles stay through a
      * change of the settings and a refresh, and are not kept on disk. A
      * map without a source of buildings draws none of them.
      *
-     * To go over to the server's own tiles without the old ones in
-     * between, have them read anew first:
+     * To go over to the server's own tiles of zoom 16 without the old ones
+     * in between, have them read anew first:
      *
      *     modelTiles.setLocalTiles(buildings = listOf(ImmersiveMapLocalTile(16, x, y, bytes)))
      *     // The server has the tile now.
@@ -162,7 +167,7 @@ class ImmersiveMapModelTilesController {
     internal interface Listener {
         fun hiddenModelsChanged()
 
-        /** Reads the building tiles again, and tells how it ended, once. */
+        /** Reads the closer building tiles again, and tells how it ended, once. */
         fun refresh(done: (ImmersiveMapModelTilesRefreshOutcome) -> Unit)
 
         /** Takes the local tiles as they are now, and tells once they are drawn. */

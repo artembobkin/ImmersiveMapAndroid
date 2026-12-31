@@ -111,8 +111,8 @@ fun rememberImmersiveMapState(): ImmersiveMapState = remember { ImmersiveMapStat
  * [pendingSceneModelMeshCount] is the scene models whose mesh has not
  * finished loading: the models the app placed itself
  * ([ImmersiveMapSceneModelsController]). The models of the map's buildings
- * come in the building tiles, which [pendingTileCount] counts with the
- * map's own: [modelTileCount] is the building tiles whose models stand in
+ * come in the map's own tiles and in the closer building tiles, and
+ * [pendingTileCount] counts both: [modelTileCount] is the tiles whose models stand in
  * the frame, those over the ground in view and the ones next to them (zero
  * on a map with the models off, on the globe and below the zoom the models
  * appear at), and [pendingModelTileCount] is always zero, since no models
@@ -167,7 +167,7 @@ data class ImmersiveMapRenderedFrame(
  * is called for a tap on one. [darkness] is how dark it is for the
  * models of the map's buildings, from day to night, set by the app at any
  * time ([ImmersiveMapDarknessController]). [modelTiles] hides single
- * models of the building tiles by their ids
+ * models of the map's buildings by their ids
  * ([ImmersiveMapModelTilesController]). [onTerrainSurroundingsChange] is called when
  * the country around the point the camera looks at changes between
  * mountains and a plain, or in how mountainous it reads

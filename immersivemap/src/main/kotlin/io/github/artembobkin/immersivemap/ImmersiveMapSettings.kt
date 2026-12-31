@@ -1348,16 +1348,17 @@ class ImmersiveMapSettings private constructor(
      *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
      *         .modelArchive(null)
      *
-     * The models come in the building tiles ([buildingTiles]), the models
-     * of a place in the tile of the place, so a map reads one tile for
-     * both. The settings of the models say whether they draw and how: the
+     * The models come in the map's own tiles with the ground and the
+     * buildings of the place, so a map reads one tile for them all, and
+     * near the camera in the closer building tiles ([buildingTiles]). The
+     * settings of the models say whether they draw and how: the
      * address and the [headers] given here are not read, and any address
      * turns the models on. With the models off the map reads the same tiles
      * and draws the plain buildings.
      *
      * The models show on the flat map over the ground their tile's
-     * buildings do, lighter in the coarser tiles far from the camera. While
-     * a tile is on its way, the models that stood on its ground stay. While
+     * buildings do, lighter in the coarser tiles far from the camera. A
+     * tile standing in for one on its way draws its models too. While
      * a model is drawn, the building that names it is not.
      *
      * How the models draw is [modelArchiveSettings], whichever order the
@@ -1378,7 +1379,7 @@ class ImmersiveMapSettings private constructor(
     /**
      * Turns the models on, as [modelArchive] with an address does. The
      * [template] and the [headers] are not read: the models come in the
-     * building tiles ([buildingTiles]).
+     * map's tiles and in the closer building tiles ([buildingTiles]).
      */
     fun modelTileURLTemplate(template: String, headers: Map<String, String> = emptyMap()) = changed(
         MODEL_ARCHIVE_URL to NULL,
@@ -1387,14 +1388,14 @@ class ImmersiveMapSettings private constructor(
     )
 
     /**
-     * How the models of the building tiles draw. A null is left as it is,
+     * How the models of the map's buildings draw. A null is left as it is,
      * and the values hold whether they are written before or after
      * [modelArchive]:
      *
      *     settings.modelArchiveSettings(minimumZoom = 14.0)
      *
      * [memoryBudgetInBytes] and [diskCacheSizeInBytes] are not read: the
-     * models count in the budgets of the building tiles
+     * models count in the budgets of the buildings
      * ([buildingTilesSettings]).
      * [depthBias] draws the models nearer in depth than they stand, by a
      * share of their distance from the camera, by the camera zoom, for
@@ -1499,16 +1500,20 @@ class ImmersiveMapSettings private constructor(
     // The buildings.
 
     /**
-     * Takes the map's buildings from tiles by address, or from none:
+     * Takes the closer buildings from tiles by address, or takes the
+     * buildings off the map with null:
      *
      *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
      *         .buildingTiles("https://tiles.example.com/buildings/{z}/{x}/{y}.mvt")
      *
-     * The tiles are of zooms 11 to 17, and each piece of ground shows the
-     * buildings of its own zoom alone. The buildings of the map's own
-     * tiles are never drawn from zoom 11 on, so `buildingTiles(null)` is a
-     * map without buildings there, and without their models. The tiles load
-     * apart from the map's, neither waiting for the other. Each is kept on
+     * From zoom 11 to 15 the buildings are a part of the map's own tiles
+     * ([tileURLTemplate], [tileArchive]) and come with their ground. The
+     * tiles named here are of zoom 16 alone: from there on the few of them
+     * nearest the camera draw richer buildings in place of the map tile's,
+     * each as it comes in. Nothing waits for them, and where the source has
+     * none, an HTTP 204, the map tile's buildings stay.
+     * `buildingTiles(null)` is a map without buildings from zoom 11 on, those
+     * of its own tiles too, and without their models. Each tile is kept on
      * disk with its ETag, and a session asks the host once whether it has
      * changed. [headers] are added to every request. A change of the headers
      * alone reads the tiles again, the ones drawn staying meanwhile.
@@ -1524,12 +1529,14 @@ class ImmersiveMapSettings private constructor(
     )
 
     /**
-     * The buildings out of one PMTiles archive on a host, in a file of the
-     * device, or among the app's assets, for a map with no network:
+     * The closer buildings, zoom 16, out of one PMTiles archive on a host,
+     * in a file of the device, or among the app's assets, for a map with no
+     * network. The archive of the map itself may hold them: the map then
+     * reads no ground from its zoom 16.
      *
      *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
      *         .tileArchive(ImmersiveMapTileArchive.asset("city.pmtiles"))
-     *         .buildingTiles(ImmersiveMapTileArchive.asset("buildings.pmtiles"))
+     *         .buildingTiles(ImmersiveMapTileArchive.asset("city.pmtiles"))
      */
     fun buildingTiles(archive: ImmersiveMapTileArchive, headers: Map<String, String> = emptyMap()) = changed(
         BUILDING_ARCHIVE_URL to archive.location.json(),
@@ -1538,12 +1545,12 @@ class ImmersiveMapSettings private constructor(
     )
 
     /**
-     * How the building tiles load, wherever they come from. A null is left
-     * as it is. [memoryBudgetInBytes] is the GPU memory the loaded tiles
-     * may hold, their buildings and their models: lower it on a device short
-     * of memory.
-     * [diskCacheSizeInBytes] is the quota of those kept on disk: raise it
-     * for an app whose user comes back to many places without a network.
+     * What the buildings may take, wherever they come from. A null is left
+     * as it is. [memoryBudgetInBytes] is the GPU memory the buildings and the
+     * models of the loaded tiles may hold, the map's own and the closer ones
+     * together: lower it on a device short of memory.
+     * [diskCacheSizeInBytes] is the quota of the closer building tiles kept
+     * on disk. The map's own tiles count in the quota of the map's.
      */
     fun buildingTilesSettings(memoryBudgetInBytes: Long? = null, diskCacheSizeInBytes: Long? = null) = changed(
         "buildingTiles.memoryBudgetInBytes" to memoryBudgetInBytes?.coerceAtLeast(0)?.json(),
@@ -1552,7 +1559,7 @@ class ImmersiveMapSettings private constructor(
 
     /**
      * How much of the modelled parts of the houses the engine takes: the
-     * window surrounds, rails and fire escapes a building tile carries for
+     * window surrounds, rails and fire escapes a tile carries for
      * its generated houses, each shape once and the places it stands at. A
      * null is left as it is, and a negative value is taken as zero:
      *
@@ -1571,7 +1578,7 @@ class ImmersiveMapSettings private constructor(
      * shape counted, [tilePlacements] the placements it may hold,
      * [tileShapes] its distinct shapes, and [tileBytes] the bytes its shapes
      * and placements may take. A tile over one of them draws its houses by
-     * their painted walls, and a change of one loads the building tiles
+     * their painted walls, and a change of one loads the tiles
      * again behind the ones on screen. The hosted tiles hold at most 122,880
      * triangles of parts, so a tile limit under that turns published tiles
      * to their painted walls.
