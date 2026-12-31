@@ -1667,10 +1667,9 @@ impl ImmersiveMapEngine {
     }
 
     /// A two-finger tilt drag by a vertical distance in points, down
-    /// tilting further: the camera eases to the new pitch from `now`,
-    /// seconds on the clock of `advance_animations`.
-    pub fn tilt_by_drag(&self, translation_y: f64, now: f64) {
-        self.engine().tilt_by_drag(translation_y, now);
+    /// tilting further, at once.
+    pub fn tilt_by_drag(&self, translation_y: f64) {
+        self.engine().tilt_by_drag(translation_y);
     }
 
     /// The bearing and the pitch a control asks for, radians: the camera eases to them from `now`, seconds.

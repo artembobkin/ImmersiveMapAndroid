@@ -27,7 +27,7 @@ pub struct CameraMotionSettings {
     pub globe_upright_pull: Option<GlobeUprightPullSettings>,
     /// The share of a zoom's shift that keeps the map under the fingers: 1 holds it there, 0 zooms about the centre.
     pub zoom_anchor_factor: f64,
-    /// Whether a tilt eases to where the gesture put it, and the half life of what is left, seconds.
+    /// Whether a tilt the app or a control asks for eases to it, and the half life of what is left, seconds.
     pub pitch_follow: Option<f64>,
     /// The same of a turn the app or a control asks for.
     pub bearing_follow: Option<f64>,

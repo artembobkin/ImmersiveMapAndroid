@@ -2042,8 +2042,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         val translationY = tiltTranslationY
         tiltTranslationX = 0.0
         tiltTranslationY = 0.0
-        val now = System.nanoTime() / NANOS_PER_SECOND
-        if (translationY != 0.0) command { it.tiltByDrag(translationY, now) }
+        if (translationY != 0.0) command { it.tiltByDrag(translationY) }
     }
 
     private companion object {

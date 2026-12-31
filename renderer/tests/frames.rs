@@ -143,27 +143,20 @@ fn a_two_finger_drag_down_tilts_and_up_levels() {
 
     let Some(mut engine) = engine() else { return };
     let level = engine.camera_state().pitch;
-    // The camera eases to where a drag put it, by the pitch follow.
-    engine.tilt_by_drag(200.0, 0.0);
-    assert_eq!(engine.camera_state().pitch, level, "the tilt starts where the camera is");
-    assert!(engine.advance_animations(0.016), "the follow goes on");
-    let under_way = engine.camera_state().pitch;
-    let mut now = settled(&mut engine, 0.016);
+    // The camera goes with the fingers, before any frame.
+    engine.tilt_by_drag(200.0);
     let tilted = engine.camera_state().pitch;
-    assert!(under_way > level && under_way < tilted, "down tilts further, over a few frames");
-    assert!((tilted - level - tilt_drag_pitch_delta(200.0, 1920.0, 1.4835298641951802, sensitivity)).abs() < 1e-9, "the whole drag counts");
-    // Two steps before a frame are both the drag's.
-    engine.tilt_by_drag(-50.0, now);
-    engine.tilt_by_drag(-50.0, now);
-    now = settled(&mut engine, now);
+    assert!((tilted - level - tilt_drag_pitch_delta(200.0, 1920.0, 1.4835298641951802, sensitivity)).abs() < 1e-9, "down tilts further, by the whole drag");
+    assert!(!engine.advance_animations(0.016), "nothing is left to ease");
+    assert_eq!(engine.camera_state().pitch, tilted);
+    engine.tilt_by_drag(-50.0);
+    engine.tilt_by_drag(-50.0);
     let back = engine.camera_state().pitch;
     assert!(back < tilted && back >= level, "up levels off");
     assert!((tilted - back - tilt_drag_pitch_delta(100.0, 1920.0, 1.4835298641951802, sensitivity)).abs() < 1e-9);
-    engine.tilt_by_drag(1.0e6, now);
-    now = settled(&mut engine, now);
+    engine.tilt_by_drag(1.0e6);
     let most = engine.camera_state().pitch;
-    engine.tilt_by_drag(10.0, now);
-    settled(&mut engine, now);
+    engine.tilt_by_drag(10.0);
     assert_eq!(engine.camera_state().pitch, most, "held at the reachable pitch");
     validated_frame(&mut engine);
 }
@@ -239,7 +232,7 @@ fn a_zoomed_out_globe_is_pulled_upright() {
     assert_eq!((upright.bearing, upright.pitch), (0.0, 0.0));
 
     // A tilt there works against the pull and springs back.
-    engine.tilt_by_drag(300.0, 30.0);
+    engine.tilt_by_drag(300.0);
     assert!(engine.advance_animations(30.016));
     assert!(engine.camera_state().pitch > 0.0, "the tilt passes the window");
     settled(&mut engine, 30.0);

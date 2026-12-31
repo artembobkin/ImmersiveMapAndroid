@@ -2037,8 +2037,8 @@ impl MapEngine {
             self.upright_pull_tick = None;
             return returns;
         };
-        // A tilt under way is pulled by its target, and the camera eases to
-        // where the pull has drawn it: the drag's steps add up on the target.
+        // A control's tilt under way is pulled by its target, and the camera
+        // eases to where the pull has drawn it.
         let pitch_target = self.pitch_follow.pending_target();
         let pulled_pitch = pitch_target.unwrap_or(state.pitch);
         let step = window.step(state.bearing, pulled_pitch, since(self.upright_pull_tick));
@@ -2106,12 +2106,7 @@ impl MapEngine {
     fn set_pitch_target(&mut self, pitch: f64, now: f64) {
         let state = self.camera.camera_state();
         let window = self.motion.upright_window(&state, self.is_spherical(), &self.camera_settings);
-        self.ease_pitch(pitch, window.map_or(f64::INFINITY, |window| window.maximum_pitch), now);
-    }
-
-    /// The pitch the camera eases to from `now`, within its range and no further than `maximum`.
-    fn ease_pitch(&mut self, pitch: f64, maximum: f64, now: f64) {
-        let state = self.camera.camera_state();
+        let maximum = window.map_or(f64::INFINITY, |window| window.maximum_pitch);
         let ceiling = self.camera_settings.maximum_reachable_pitch(state.zoom).max(0.0);
         let floor = self.camera_settings.minimum_pitch.max(0.0).min(ceiling);
         let target = pitch.max(floor).min(ceiling.min(maximum));
@@ -2124,19 +2119,13 @@ impl MapEngine {
     /// A two-finger tilt drag by a vertical distance in points, down
     /// tilting further: the view's full height sweeps the reachable pitch
     /// the settings' `tilt_gesture_sensitivity` times over, as on the other
-    /// ports. The camera eases to the new pitch by the settings' pitch
-    /// follow from `now`, in seconds on the clock `advance_animations` is
-    /// given. The step is added to the pitch the follow is still heading
-    /// to, so none of the drag is lost to the follow's lag, as on the web.
-    /// It may pass what the globe's upright pull allows: the pull draws the
-    /// target back.
-    pub fn tilt_by_drag(&mut self, translation_y: f64, now: f64) {
-        self.cancel_glides();
-        let state = self.camera.camera_state();
-        let maximum_pitch = self.camera_settings.maximum_reachable_pitch(state.zoom);
+    /// ports. The camera tilts at once: what holds the map directly is not
+    /// eased, or the map would trail behind the fingers. It may pass what
+    /// the globe's upright pull allows: the pull draws it back.
+    pub fn tilt_by_drag(&mut self, translation_y: f64) {
+        let maximum_pitch = self.camera_settings.maximum_reachable_pitch(self.camera.camera_state().zoom);
         let view_height = self.height as f64 / self.pixels_per_point;
-        let base = self.pitch_follow.pending_target().unwrap_or(state.pitch);
-        self.ease_pitch(base + tilt_drag_pitch_delta(translation_y, view_height, maximum_pitch, self.gestures.tilt_gesture_sensitivity), f64::INFINITY, now);
+        self.tilt(tilt_drag_pitch_delta(translation_y, view_height, maximum_pitch, self.gestures.tilt_gesture_sensitivity));
     }
 
     /// The debug panel the host draws over the map, as the style file states it.
@@ -2289,8 +2278,8 @@ impl MapEngine {
     /// A drag in the pitch zone, the bottom leading corner of the view,
     /// by a vertical distance in points in a zone `zone_height` points
     /// high: down tilts further, the whole height sweeping the pitch from
-    /// its least to its most. The camera eases to the new pitch from
-    /// `now`, as a two-finger tilt does.
+    /// its least to its most. The zone is a slider, so the camera eases
+    /// to the new pitch from `now`.
     pub fn tilt_by_zone_drag(&mut self, translation_y: f64, zone_height: f64, now: f64) {
         self.cancel_glides();
         if zone_height.is_nan() || zone_height <= 0.0 {
