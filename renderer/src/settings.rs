@@ -224,21 +224,14 @@ pub struct TileLoadingSettings {
 }
 
 /// The 3D models drawn over the map in place of some of its buildings,
-/// whether they draw and how: the style file's `modelArchive`. The models
+/// whether they draw and how: the style file's `buildingModels`. The models
 /// come in the map's tiles with its buildings (`BuildingTilesSettings`),
-/// lighter in the coarser ones, so a source here says only that the models draw: no store
-/// reads its address, its headers, its memory budget or its disk quota.
+/// lighter in the coarser ones, so they have no address of their own.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ModelArchiveSettings {
-    /// Turns the models on (`archiveURL`, `tileURLTemplate`): `None` is a map
-    /// that draws the buildings' boxes in their place. The address is not read.
-    pub source: Option<Location>,
-    /// Not read (`requestHeaders`).
-    pub request_headers: Vec<(String, String)>,
-    /// Not read (`memoryBudgetInBytes`).
-    pub memory_budget_in_bytes: u64,
-    /// Not read (`diskCacheSizeInBytes`).
-    pub disk_cache_size_in_bytes: u64,
+pub struct BuildingModelsSettings {
+    /// Whether the models draw (`isEnabled`): off is a map that draws the
+    /// buildings' boxes in their place.
+    pub is_enabled: bool,
     /// How much nearer in depth than it stands a model is drawn, a share
     /// of its distance from the eye, by the camera's zoom (`depthBias`):
     /// what settles a wall a model shares with a building beside it. The
@@ -249,42 +242,31 @@ pub struct ModelArchiveSettings {
     pub minimum_zoom: f64,
 }
 
-impl ModelArchiveSettings {
+impl BuildingModelsSettings {
     /// The most a model is drawn nearer by: past it a model would show through what stands before it.
     pub const MAXIMUM_DEPTH_BIAS: f64 = 0.25;
 
     /// The depth bias at a zoom, within what the engine draws with.
     pub fn depth_bias_at(&self, zoom: f64) -> f64 {
         let bias = self.depth_bias.value_f64(zoom);
-        if bias.is_finite() { bias.clamp(0.0, ModelArchiveSettings::MAXIMUM_DEPTH_BIAS) } else { 0.0 }
+        if bias.is_finite() { bias.clamp(0.0, BuildingModelsSettings::MAXIMUM_DEPTH_BIAS) } else { 0.0 }
     }
 }
 
 #[derive(Deserialize)]
-struct ModelArchiveRepr {
-    #[serde(rename = "tileURLTemplate")]
-    tile_url_template: Option<String>,
-    #[serde(rename = "archiveURL")]
-    archive_url: Option<String>,
-    #[serde(rename = "requestHeaders")]
-    request_headers: std::collections::BTreeMap<String, String>,
-    #[serde(rename = "memoryBudgetInBytes")]
-    memory_budget_in_bytes: f64,
-    #[serde(rename = "diskCacheSizeInBytes")]
-    disk_cache_size_in_bytes: f64,
+struct BuildingModelsRepr {
+    #[serde(rename = "isEnabled")]
+    is_enabled: bool,
     #[serde(rename = "depthBias")]
     depth_bias: ZoomCurve,
     #[serde(rename = "minimumZoom")]
     minimum_zoom: f64,
 }
 
-impl From<ModelArchiveRepr> for ModelArchiveSettings {
-    fn from(repr: ModelArchiveRepr) -> ModelArchiveSettings {
-        ModelArchiveSettings {
-            source: Location::named(repr.archive_url, repr.tile_url_template),
-            request_headers: repr.request_headers.into_iter().collect(),
-            memory_budget_in_bytes: repr.memory_budget_in_bytes.max(0.0) as u64,
-            disk_cache_size_in_bytes: repr.disk_cache_size_in_bytes.max(0.0) as u64,
+impl From<BuildingModelsRepr> for BuildingModelsSettings {
+    fn from(repr: BuildingModelsRepr) -> BuildingModelsSettings {
+        BuildingModelsSettings {
+            is_enabled: repr.is_enabled,
             depth_bias: repr.depth_bias,
             minimum_zoom: repr.minimum_zoom,
         }
@@ -688,8 +670,8 @@ pub struct MapSettings {
     pub pins: PinSettings,
     /// The grid of tiles an app's user picks tiles on (`tileGrid`), drawn when the app attaches one.
     pub tile_grid: TileGridSettings,
-    /// The 3D models of the map's buildings and how they are drawn (`modelArchive`).
-    pub model_archive: ModelArchiveSettings,
+    /// The 3D models of the map's buildings and how they are drawn (`buildingModels`).
+    pub building_models: BuildingModelsSettings,
     /// The map's buildings from zoom 11 on (`buildingTiles`).
     pub building_tiles: BuildingTilesSettings,
     /// The roads as meshes and how they are drawn (`roadArchive`).
@@ -946,7 +928,7 @@ struct SettingsRepr {
     scene: SceneSettings,
     pins: PinSettings,
     tile_grid: TileGridRepr,
-    model_archive: ModelArchiveRepr,
+    building_models: BuildingModelsRepr,
     #[serde(rename = "buildingTiles")]
     building_tiles: BuildingTilesRepr,
     #[serde(rename = "roadArchive")]
@@ -1494,7 +1476,7 @@ impl MapSettings {
             },
             pins: repr.pins,
             tile_grid: repr.tile_grid.into(),
-            model_archive: repr.model_archive.into(),
+            building_models: repr.building_models.into(),
             building_tiles: repr.building_tiles.into(),
             road_archive: repr.road_archive.into(),
         })
@@ -1800,15 +1782,9 @@ mod tests {
             ("camera.bearingFollowEnabled", "false"),
             ("camera.bearingFollowHalfLife", "0.1"),
             ("tiles.network.tileRequestHeaders", r#"{"Authorization":"Bearer of-a-test"}"#),
-            ("modelArchive.tileURLTemplate", r#""https://example.org/models/{z}/{x}/{y}.tile""#),
-            ("modelArchive.tileURLTemplate", "null"),
-            ("modelArchive.archiveURL", r#""https://example.org/models.pmtiles""#),
-            ("modelArchive.archiveURL", "null"),
-            ("modelArchive.requestHeaders", r#"{"Authorization":"Bearer of-a-test"}"#),
-            ("modelArchive.memoryBudgetInBytes", "1048576"),
-            ("modelArchive.diskCacheSizeInBytes", "0"),
-            ("modelArchive.depthBias", curve),
-            ("modelArchive.minimumZoom", "13"),
+            ("buildingModels.isEnabled", "false"),
+            ("buildingModels.depthBias", curve),
+            ("buildingModels.minimumZoom", "13"),
             ("buildingTiles.tileURLTemplate", r#""https://example.org/buildings/{z}/{x}/{y}.mvt""#),
             ("buildingTiles.tileURLTemplate", "null"),
             ("buildingTiles.archiveURL", r#""https://example.org/buildings.pmtiles""#),
@@ -1956,9 +1932,8 @@ mod tests {
         assert_eq!((badge.is_visible, badge.size, badge.position, badge.margin), (false, AttributionSize::Large, AttributionPosition::TopCenter, 12.0));
         assert_eq!((badge.text_color, badge.shows_engine_credit, badge.scroll_speed), (Some([0.1, 0.2, 0.3, 0.5]), false, 45.0));
         assert_eq!(badge.attribution_override, Some(Attribution::new(vec![AttributionCredit::in_zooms("© A survey", 2.0..9.0)], None)));
-        let models = &settings.model_archive;
-        assert_eq!((&models.source, models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (&None, 1_048_576, 0));
-        assert_eq!(models.request_headers, [("Authorization".to_owned(), "Bearer of-a-test".to_owned())]);
+        let models = &settings.building_models;
+        assert!(!models.is_enabled);
         assert_eq!(models.minimum_zoom, 13.0);
         // The curve of the test runs to one, and a model is drawn nearer by a quarter of its distance at most.
         assert_eq!((models.depth_bias_at(3.0), models.depth_bias_at(9.0)), (0.25, 0.25));
@@ -2026,16 +2001,14 @@ mod tests {
         assert_eq!(example.tile_source, TileArchiveLocation::Url("https://example.com/planet.pmtiles".to_owned()));
     }
 
-    /// The shipped files name the hosted models by address, drawn from camera zoom 12 and no nearer than they stand.
+    /// The shipped files draw the models, from camera zoom 12 and no nearer than they stand.
     #[test]
-    fn the_shipped_files_draw_the_hosted_models() {
-        let models = MapSettings::day("en").model_archive;
-        assert_eq!(models.source, Some(Location::Addresses("https://tiles.immersivemap.dev/models/{z}/{x}/{y}.tile".to_owned())));
-        assert!(models.request_headers.is_empty());
-        assert_eq!((models.memory_budget_in_bytes, models.disk_cache_size_in_bytes), (134_217_728, 536_870_912));
+    fn the_shipped_files_draw_the_models() {
+        let models = MapSettings::day("en").building_models;
+        assert!(models.is_enabled);
         assert_eq!(models.minimum_zoom, 12.0);
         assert_eq!([13.0, 14.0, 17.0].map(|zoom| models.depth_bias_at(zoom)), [0.0; 3]);
-        assert_eq!(MapSettings::night("en").model_archive, models);
+        assert_eq!(MapSettings::night("en").building_models, models);
     }
 
     /// The shipped files name no road tiles: the map draws its own flat roads.
@@ -2047,27 +2020,6 @@ mod tests {
         assert_eq!(roads.minimum_zoom, 13.0);
         assert_eq!((roads.materials[0], roads.paints[1]), ([0.42, 0.43, 0.46], [0.93, 0.76, 0.18]));
         assert_eq!(MapSettings::night("en").road_archive.source, None);
-    }
-
-    /// The models' source is the file's word for word: an archive goes before an address, whatever address is named is the one read, and neither is no source.
-    #[test]
-    fn the_models_source_is_an_archive_or_addresses_or_none() {
-        let day = map_style_file::presets::DAY_FILE;
-        let source = |changes: &[(&str, &str)]| {
-            let changes: Vec<_> = changes.iter().map(|(name, value)| change(&format!("modelArchive.{name}"), value)).collect();
-            MapSettings::from_style_file(&style_file_with(day, &changes).unwrap(), "en").unwrap().model_archive.source
-        };
-        let (archive, template) = (r#""/data/models.pmtiles""#, r#""https://example.org/own/{z}/{x}/{y}.tile?key=a""#);
-        let archived = Some(Location::Archive("/data/models.pmtiles".to_owned()));
-        let addressed = Some(Location::Addresses("https://example.org/own/{z}/{x}/{y}.tile?key=a".to_owned()));
-        assert_eq!(source(&[("archiveURL", archive), ("tileURLTemplate", template)]), archived);
-        // An archive named over the shipped file goes before the address the file has.
-        assert_eq!(source(&[("archiveURL", archive)]), archived);
-        assert_eq!(source(&[("tileURLTemplate", template)]), addressed);
-        // What the library's `modelArchive(null)` sets: neither.
-        assert_eq!(source(&[("archiveURL", "null"), ("tileURLTemplate", "null")]), None);
-        // An archive on the hosted tiles' host is an archive as any other.
-        assert_eq!(source(&[("archiveURL", r#""https://tiles.immersivemap.dev/models.pmtiles""#)]), Some(Location::Archive("https://tiles.immersivemap.dev/models.pmtiles".to_owned())));
     }
 
     /// An archive that goes on with the closer buildings alone ends its ground before them, and no other source does.

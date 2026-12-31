@@ -43,8 +43,8 @@ fn settings_of(file: fn(&str) -> MapSettings) -> MapSettings {
     // With SMOOTH set every test draws its world in samples.
     let multisample_count = if std::env::var_os("SMOOTH").is_some() { 4 } else { 1 };
     let mut settings = MapSettings { tile_source: TileArchiveLocation::File(archive.into()), multisample_count, ..file("en") };
-    // The shipped files name the hosted models and the hosted buildings: the tests draw without the network.
-    settings.model_archive.source = None;
+    // The shipped files name the hosted buildings and draw their models: the tests draw without the network, and without models unless they say so.
+    settings.building_models.is_enabled = false;
     settings.building_tiles.source = fixture_archive().map(building_archive);
     settings
 }
@@ -56,10 +56,10 @@ fn building_archive(path: PathBuf) -> Location {
     Location::Archive(path.to_string_lossy().into_owned())
 }
 
-/// The day's file as it ships, but for the hosted models and buildings: the tests draw without the network.
+/// The day's file as it ships, but for the models and the hosted buildings: the tests draw without the network.
 fn shipped_day() -> MapSettings {
     let mut settings = MapSettings::day("en");
-    settings.model_archive.source = None;
+    settings.building_models.is_enabled = false;
     settings.building_tiles.source = None;
     settings
 }
@@ -2408,12 +2408,11 @@ fn model_tile_casting(zoom: u32, x: u32, y: u32, boxes: &[([f32; 4], f32, [u8; 4
 }
 
 /// Has the map read its tiles and the closer building tiles from `archive`
-/// and draw the models in them: any source of models turns them on, and its
-/// address is not read.
+/// and draw the models in them.
 fn read_models(settings: &mut MapSettings, archive: &Path) {
     settings.tile_source = TileArchiveLocation::File(archive.to_owned().into());
     settings.building_tiles.source = Some(building_archive(archive.to_owned()));
-    settings.model_archive.source = Some(Location::Archive("/nonexistent/models.pmtiles".to_owned()));
+    settings.building_models.is_enabled = true;
 }
 
 /// The parts of the first two boxes of a tile (IMSI version 1): one shape,
@@ -2604,7 +2603,7 @@ fn the_tiles_draw_their_models_over_the_map() {
     read_models(&mut settings, &archive);
     settings.scene.extrusion.rise_seconds = 0.0;
     let mut without = settings.clone();
-    without.model_archive.source = None;
+    without.building_models.is_enabled = false;
     let Some(mut engine) = engine_drawing(&tile_settings(), &without) else { return };
     engine.set_frame_time(Some(10.0));
     // Red Square tilted, at the archive's coarser zoom.
@@ -2774,7 +2773,7 @@ fn a_drawn_model_hides_the_buildings_that_name_it_at_every_zoom() {
     read_models(&mut with, &archive);
     with.scene.extrusion.rise_seconds = 0.0;
     let mut without = with.clone();
-    without.model_archive.source = None;
+    without.building_models.is_enabled = false;
     let Some(mut engine) = engine_drawing(&tile_settings(), &without) else { return };
     for zoom in [13.2, 14.2, 15.2] {
         engine.set_camera_position(55.7539, 37.6208, zoom, 0.0, 0.0).expect("Moscow");

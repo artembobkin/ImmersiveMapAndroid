@@ -455,7 +455,7 @@ pub struct MapEngine {
     /// What draws the models of the map's buildings, made by the first frame
     /// that draws from the models' zoom, and the settings they are drawn by.
     model_tiles: Option<ModelTilesSubsystem>,
-    model_archive: crate::settings::ModelArchiveSettings,
+    building_models: crate::settings::BuildingModelsSettings,
     /// What the parts of the generated houses may cost a frame (`ModelPartLimits`).
     part_limits: crate::settings::ModelPartLimits,
     /// The road tiles, made by the first frame that draws from the roads'
@@ -768,7 +768,7 @@ impl MapEngine {
             scene_models: None,
             model_files: Arc::new(DiskFiles),
             model_tiles: None,
-            model_archive: settings.model_archive.clone(),
+            building_models: settings.building_models.clone(),
             part_limits: settings.building_tiles.part_limits,
             road_cache: (tiles.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch),
             road_tiles: None,
@@ -1125,11 +1125,11 @@ impl MapEngine {
             grid.set_settings(&self.tile_grid_settings);
         }
         self.flat_tiles.set_building_tiles(settings);
-        self.model_archive = settings.model_archive.clone();
+        self.building_models = settings.building_models.clone();
         // The limits of a frame hold from the next one on. Those of a tile load the tiles again, above.
         self.part_limits = settings.building_tiles.part_limits;
         if let Some(tiles) = &mut self.model_tiles {
-            tiles.set_settings(&self.model_archive, self.scene.extrusion.rise_seconds);
+            tiles.set_settings(&self.building_models, self.scene.extrusion.rise_seconds);
             tiles.set_part_limits(self.part_limits);
         }
         self.road_archive = settings.road_archive.clone();
@@ -1421,10 +1421,10 @@ impl MapEngine {
 
     /// Makes what draws the models, for a map whose settings turn them on.
     fn ensure_model_tiles(&mut self) {
-        if self.model_tiles.is_some() || self.model_archive.source.is_none() {
+        if self.model_tiles.is_some() || !self.building_models.is_enabled {
             return;
         }
-        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.share_casters(), self.flat_tiles.standing_bindings(), self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.model_archive, self.part_limits, self.scene.extrusion.rise_seconds) {
+        match ModelTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.share_casters(), self.flat_tiles.standing_bindings(), self.flat_tiles.drawn_models(), self.flat_tiles.standing_buildings(), &self.building_models, self.part_limits, self.scene.extrusion.rise_seconds) {
             Ok(mut made) => {
                 made.set_hidden_model_ids(self.hidden_model_ids.clone());
                 self.model_tiles = Some(made);
@@ -1432,7 +1432,7 @@ impl MapEngine {
             Err(error) => {
                 log::error!("what draws the models was not made: {error}");
                 // Not tried again with every frame.
-                self.model_archive.source = None;
+                self.building_models.is_enabled = false;
             }
         }
     }
@@ -2389,7 +2389,7 @@ impl MapEngine {
     /// animation needs to draw the scene again.
     fn draw_frame(&mut self, caches_scene: bool) -> Result<(FrameStats, bool), EngineError> {
         // What draws the models is made by the first frame that draws from their zoom.
-        if self.model_tiles.is_none() && self.model_archive.source.is_some() && self.camera.planning_zoom() >= self.model_archive.minimum_zoom && !self.is_spherical() {
+        if self.model_tiles.is_none() && self.building_models.is_enabled && self.camera.planning_zoom() >= self.building_models.minimum_zoom && !self.is_spherical() {
             self.ensure_model_tiles();
         }
         // The road tiles likewise.
@@ -2477,7 +2477,7 @@ impl MapEngine {
         let (shadow_map, shadow_mask) = (self.shadow_targets.map().clone(), self.shadow_targets.mask().clone());
         let shade_coverage = self.shadow_targets.shade_coverage().cloned();
         // The models draw from the map's tiles, and before them.
-        let buildings = self.flat_tiles.plan_tiles(&view, self.camera.planning_zoom(), self.model_archive.source.is_some());
+        let buildings = self.flat_tiles.plan_tiles(&view, self.camera.planning_zoom(), self.building_models.is_enabled);
         let context = FrameContext { frame_number: self.frame_number, draw_width: self.width, draw_height: self.height, pixels_per_point: self.pixels_per_point, planning_zoom: self.camera.planning_zoom(), animated_zoom, view: &view, buildings: &buildings, projection_view, globe_handover, palette: &palette, base_colors, time_seconds, ground_fog, building_fog, model_lighting, scene_depth: &scene_depth, hides_road_names, shadows: shadows.as_ref(), shadow_map: &shadow_map, shadow_mask: &shadow_mask, shade_coverage: shade_coverage.as_ref(), ground: ground.as_ref() };
         let clear_color = frame_clear_color(globe_handover, &self.scene.space, self.camera.planning_zoom(), self.uncovered_color.unwrap_or(base_colors.map.map(f64::from))).map(|value| value as f32);
         let mut subsystems: Vec<&mut dyn RenderSubsystem> = vec![&mut self.starfield];

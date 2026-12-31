@@ -8,7 +8,7 @@
 //! models of the tiles it places (`FrameContext::buildings`), over
 //! the same ground and in the same cells, and those of the tiles beside the
 //! view, whose models reach into it. The settings say whether they
-//! draw at all and how (`ModelArchiveSettings`).
+//! draw at all and how (`BuildingModelsSettings`).
 //!
 //! A tile's models are one mesh in the tile's space with its colours in its
 //! vertices, so a tile is one draw under the matrix the map's own buildings
@@ -73,7 +73,7 @@ use surfaces::ModelSurfaces;
 use crate::frame::{FrameContext, RenderSubsystem};
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
 use crate::scene_models::math::Volume;
-use crate::settings::{ModelArchiveSettings, ModelPartLimits};
+use crate::settings::{BuildingModelsSettings, ModelPartLimits};
 use crate::shadows::CasterHole;
 use crate::tiles::buildings::{self, ExtrusionRise, STANDING_DEPTH, STANDING_STENCIL, SharedStanding};
 use crate::tiles::pipelines::{globe_shader, stencil};
@@ -487,7 +487,7 @@ pub struct ModelTilesSubsystem {
     drawn_models: SharedDrawnModels,
     /// The map's buildings as the last frame stood them.
     standing_buildings: SharedStanding,
-    settings: ModelArchiveSettings,
+    settings: BuildingModelsSettings,
     rise_seconds: f64,
     rise: ExtrusionRise<Slot>,
     records: Vec<u8>,
@@ -525,7 +525,7 @@ impl ModelTilesSubsystem {
         standing: (GroupLayout, SharedGroup),
         drawn_models: SharedDrawnModels,
         standing_buildings: SharedStanding,
-        settings: &ModelArchiveSettings,
+        settings: &BuildingModelsSettings,
         part_limits: ModelPartLimits,
         rise_seconds: f64,
     ) -> Result<ModelTilesSubsystem, VulkanError> {
@@ -569,7 +569,7 @@ impl ModelTilesSubsystem {
     }
 
     /// Takes new settings, which the next frame draws by. Nothing is loaded.
-    pub fn set_settings(&mut self, settings: &ModelArchiveSettings, rise_seconds: f64) {
+    pub fn set_settings(&mut self, settings: &BuildingModelsSettings, rise_seconds: f64) {
         self.rise_seconds = rise_seconds;
         self.settings = settings.clone();
     }
@@ -610,7 +610,7 @@ impl ModelTilesSubsystem {
         let settings = &self.settings;
         // The tiles are in the flat map's space and draw there alone. Below
         // their zoom, and on a map with the models off, they stand in for no building.
-        let is_raised = settings.source.is_some() && view.presentation.surface_mode == SurfaceMode::Flat && context.planning_zoom >= settings.minimum_zoom;
+        let is_raised = settings.is_enabled && view.presentation.surface_mode == SurfaceMode::Flat && context.planning_zoom >= settings.minimum_zoom;
         let mut drawn: Vec<(Slot, u64, &Arc<ModelTileMesh>)> =
             if is_raised { context.buildings.iter().filter_map(|placed| Some((placed.placement.place_in, placed.placement.cells, placed.contents.models.as_ref()?))).collect() } else { Vec::new() };
         // The tiles whose parts the frame has no room for, known by their
@@ -727,7 +727,7 @@ impl ModelTilesSubsystem {
             }
             // Of a tile at the view's edge, the cells the camera may see. The
             // depth is not tested, as for the buildings' cells: a model is
-            // drawn nearer than it stands (`ModelArchiveSettings::depth_bias`).
+            // drawn nearer than it stands (`BuildingModelsSettings::depth_bias`).
             // A tile coming up out of the ground stands lowered, so its cells
             // are tested from there up to where they will stand.
             let corner = |bounds: &[f32; 3]| [placed[12] + f64::from(bounds[0]) * scale, placed[13] + f64::from(bounds[1]) * scale, f64::from(bounds[2]) * scale];

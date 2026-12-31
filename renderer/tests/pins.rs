@@ -42,7 +42,7 @@ impl PinImages for Pictures {
 fn settings() -> MapSettings {
     let mut settings = MapSettings { tile_source: TileArchiveLocation::File(PathBuf::from("no-archive.pmtiles").into()), ..MapSettings::day("en") };
     // The shipped file names the hosted models and the hosted buildings: the tests draw without the network.
-    settings.model_archive.source = None;
+    settings.building_models.is_enabled = false;
     settings.building_tiles.source = None;
     settings
 }

@@ -1189,7 +1189,7 @@ class ImmersiveMapSettings private constructor(
 
     /**
      * The evening and the night of the models of the map's buildings
-     * ([modelTileURLTemplate], [modelArchive]): their walls darken evenly
+     * ([buildingModels]): their walls darken evenly
      * with [darkness], and the lights in their windows and signs switch on
      * and off at thresholds of it. The extruded buildings, the ground, the roads and the app's own
      * 3D models take the colours of the style and do not follow it.
@@ -1343,60 +1343,33 @@ class ImmersiveMapSettings private constructor(
     // The models.
 
     /**
-     * Turns the 3D models of the map's buildings on, or off with null:
+     * Draws the 3D models of the map's buildings, or leaves them out:
      *
      *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
-     *         .modelArchive(null)
+     *         .buildingModels(false)
      *
      * The models come in the map's own tiles with the ground and the
      * buildings of the place, so a map reads one tile for them all, and
-     * near the camera in the closer building tiles ([buildingTiles]). The
-     * settings of the models say whether they draw and how: the
-     * address and the [headers] given here are not read, and any address
-     * turns the models on. With the models off the map reads the same tiles
-     * and draws the plain buildings.
+     * near the camera in the closer building tiles ([buildingTiles]). With
+     * the models off the map reads the same tiles and draws the plain
+     * buildings. They are on in the engine's style files.
      *
      * The models show on the flat map over the ground their tile's
      * buildings do, lighter in the coarser tiles far from the camera. A
      * tile standing in for one on its way draws its models too. While
      * a model is drawn, the building that names it is not.
      *
-     * How the models draw is [modelArchiveSettings], whichever order the
+     * How the models draw is [buildingModelsSettings], whichever order the
      * two are written in.
      */
-    fun modelArchive(archiveUrl: String?, headers: Map<String, String> = emptyMap()) = changed(
-        MODEL_ARCHIVE_URL to (archiveUrl?.json() ?: NULL),
-        "modelArchive.tileURLTemplate" to NULL,
-        "modelArchive.requestHeaders" to JSONObject(headers).toString(),
-    )
+    fun buildingModels(isEnabled: Boolean) = buildingModelsSettings(isEnabled = isEnabled)
 
     /**
-     * Turns the models on, as [modelArchive] with an address does. The
-     * archive is not read.
-     */
-    fun modelArchive(archive: ImmersiveMapTileArchive, headers: Map<String, String> = emptyMap()) = modelArchive(archive.location, headers)
-
-    /**
-     * Turns the models on, as [modelArchive] with an address does. The
-     * [template] and the [headers] are not read: the models come in the
-     * map's tiles and in the closer building tiles ([buildingTiles]).
-     */
-    fun modelTileURLTemplate(template: String, headers: Map<String, String> = emptyMap()) = changed(
-        MODEL_ARCHIVE_URL to NULL,
-        "modelArchive.tileURLTemplate" to template.json(),
-        "modelArchive.requestHeaders" to JSONObject(headers).toString(),
-    )
-
-    /**
-     * How the models of the map's buildings draw. A null is left as it is,
-     * and the values hold whether they are written before or after
-     * [modelArchive]:
+     * Whether the models of the map's buildings draw, and how. A null is
+     * left as it is:
      *
-     *     settings.modelArchiveSettings(minimumZoom = 14.0)
+     *     settings.buildingModelsSettings(minimumZoom = 14.0)
      *
-     * [memoryBudgetInBytes] and [diskCacheSizeInBytes] are not read: the
-     * models count in the budgets of the buildings
-     * ([buildingTilesSettings]).
      * [depthBias] draws the models nearer in depth than they stand, by a
      * share of their distance from the camera, by the camera zoom, for
      * tiles whose models stand over buildings that do not name them. It
@@ -1405,16 +1378,14 @@ class ImmersiveMapSettings private constructor(
      * [minimumZoom] is the camera zoom the models draw from, 12 in the
      * engine's style files. There are no models under zoom 12.
      */
-    fun modelArchiveSettings(
-        memoryBudgetInBytes: Long? = null,
-        diskCacheSizeInBytes: Long? = null,
+    fun buildingModelsSettings(
+        isEnabled: Boolean? = null,
         depthBias: ImmersiveMapZoomCurve? = null,
         minimumZoom: Double? = null,
     ) = changed(
-        "modelArchive.memoryBudgetInBytes" to memoryBudgetInBytes?.coerceAtLeast(0)?.json(),
-        "modelArchive.diskCacheSizeInBytes" to diskCacheSizeInBytes?.coerceAtLeast(0)?.json(),
-        "modelArchive.depthBias" to depthBias?.json,
-        "modelArchive.minimumZoom" to minimumZoom?.json(),
+        "buildingModels.isEnabled" to isEnabled?.json(),
+        "buildingModels.depthBias" to depthBias?.json,
+        "buildingModels.minimumZoom" to minimumZoom?.json(),
     )
 
     // The roads as meshes.
@@ -1518,7 +1489,7 @@ class ImmersiveMapSettings private constructor(
      * changed. [headers] are added to every request. A change of the headers
      * alone reads the tiles again, the ones drawn staying meanwhile.
      *
-     * A tile carries the 3D models of its place too ([modelArchive]). A
+     * A tile carries the 3D models of its place too ([buildingModels]). A
      * building may name the model that stands in for it, and is not drawn
      * while the model is.
      */
@@ -1708,10 +1679,9 @@ class ImmersiveMapSettings private constructor(
         private const val NULL = "null"
         private const val CLOUD_COVERAGE = "postProcessing.cloudCoverage"
         private const val TILE_ARCHIVE_URL = "tiles.network.tileArchiveURL"
-        private const val MODEL_ARCHIVE_URL = "modelArchive.archiveURL"
         private const val BUILDING_ARCHIVE_URL = "buildingTiles.archiveURL"
         private const val ROAD_ARCHIVE_URL = "roadArchive.archiveURL"
-        private val ARCHIVE_URLS = setOf(TILE_ARCHIVE_URL, MODEL_ARCHIVE_URL, BUILDING_ARCHIVE_URL, ROAD_ARCHIVE_URL)
+        private val ARCHIVE_URLS = setOf(TILE_ARCHIVE_URL, BUILDING_ARCHIVE_URL, ROAD_ARCHIVE_URL)
 
         /** The values of a ground fog, as the file names them. */
         private val MOUNTAIN_FOG_VALUES = listOf(
