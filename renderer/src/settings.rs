@@ -1885,12 +1885,12 @@ mod tests {
         assert_eq!(example.tile_source, TileArchiveLocation::Url("https://example.com/planet.pmtiles".to_owned()));
     }
 
-    /// The shipped files draw the models, from camera zoom 12 and no nearer than they stand.
+    /// The shipped files draw the models, from camera zoom 11 and no nearer than they stand.
     #[test]
     fn the_shipped_files_draw_the_models() {
         let models = MapSettings::day("en").building_models;
         assert!(models.is_enabled);
-        assert_eq!(models.minimum_zoom, 12.0);
+        assert_eq!(models.minimum_zoom, 11.0);
         assert_eq!([13.0, 14.0, 17.0].map(|zoom| models.depth_bias_at(zoom)), [0.0; 3]);
         assert_eq!(MapSettings::night("en").building_models, models);
     }

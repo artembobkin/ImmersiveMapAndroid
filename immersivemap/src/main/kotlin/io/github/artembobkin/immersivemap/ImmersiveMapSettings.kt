@@ -1360,8 +1360,8 @@ class ImmersiveMapSettings private constructor(
      * tiles whose models stand over buildings that do not name them. It
      * is 0 in the engine's style files.
      *
-     * [minimumZoom] is the camera zoom the models draw from, 12 in the
-     * engine's style files. There are no models under zoom 12.
+     * [minimumZoom] is the camera zoom the models draw from, 11 in the
+     * engine's style files. There are no models under zoom 11.
      */
     fun buildingModelsSettings(
         isEnabled: Boolean? = null,
