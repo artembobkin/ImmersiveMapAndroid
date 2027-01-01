@@ -453,7 +453,7 @@ mod tests {
 
     /// The fixtures' archive, none where they are not (CI).
     fn fixture() -> Option<std::path::PathBuf> {
-        let root = std::env::var_os("FIXTURES").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ImmersiveMapWeb/fixtures"));
+        let root = std::env::var_os("FIXTURES").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures"));
         let path = root.join("fixtures.pmtiles");
         if !path.is_file() {
             eprintln!("no fixtures at {}, the file archive test is skipped", path.display());

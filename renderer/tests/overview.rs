@@ -36,7 +36,7 @@ fn the_overview_carries_the_biomes_down_to_zoom_7_and_stops_there() {
 
 #[test]
 fn a_merged_tile_holds_the_map_tiles_layers_then_the_overviews() {
-    let root = std::env::var_os("FIXTURES").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ImmersiveMapWeb/fixtures"));
+    let root = std::env::var_os("FIXTURES").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures"));
     let path = root.join("fixtures.pmtiles");
     if !path.is_file() {
         eprintln!("no fixtures at {}, the merge test is skipped", path.display());

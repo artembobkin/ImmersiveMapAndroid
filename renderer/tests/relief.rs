@@ -20,9 +20,10 @@ use map_renderer::tiles::loader::{ParseSettings, TileLoader};
 use map_renderer::tiles::source::{Answer, TileAddresses, TileSource};
 
 /// The fixtures' terrain directory, `terrain/` of the fixtures `FIXTURES`
-/// names, else of ImmersiveMap Web's checkout beside this one.
+/// names, else of `fixtures/`, which `cargo run --release --example
+/// fetch_fixtures` downloads.
 fn fixture_terrain() -> Option<PathBuf> {
-    let root = std::env::var_os("FIXTURES").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ImmersiveMapWeb/fixtures"));
+    let root = std::env::var_os("FIXTURES").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures"));
     let path = root.join("terrain");
     path.join("12-2135-1457.webp").is_file().then_some(path)
 }

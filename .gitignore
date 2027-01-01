@@ -1,5 +1,7 @@
 /engine/target
 /renderer/target
+# The tiles the tests draw, downloaded by the renderer's example fetch_fixtures.
+/renderer/fixtures
 .gradle
 build
 /local.properties

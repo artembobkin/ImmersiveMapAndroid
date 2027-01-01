@@ -22,9 +22,10 @@ use map_renderer::vulkan::Turn;
 use map_renderer::{EngineError, MapEngine, MapSettings, SceneDemand, SceneSettings, StarfieldSettings, TileArchiveLocation, TileSettings, Weather};
 
 /// The fixture archive, `fixtures.pmtiles` of the fixtures `FIXTURES`
-/// names, else of ImmersiveMap Web's checkout beside this one.
+/// names, else of `fixtures/`, which `cargo run --release --example
+/// fetch_fixtures` downloads.
 fn fixture_archive() -> Option<PathBuf> {
-    let root = std::env::var_os("FIXTURES").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ImmersiveMapWeb/fixtures"));
+    let root = std::env::var_os("FIXTURES").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures"));
     let path = root.join("fixtures.pmtiles");
     path.is_file().then_some(path)
 }
@@ -438,7 +439,7 @@ fn frame_with_tiles(engine: &mut MapEngine) -> map_renderer::FrameStats {
 #[test]
 fn the_fixture_tiles_of_moscow_load_and_draw_the_ground_and_the_roads() {
     if fixture_archive().is_none() {
-        eprintln!("no fixtures at {}, the tile frame test is skipped", std::env::var("FIXTURES").unwrap_or_else(|_| "the checkout beside this one".to_owned()));
+        eprintln!("no fixtures at {}, the tile frame test is skipped", std::env::var("FIXTURES").unwrap_or_else(|_| "renderer/fixtures (the example fetch_fixtures downloads them)".to_owned()));
         return;
     }
     let Some(mut engine) = engine() else { return };
@@ -861,7 +862,7 @@ fn set_night(engine: &mut MapEngine, night: bool) {
 #[test]
 fn night_and_day_switch_with_the_map_kept_on_screen() {
     if fixture_archive().is_none() {
-        eprintln!("no fixtures at {}, the tile frame test is skipped", std::env::var("FIXTURES").unwrap_or_else(|_| "the checkout beside this one".to_owned()));
+        eprintln!("no fixtures at {}, the tile frame test is skipped", std::env::var("FIXTURES").unwrap_or_else(|_| "renderer/fixtures (the example fetch_fixtures downloads them)".to_owned()));
         return;
     }
     let Some(mut engine) = engine() else { return };
@@ -893,7 +894,7 @@ fn night_and_day_switch_with_the_map_kept_on_screen() {
 #[test]
 fn the_globe_places_and_draws_its_tiles() {
     if fixture_archive().is_none() {
-        eprintln!("no fixtures at {}, the globe frame test is skipped", std::env::var("FIXTURES").unwrap_or_else(|_| "the checkout beside this one".to_owned()));
+        eprintln!("no fixtures at {}, the globe frame test is skipped", std::env::var("FIXTURES").unwrap_or_else(|_| "renderer/fixtures (the example fetch_fixtures downloads them)".to_owned()));
         return;
     }
     let Some(mut engine) = engine() else { return };
@@ -927,7 +928,7 @@ fn the_unroll_draws_through_the_morph_and_lands_on_the_plane() {
 #[test]
 fn the_overview_is_credited_below_its_zoom_and_never_without_it() {
     if fixture_archive().is_none() {
-        eprintln!("no fixtures at {}, the overview frame test is skipped", std::env::var("FIXTURES").unwrap_or_else(|_| "the checkout beside this one".to_owned()));
+        eprintln!("no fixtures at {}, the overview frame test is skipped", std::env::var("FIXTURES").unwrap_or_else(|_| "renderer/fixtures (the example fetch_fixtures downloads them)".to_owned()));
         return;
     }
     let with = tile_settings().with_overview(std::sync::Arc::from(map_assets::OVERVIEW.bytes));
@@ -2818,7 +2819,7 @@ fn an_archive_that_is_not_there_leaves_the_map_drawing_and_is_asked_again() {
     assert!(engine.retry_after().is_some(), "asked again, and failed again");
 }
 
-/// The tiles of the fixtures with models in them, beside the map's.
+/// The closer building tiles of the fixtures, with the models of their place, beside the map's.
 fn fixture_buildings() -> Option<PathBuf> {
     let path = fixture_archive()?.with_file_name("buildings.pmtiles");
     path.is_file().then_some(path)
@@ -2831,19 +2832,21 @@ fn the_fixture_models_of_moscow_stand_among_its_buildings() {
         return;
     };
     let mut settings = day();
-    read_models(&mut settings, &archive);
+    settings.building_tiles.source = Some(building_archive(archive.clone()));
+    settings.building_models.is_enabled = true;
     let Some(mut engine) = engine_drawing(&tile_settings(), &settings) else { return };
-    // The largest model of the fixture's tile 14/9904/5120, tilted.
+    // The largest model of the closer tile over the Kremlin, tilted.
     use map_renderer::tiles::archive::{Archive, FileRanges};
-    let tile = Archive::new(Box::new(FileRanges::new(&archive))).tile(14, 9904, 5120).expect("the archive reads").expect("the fixture's tile");
+    let [x, y] = map_geo::projection::world_mercator(55.752f64.to_radians(), 37.6175f64.to_radians()).map(|at| (at * 65536.0) as u32);
+    let tile = Archive::new(Box::new(FileRanges::new(&archive))).tile(16, x, y).expect("the archive reads").expect("the fixture's tile");
     let models = model_tile::building_tile::models_of(&tile).expect("a building tile").expect("models in it");
     let contents = model_tile::CompactTile::decode(models).expect("a model tile");
     let model = contents.models.iter().max_by_key(|model| model.index_count).expect("a model");
     eprintln!("the fixture's tile: {} models, {} indices", contents.models.len(), contents.indices.len());
-    // The fixture has tiles of zoom 14 alone, which a camera at 14 shows.
-    engine.set_camera_position(model.latitude, model.longitude, 14.6, 0.4, 0.9).expect("the fixture's model");
+    engine.set_camera_position(model.latitude, model.longitude, 16.6, 0.4, 0.9).expect("the fixture's model");
     let stats = frame_with_models(&mut engine);
-    eprintln!("the fixture's model tiles: {:?}", stats.model_tiles);
+    eprintln!("the fixture's model tiles: {:?}, {:?}", stats.model_tiles, stats.tile_stats);
+    assert!(stats.tile_stats.building_tiles >= 4, "the four closer tiles stand: {stats:?}");
     assert!(stats.model_tiles.drawn > 0, "the fixture's models stand: {stats:?}");
 }
 
