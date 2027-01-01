@@ -16,5 +16,7 @@ pub mod screen;
 pub mod surface;
 pub mod system_glyphs;
 pub mod tile_labels;
+pub mod tile_reach;
 pub mod visibility;
 pub mod working_set;
+pub mod zoom_head;

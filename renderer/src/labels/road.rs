@@ -21,6 +21,7 @@
 //! (`RoadLabelTileRecord::update_relief_metres`).
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use map_frame::planner::Slot;
@@ -305,6 +306,11 @@ pub struct RoadLabelCache {
 }
 
 impl RoadLabelCache {
+    /// The label instances of a tile of the set, `None` for a tile not in it.
+    pub fn run(&self, owner: Slot) -> Option<Range<usize>> {
+        self.records.iter().find(|record| record.owner == owner).map(|record| record.instance_start..record.instance_start + record.instance_count())
+    }
+
     /// Brings the set up to `sources` (in winner order) and returns the change: the surviving records' runs.
     /// `path_step` is the grid a tile zoom's ground rises on (`GroundHeights::path_step`), which a new record's paths are cut at.
     pub fn synchronize(&mut self, sources: &[LabelSource], path_step: impl Fn(i32) -> Option<f64>) -> LabelWorkingSetChange {

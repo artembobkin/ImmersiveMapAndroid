@@ -5,6 +5,7 @@ package io.github.artembobkin.immersivemap
 
 import android.content.Context
 import android.graphics.Bitmap
+import io.github.artembobkin.immersivemap.engine.EngineLocalTile
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
 import io.github.artembobkin.immersivemap.engine.PictureSide
@@ -226,8 +227,10 @@ class ImmersiveMapStillRecorder(context: Context) {
      * and null is where an untouched map starts. [layers] is the
      * controller whose layers of the app's own data to draw, as they are
      * when the capture starts: the capture waits for their sources to be
-     * read and for them to be prepared. Safe to call from the
-     * main thread: the work is done off it. Throws
+     * read and for them to be prepared. [localBuildingTiles] are building
+     * tiles of this picture's own, in place of the map's at their addresses
+     * ([ImmersiveMapModelTilesController.setLocalTiles]). Safe to call from
+     * the main thread: the work is done off it. Throws
      * [ImmersiveMapStillCaptureException].
      */
     suspend fun capture(
@@ -237,17 +240,18 @@ class ImmersiveMapStillRecorder(context: Context) {
         layers: ImmersiveMapLayersController? = null,
         sceneModels: List<ImmersiveMapSceneModel> = emptyList(),
         configuration: ImmersiveMapStillConfiguration = ImmersiveMapStillConfiguration.default,
+        localBuildingTiles: List<ImmersiveMapLocalTile> = emptyList(),
     ): Bitmap {
         if (!capturing.compareAndSet(false, true)) throw ImmersiveMapStillCaptureException.CaptureAlreadyInProgress()
         try {
             configuration.validate()
-            return withContext(Dispatchers.Default) { captured(settings, camera, pins, layers, sceneModels, configuration) }
+            return withContext(Dispatchers.Default) { captured(settings, camera, pins, layers, sceneModels, localBuildingTiles, configuration) }
         } finally {
             capturing.set(false)
         }
     }
 
-    private suspend fun captured(settings: ImmersiveMapSettings, camera: ImmersiveMapCameraPosition?, pins: List<ImmersiveMapPin>, layers: ImmersiveMapLayersController?, sceneModels: List<ImmersiveMapSceneModel>, configuration: ImmersiveMapStillConfiguration): Bitmap {
+    private suspend fun captured(settings: ImmersiveMapSettings, camera: ImmersiveMapCameraPosition?, pins: List<ImmersiveMapPin>, layers: ImmersiveMapLayersController?, sceneModels: List<ImmersiveMapSceneModel>, localBuildingTiles: List<ImmersiveMapLocalTile>, configuration: ImmersiveMapStillConfiguration): Bitmap {
         val bytes = try {
             settings.read(context)
         } catch (failure: IOException) {
@@ -288,6 +292,8 @@ class ImmersiveMapStillRecorder(context: Context) {
                 engine.setModelFiles(SceneModelFiles(context))
                 engine.setSceneModels(sceneModels.map { it.engineModel() }, emptyList(), emptyList(), emptyList())
             }
+            // Given before the first frame asks for a tile.
+            if (localBuildingTiles.isNotEmpty()) engine.setLocalTiles(localBuildingTiles.map { EngineLocalTile(it.z, it.x, it.y, it.bytes) })
             settle(engine, configuration.settleTimeout)
             // The frame that is read back, at a time that does not depend on how long the settling took.
             engine.setFrameTime(FINAL_SCENE_TIME)

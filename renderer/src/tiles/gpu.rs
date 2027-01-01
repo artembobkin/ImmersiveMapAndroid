@@ -247,7 +247,7 @@ impl TileMaker {
             count: trees.element_count as u32,
             quarter_starts: meta.tree_quarter_starts.clone(),
         });
-        let labels = TileLabels::new(buffer.clone(), meta.labels, label_runs);
+        let labels = TileLabels::new(buffer.clone(), arena, meta.labels, label_runs);
         Ok(GpuTile { byte_length: buffer.size(), buffer, ground, roads, bridge_overlay, trees, labels, buildings: buildings.map(Arc::new) })
     }
 }

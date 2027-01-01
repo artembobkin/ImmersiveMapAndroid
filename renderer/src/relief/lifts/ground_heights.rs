@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 
 use map_frame::planner::{Placement, T};
 
-use crate::relief::store::ground_relief_tile::metres_at_texture_uv;
+use crate::relief::store::ground_relief_tile::{ClosedRange, metres_at_texture_uv};
 use crate::relief::{KeyMap, tile_key};
 
 /// The table the flat tiles fill and the rest of the frame reads.
@@ -35,6 +35,8 @@ struct TerrainHeights {
     revision: u64,
     size: usize,
     halves: Arc<Vec<u16>>,
+    /// The lowest and the highest height in the tile, in metres.
+    range: ClosedRange,
 }
 
 /// The ground relief of the last frame the flat tiles planned, as the CPU reads it.
@@ -87,6 +89,14 @@ impl TileLift<'_> {
         (self.metres(u, v) - self.datum_metres) * self.rise_per_metre
     }
 
+    /// The lifts no point of the tile goes outside of, in world units, the
+    /// lowest and the highest: those of the whole terrain tile over it.
+    pub fn world_units_range(&self) -> [f64; 2] {
+        let lift = |metres: f32| (f64::from(metres) - self.datum_metres) * self.rise_per_metre;
+        let (first, second) = (lift(self.terrain.range.lower_bound), lift(self.terrain.range.upper_bound));
+        [first.min(second), first.max(second)]
+    }
+
     pub fn datum_metres(&self) -> f64 {
         self.datum_metres
     }
@@ -111,7 +121,7 @@ impl GroundHeights {
     /// The frame's datum, rise and terrain, the store's tiles taken anew
     /// when its version moved (`tiles` is asked only then). Off the
     /// terrain the tiles are let go.
-    pub fn settle<'a>(&mut self, frame: GroundHeightsFrame, store_version: u64, tiles: impl FnOnce() -> Box<dyn Iterator<Item = (T, u64, u64, usize, Arc<Vec<u16>>)> + 'a>) {
+    pub fn settle<'a>(&mut self, frame: GroundHeightsFrame, store_version: u64, tiles: impl FnOnce() -> Box<dyn Iterator<Item = (T, u64, u64, usize, Arc<Vec<u16>>, ClosedRange)> + 'a>) {
         self.is_active = frame.is_active;
         if !frame.is_active {
             self.release();
@@ -121,8 +131,8 @@ impl GroundHeights {
         self.rise_per_metre = frame.world_units_per_metre * frame.strength;
         if self.store_version != Some(store_version) {
             self.terrains.clear();
-            for (at, id, revision, size, halves) in tiles() {
-                self.terrains.insert(tile_key(at), TerrainHeights { id, revision, size, halves });
+            for (at, id, revision, size, halves, range) in tiles() {
+                self.terrains.insert(tile_key(at), TerrainHeights { id, revision, size, halves, range });
             }
             self.store_version = Some(store_version);
         }
@@ -211,7 +221,7 @@ mod tests {
         let halves = Arc::new(ground_relief::halves(&metres));
         let mut heights = GroundHeights::default();
         let frame = GroundHeightsFrame { is_active: true, datum_metres: 0.0, world_units_per_metre: 0.01, strength: 1.0 };
-        heights.settle(frame, 1, || Box::new(std::iter::once((T { z: 1, x: 1, y: 0 }, 7, 0, 4, halves))));
+        heights.settle(frame, 1, || Box::new(std::iter::once((T { z: 1, x: 1, y: 0 }, 7, 0, 4, halves, ClosedRange::new(0.0, 300.0)))));
         heights
     }
 
@@ -227,6 +237,7 @@ mod tests {
         let lift = heights.tile_lift(tile, 0).expect("on the terrain");
         // The tile's east edge is the terrain's east edge.
         assert!((lift.world_units(1.0, 0.5) - 3.0).abs() < 1e-3);
+        assert_eq!(lift.world_units_range(), [0.0, 3.0]);
         assert!(heights.tile_lift(tile, 1).is_none(), "another world copy has no placement");
         heights.set_path_cells(2, |zoom| 16 << (zoom - 2));
         assert_eq!((heights.path_step(1), heights.path_step(3)), (None, Some(1.0 / 32.0)));

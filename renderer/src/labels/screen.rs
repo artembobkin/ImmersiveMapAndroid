@@ -33,7 +33,7 @@ use tile_parse::prepared_labels::RouteShieldRunStyle;
 use super::atlases::LabelAtlases;
 use super::cache::{LabelSource, record};
 use super::prepare::{BaseLabelPrepare, LabelBaseSettings, LabelFrameInput, ROAD_GLYPH_FLOATS};
-use super::tile_labels::{LABEL_VERTEX_BYTES, TileLabels};
+use super::tile_labels::{LABEL_VERTEX_BYTES, LabelRunEnds, LabelVertexSpan, TileLabels};
 use crate::frame::{FrameContext, RenderSubsystem};
 use crate::tiles::buildings::SharedRoofs;
 use crate::render_layer::{RenderLayer, RenderPassAvailability};
@@ -176,6 +176,11 @@ pub fn route_shield_record(style: &RouteShieldRunStyle, palette: &[f32]) -> [f32
         RouteShieldShape::Escutcheon => 2.0,
     };
     f
+}
+
+/// A tile's runs of one kind, each with the vertices of the tile's first `count` labels alone.
+fn heads<'a>(runs: &'a [LabelVertexSpan], ends: &'a [LabelRunEnds], count: usize) -> impl Iterator<Item = LabelVertexSpan> + 'a {
+    runs.iter().zip(ends).map(move |(run, ends)| ends.head(*run, count))
 }
 
 /// The screen labels.
@@ -332,7 +337,7 @@ impl ScreenLabelSubsystem {
         self.prepare.road_alphas().iter().filter(|&&alpha| alpha > 0.0).count()
     }
 
-    fn push_draw(&mut self, kind: Kind, atlas: Atlas, tile: &Arc<TileLabels>, span: super::tile_labels::LabelVertexSpan, values: [f32; 16], shift: usize) {
+    fn push_draw(&mut self, kind: Kind, atlas: Atlas, tile: &Arc<TileLabels>, span: LabelVertexSpan, values: [f32; 16], shift: usize) {
         let instance = (self.draw_records.len() as u64 / LABEL_DRAW_BYTES) as u32;
         for value in values {
             self.draw_records.extend_from_slice(&value.to_le_bytes());
@@ -346,23 +351,24 @@ impl ScreenLabelSubsystem {
     fn record_draws(&mut self, palette: &[f32], pixels_per_point: f64, opacity: LabelOpacityFrame) {
         self.draw_records.clear();
         self.draws.clear();
-        let tiles: Vec<(Arc<TileLabels>, usize)> = self.prepare.cache.records.iter().filter(|record| record.count > 0).map(|record| (record.labels.clone(), record.start)).collect();
-        for (tile, shift) in &tiles {
+        // A vertex of a label the set does not hold would read the next tile's record: the runs are cut to the labels taken.
+        let tiles: Vec<(Arc<TileLabels>, usize, usize)> = self.prepare.cache.records.iter().filter(|record| record.count > 0).map(|record| (record.labels.clone(), record.start, record.count)).collect();
+        for (tile, shift, count) in &tiles {
             let text = &tile.meta.text;
-            for (span, style) in tile.runs.poi_icon_runs.iter().zip(&text.poi_icon_run_styles).filter(|(span, _)| span.vertex_count > 0) {
-                self.push_draw(Kind::Poi, Atlas::Poi, tile, *span, poi_style_record(style, palette, opacity.opacity(style)), *shift);
+            for (span, style) in heads(&tile.runs.poi_icon_runs, &tile.run_ends.poi_icon_runs, *count).zip(&text.poi_icon_run_styles).filter(|(span, _)| span.vertex_count > 0) {
+                self.push_draw(Kind::Poi, Atlas::Poi, tile, span, poi_style_record(style, palette, opacity.opacity(style)), *shift);
             }
         }
-        for (tile, shift) in &tiles {
+        for (tile, shift, count) in &tiles {
             let text = &tile.meta.text;
-            for (span, style) in tile.runs.route_shield_runs.iter().zip(&text.route_shield_run_styles).filter(|(span, _)| span.vertex_count > 0) {
-                self.push_draw(Kind::RouteShield, Atlas::Poi, tile, *span, route_shield_record(style, palette), *shift);
+            for (span, style) in heads(&tile.runs.route_shield_runs, &tile.run_ends.route_shield_runs, *count).zip(&text.route_shield_run_styles).filter(|(span, _)| span.vertex_count > 0) {
+                self.push_draw(Kind::RouteShield, Atlas::Poi, tile, span, route_shield_record(style, palette), *shift);
             }
         }
-        for (tile, shift) in &tiles {
+        for (tile, shift, count) in &tiles {
             let text = &tile.meta.text;
-            for (span, style) in tile.runs.glyph_runs.iter().zip(&text.glyph_run_styles).filter(|(span, _)| span.vertex_count > 0) {
-                self.push_draw(Kind::Text, Atlas::of_text(style), tile, *span, text_style_record(style, palette, pixels_per_point, opacity.opacity(style)), *shift);
+            for (span, style) in heads(&tile.runs.glyph_runs, &tile.run_ends.glyph_runs, *count).zip(&text.glyph_run_styles).filter(|(span, _)| span.vertex_count > 0) {
+                self.push_draw(Kind::Text, Atlas::of_text(style), tile, span, text_style_record(style, palette, pixels_per_point, opacity.opacity(style)), *shift);
             }
         }
         // The road names, after every base label: their shift is the record's first glyph in the frame's glyph records.

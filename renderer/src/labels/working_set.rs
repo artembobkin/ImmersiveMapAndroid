@@ -12,6 +12,8 @@
 //! on the labels its zoom shows and those still fading out
 //! ([`LabelActiveSpans`]). Times are in seconds.
 
+use std::ops::Range;
+
 /// A run of a set that survived a change: the labels of one tile, contiguous
 /// in the old set and in the new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,9 +29,11 @@ pub struct LabelBlockMove {
 pub struct LabelWorkingSetChange {
     pub count: usize,
     pub moves: Vec<LabelBlockMove>,
-    /// The runs of the old set whose tiles left (or were replaced), start and end.
+    /// The runs of the old set whose tiles left (or were replaced), and the
+    /// tails of the surviving tiles that gave up labels, start and end.
     pub departed_runs: Vec<(usize, usize)>,
-    /// The runs of the new set whose tiles arrived (or were replaced).
+    /// The runs of the new set whose tiles arrived (or were replaced), and the
+    /// tails of the surviving tiles that took more labels.
     pub arrived_runs: Vec<(usize, usize)>,
     pub previous_keys: Vec<u64>,
     pub keys: Vec<u64>,
@@ -174,6 +178,12 @@ impl BaseLabelFadeState {
         active
     }
 
+    /// Whether any label of `run` is still on screen, however faint. False for no run.
+    pub fn has_lit_labels(&self, run: Option<Range<usize>>) -> bool {
+        let count = self.current_alphas.len();
+        run.is_some_and(|run| self.current_alphas[run.start.min(count)..run.end.min(count)].iter().any(|&alpha| alpha > 0.0))
+    }
+
     /// `loser` is another tile's copy of the feature `winner` is: the winner
     /// takes the fuller alpha of the two, so a change of winner shows no
     /// blink, and the loser goes out at once.
@@ -269,6 +279,14 @@ mod tests {
         assert!((fades.current_alphas[2] - 0.75).abs() < 1e-5, "{:?}", fades.current_alphas);
         assert_eq!(fades.current_alphas[0], 0.0, "a new label's first target takes effect from the next frame");
         assert!(active);
+    }
+
+    #[test]
+    fn a_run_is_lit_while_any_label_of_it_shows() {
+        let fades = BaseLabelFadeState { current_alphas: vec![0.0, 0.0, 0.01], ..Default::default() };
+        assert!(fades.has_lit_labels(Some(1..3)));
+        assert!(!fades.has_lit_labels(Some(0..2)));
+        assert!(!fades.has_lit_labels(Some(3..9)) && !fades.has_lit_labels(None), "no such labels");
     }
 
     #[test]

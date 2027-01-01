@@ -6,9 +6,10 @@
 //! `subsystems/base-label-prepare.ts`, the Swift
 //! `BaseLabelPrepareSubsystem`).
 //!
-//! The working set (the labels of the frame's tiles) is packed when the
-//! tiles change and reused since: the base labels as one packed set
-//! (`BaseLabelCache`), the road label instances as another
+//! The working set (the labels of the frame's tiles that reach into the
+//! labels' distance, `tile_reach`, each with the labels the camera's zoom
+//! needs, `zoom_head`) is packed when those change and reused since: the
+//! base labels as one packed set (`BaseLabelCache`), the road label instances as another
 //! (`RoadLabelCache`), and the per-label state of a tile that stays is
 //! carried by copying its run. A frame with a moving camera projects the
 //! base labels' anchors, lays the road glyphs along their roads
@@ -22,8 +23,11 @@
 //! The road names stand on the flat map only, as on the web: on the globe
 //! and through the unroll they are not placed, and fade out.
 
+use std::ops::Range;
+
 use map_camera::CameraState;
 use map_frame::collisions::{LabelCollisionSolver, ROAD_ITEM_STRIDE};
+use map_frame::planner::Slot;
 use map_frame::road_labels::{self, GLYPH_FLOATS, PointLifts, RoadBoxes, RoadLabelFrame, RoadLabelScratch};
 use map_geo::{FlatRenderState, GlobeUniform};
 
@@ -33,7 +37,10 @@ use super::projection::{GlobeLabelFrame, LabelProjectionFrame, LabelProjectionOu
 use crate::relief::lifts::GroundHeights;
 use crate::globe::GlobeFrameConstants;
 use super::visibility::{self, ACTIVE_ALPHA_THRESHOLD, DEFAULT_DISTANCE_RULES, LabelFrameColumns, LocalDetailReach};
+use super::tile_reach::LabelTileReach;
 use super::working_set::{BaseLabelFadeState, LabelActiveSpans};
+use super::zoom_head;
+use crate::tiles::buildings::world_units_per_building_metre;
 
 /// How the base labels place, fade and reach (the web's `LabelBaseSettings`
 /// and the road names' turn): the style file's `labels.base` and
@@ -269,10 +276,12 @@ impl BaseLabelPrepare {
     /// One frame's decisions.
     pub fn update(&mut self, frame: &LabelFrameInput) {
         let fingerprint = camera_fingerprint(frame);
-        let topology_changed = !self.sources.as_deref().is_some_and(|sources| same_sources(sources, frame.sources));
+        let zoom = frame.planning_zoom;
+        let distance_scale = visibility::distance_scale(&DEFAULT_DISTANCE_RULES, zoom);
+        let sources = self.working_sources(frame, distance_scale);
+        let topology_changed = !self.sources.as_deref().is_some_and(|held| same_sources(held, &sources));
         if topology_changed {
-            self.sources = Some(frame.sources.to_vec());
-            let change = self.cache.repack(frame.sources);
+            let change = self.cache.repack(&sources);
             let seeded = change.seeded(&self.fade.current_alphas, ACTIVE_ALPHA_THRESHOLD);
             self.fade.rebind(&seeded, frame.time_seconds);
             // One feature draws once: a copy hands its fade to the kept one and goes out at once.
@@ -297,21 +306,20 @@ impl BaseLabelPrepare {
             self.collision_visible = vec![0; count];
             self.target_visible = vec![0; count];
             self.solved_pixels_per_point = 0.0;
-            let road_change = self.road.synchronize(if self.settings.road_names { frame.sources } else { &[] }, |zoom| frame.path_step(zoom));
+            let road_change = self.road.synchronize(if self.settings.road_names { &sources } else { &[] }, |zoom| frame.path_step(zoom));
             self.road_fade.rebind(&road_change, frame.time_seconds);
             self.road_collision_visible = vec![0; road_change.count];
             self.road_target_visible = vec![0; road_change.count];
             self.road_record_active = vec![true; self.road.records.len()];
             self.projected = None;
             self.solved = None;
+            self.sources = Some(sources);
         }
 
         // The labels the camera's zoom shows, and those still fading out: every pass below works on them alone.
-        let zoom = frame.planning_zoom;
         self.spans.resolve(&self.cache.min_camera_zoom, &self.fade.current_alphas, zoom);
         let spans = std::mem::take(&mut self.spans.spans);
 
-        let distance_scale = visibility::distance_scale(&DEFAULT_DISTANCE_RULES, zoom);
         let camera_changed = self.projected != Some((fingerprint, distance_scale));
         let mut local_changed = false;
         if camera_changed || topology_changed {
@@ -340,6 +348,37 @@ impl BaseLabelPrepare {
         self.spans.update_lit_ends(&self.fade.current_alphas, &self.target_visible);
         self.spans.spans = spans;
         self.build_road_label_state(frame);
+    }
+
+    /// The frame's sources whose tiles can show a label, in their order
+    /// (`LabelTileReach`), each with the base labels the camera's zoom needs
+    /// (`zoom_head`). The reach is the flat map's: the globe keeps every
+    /// tile. The road names have no zoom of their own.
+    fn working_sources(&self, frame: &LabelFrameInput, distance_scale: f64) -> Vec<LabelSource> {
+        let maximum_depth = frame.projection_view[15] * distance_scale.max(0.0);
+        let reach = (frame.flat && maximum_depth.is_finite()).then_some(LabelTileReach { projection_view: frame.projection_view, maximum_depth });
+        frame
+            .sources
+            .iter()
+            .filter(|source| reach.is_none_or(|reach| self.is_in_reach(source, &reach, frame)))
+            .map(|source| {
+                let held = self.cache.source_run(source).unwrap_or(0..0);
+                let lit = |labels: Range<usize>| self.fade.has_lit_labels(Some(held.start + labels.start..held.start + labels.end));
+                LabelSource { label_count: zoom_head::label_count(&source.labels.text, frame.planning_zoom, held.len(), lit), ..source.clone() }
+            })
+            .collect()
+    }
+
+    /// Whether a source's tile can show a label on the flat map, or still shows one.
+    fn is_in_reach(&self, source: &LabelSource, reach: &LabelTileReach, frame: &LabelFrameInput) -> bool {
+        let Slot { tile, wrap } = source.owner;
+        let [low, high] = frame.ground().and_then(|ground| ground.tile_lift(tile, wrap)).map_or([0.0, 0.0], |lift| lift.world_units_range());
+        // The roofs at their full height, whatever the buildings have risen to.
+        let roof = (f64::from(source.labels.text.maximum_roof_metres) * world_units_per_building_metre(tile, frame.flat_render_state.render_map_size)).max(0.0);
+        let origin = frame.flat_render_state.tile_origin_and_size(tile.x, tile.y, tile.z, wrap);
+        let nearest_depth = reach.nearest_depth(origin, source.labels.uv_bounds, [low, high + roof]);
+        let run = self.cache.run(source.owner);
+        reach.keeps(nearest_depth, run.is_some(), || self.fade.has_lit_labels(run) || self.road_fade.has_lit_labels(self.road.run(source.owner)))
     }
 
     /// Lays every near road tile's glyphs along their roads for this camera,

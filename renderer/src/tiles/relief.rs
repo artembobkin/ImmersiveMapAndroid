@@ -191,7 +191,7 @@ impl TileRelief {
         let frame = self.runtime.frame();
         let store = self.runtime.store();
         let values = GroundHeightsFrame { is_active: frame.is_active, datum_metres: frame.datum_metres, world_units_per_metre: frame.world_units_per_metre, strength: frame.strength };
-        heights.settle(values, store.version(), || Box::new(store.tiles().map(|(at, tile)| (at, tile.id(), tile.revision(), tile.size(), tile.shared_halves()))));
+        heights.settle(values, store.version(), || Box::new(store.tiles().map(|(at, tile)| (at, tile.id(), tile.revision(), tile.size(), tile.shared_halves(), tile.height_range()))));
         heights.set_path_cells(frame.from_tile_zoom, |zoom| self.grid_cells(zoom));
     }
 
