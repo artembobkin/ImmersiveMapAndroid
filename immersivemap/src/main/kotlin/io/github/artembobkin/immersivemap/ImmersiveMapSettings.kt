@@ -493,7 +493,8 @@ class ImmersiveMapSettings private constructor(
      * for measuring, it costs the battery. [labelFadeFramesPerSecond] is
      * the rate of the labels' fades with the camera at rest, 30 in the
      * engine's style files: half the frames of a 60 Hz screen for a fade
-     * the eye reads the same. A moving camera is drawn at every refresh.
+     * the eye reads the same. A moving camera is drawn at every refresh,
+     * and a hot device caps every rate: at 60 frames a second, then at 30.
      */
     fun renderLoopSettings(forceContinuousRendering: Boolean? = null, labelFadeFramesPerSecond: Int? = null) = changed(
         "renderLoop.forceContinuousRendering" to forceContinuousRendering?.json(),

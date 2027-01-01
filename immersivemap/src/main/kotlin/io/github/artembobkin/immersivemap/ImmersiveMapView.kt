@@ -18,6 +18,7 @@ import android.net.Network
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.AttributeSet
 import android.view.Choreographer
@@ -1045,6 +1046,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     private val frameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         frameRequested = false
+        lastFrameNanos = frameTimeNanos
         // Why this frame was asked for, and nothing asked for the next one yet.
         val asked = sceneDemand
         sceneDemand = SceneDemand.UNCHANGED
@@ -1059,7 +1061,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             val tiles = engine.renderScene(if (forcesFrames || animating || touchDown) SceneDemand.UPDATING else asked)
             onFrameRendered?.let { listener ->
                 // The frame shows at the refresh after the one that called for it.
-                val refresh = (NANOS_PER_SECOND / (display?.refreshRate?.takeIf { it > 0f } ?: DEFAULT_REFRESH_RATE)).toLong()
+                val refresh = (NANOS_PER_SECOND / refreshRate()).toLong()
                 val frame = ImmersiveMapRenderedFrame(
                     frameIndex, (System.nanoTime() - woke).nanoseconds, frameTimeNanos + refresh, tiles.coerceAtLeast(0),
                     engine.pendingTileCount().toInt(), engine.pendingTerrainTileCount().toInt(),
@@ -1128,6 +1130,20 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
         }
     }
     private var listensToNetwork = false
+
+    /** The most frames a second the device's heat leaves, null while it asks for no less. Render thread only. */
+    private var heatFramesPerSecond: Int? = null
+
+    /** The vsync of the last frame drawn. Render thread only. */
+    private var lastFrameNanos = 0L
+
+    /** Hears how hot the device is: the system also calls it as the view starts listening. */
+    private val thermalListener = PowerManager.OnThermalStatusChangedListener { status ->
+        render.post { heatFramesPerSecond = HeatFrameCap.maximumFramesPerSecond(status) }
+    }
+
+    /** The screen's refreshes a second now. */
+    private fun refreshRate(): Float = display?.refreshRate?.takeIf { it > 0f } ?: DEFAULT_REFRESH_RATE
 
     /** The reason the map is not there, drawn over where it would be. */
     override fun dispatchDraw(canvas: Canvas) {
@@ -1431,6 +1447,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             // An app that took ACCESS_NETWORK_STATE out of its manifest: the tiles are still asked
             // for again when their pauses end.
         }
+        context.getSystemService(PowerManager::class.java)?.addThermalStatusListener(thermalListener)
         pins?.addListener(pinsChanged)
         layers?.addListener(layersListener)
         context.registerComponentCallbacks(memoryCallbacks)
@@ -1454,7 +1471,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
 
     /**
      * Asks for one frame at the first vsync [delayMillis] from now, a whole one unless [demand]
-     * says the scene stands as the last frame left it.
+     * says the scene stands as the last frame left it. On a hot device the frame keeps its
+     * distance from the last one (`HeatFrameCap`), whoever asks for it.
      */
     private fun requestFrame(delayMillis: Long, demand: SceneDemand = SceneDemand.INVALIDATED) {
         render.post {
@@ -1472,7 +1490,8 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
                 frameRequested = true
                 frameDelayed = delayMillis > 0L
                 // The render thread's own choreographer: the frame is drawn on this thread.
-                choreographer.postFrameCallbackDelayed(frameCallback, delayMillis)
+                val cooling = HeatFrameCap.delayMillis(heatFramesPerSecond, refreshRate(), lastFrameNanos, System.nanoTime())
+                choreographer.postFrameCallbackDelayed(frameCallback, maxOf(delayMillis, cooling))
             }
         }
     }
@@ -1599,6 +1618,7 @@ class ImmersiveMapView @JvmOverloads constructor(context: Context, attrs: Attrib
             context.getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(networkCallback)
             listensToNetwork = false
         }
+        context.getSystemService(PowerManager::class.java)?.removeThermalStatusListener(thermalListener)
         // A controller that outlives the view has nothing to tell it.
         pins?.removeListener(pinsChanged)
         layers?.removeListener(layersListener)
