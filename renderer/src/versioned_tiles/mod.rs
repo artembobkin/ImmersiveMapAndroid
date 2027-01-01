@@ -3,7 +3,7 @@
 
 //! Tiles that change under their addresses, loaded apart from the map's own
 //! (the Swift engine's `Tile/Loading/Versioned`): the closer buildings' with
-//! the models in them (`tiles::building_tiles`) and the roads' (`road_tiles`). Where their bytes come from
+//! the models in them (`tiles::building_tiles`). Where their bytes come from
 //! and how they are kept on disk is `source`, which tiles are loaded and
 //! which are let go is `store`. What a tile is made into is its layer's.
 //! The tiles the app gives in place of a source's are `local`.
@@ -40,15 +40,14 @@ pub struct Kind {
     pub loads: usize,
 }
 
+/// A layer of the tests' own.
+#[cfg(test)]
+const TEST_KIND: Kind = Kind { name: "test tiles", folder: "immersivemap-test-tiles", layout: "v1", extension: "tile", zooms: &[14, 15, 16], archive: Archive::new, loads: 4 };
+
 /// The tile of `zoom` a tile lies in, `None` for a finer zoom.
 pub fn tile_over(tile: Tile, zoom: i32) -> Option<Tile> {
     let shift = tile.z - zoom;
     (0..32).contains(&shift).then(|| Tile { z: zoom, x: tile.x >> shift, y: tile.y >> shift })
-}
-
-/// The four tiles of the next zoom in a tile: north-west, north-east, south-west, south-east.
-pub fn children(tile: Tile) -> [Tile; 4] {
-    [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(dx, dy)| Tile { z: tile.z + 1, x: tile.x * 2 + dx, y: tile.y * 2 + dy })
 }
 
 /// Whether one of two tiles holds the other.

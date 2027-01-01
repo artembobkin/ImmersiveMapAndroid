@@ -1388,86 +1388,6 @@ class ImmersiveMapSettings private constructor(
         "buildingModels.minimumZoom" to minimumZoom?.json(),
     )
 
-    // The roads as meshes.
-
-    /**
-     * Draws the roads as meshes from a PMTiles archive of road tiles: the
-     * decks of the streets and the bridges with what holds them up, lit and
-     * shadowed with the buildings and the models, and the markings painted
-     * on the decks:
-     *
-     *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
-     *         .roadArchive("https://tiles.example.com/roads.pmtiles")
-     *
-     * `roadArchive(null)` names no source, and the map draws its own flat
-     * roads as ever, as it does in the engine's style files. Roads by
-     * address are [roadTileURLTemplate].
-     *
-     * There are road tiles at zooms 13 to 16, lighter in the coarser ones,
-     * and they follow the map's rings as the models do. A road tile of
-     * zooms 14 to 16 holds every road of its square, so while one is drawn
-     * the map draws no flat road of its own inside that square, and draws
-     * them again once the tile is gone. A road tile of zoom 13 holds the
-     * bridges alone, and the flat roads draw under it. The roads show on the flat map only. [headers] are
-     * added to every request, and a `file:` URL or a path reads the archive
-     * from the device.
-     *
-     * The source alone: how the roads load and draw is
-     * [roadArchiveSettings], whichever order the two are written in.
-     */
-    fun roadArchive(archiveUrl: String?, headers: Map<String, String> = emptyMap()) = changed(
-        ROAD_ARCHIVE_URL to (archiveUrl?.json() ?: NULL),
-        "roadArchive.tileURLTemplate" to NULL,
-        "roadArchive.requestHeaders" to JSONObject(headers).toString(),
-    )
-
-    /**
-     * The roads from an archive on a host, in a file of the device, or
-     * among the app's assets, as [roadArchive] with its URL says.
-     */
-    fun roadArchive(archive: ImmersiveMapTileArchive, headers: Map<String, String> = emptyMap()) = roadArchive(archive.location, headers)
-
-    /**
-     * Draws the roads as meshes from road tiles by address:
-     *
-     *     ImmersiveMapSettings(ImmersiveMapStyleFile.day)
-     *         .roadTileURLTemplate("https://tiles.example.com/roads/{z}/{x}/{y}.tile")
-     *
-     * The tiles are asked for at zooms 13 to 16, and HTTP 204 is a tile
-     * with no roads. The query string is sent as written, and [headers] are
-     * added to every request.
-     */
-    fun roadTileURLTemplate(template: String, headers: Map<String, String> = emptyMap()) = changed(
-        ROAD_ARCHIVE_URL to NULL,
-        "roadArchive.tileURLTemplate" to template.json(),
-        "roadArchive.requestHeaders" to JSONObject(headers).toString(),
-    )
-
-    /**
-     * How the roads load and draw, wherever they come from. A null is left
-     * as it is, and the values hold whichever source [roadArchive] or
-     * [roadTileURLTemplate] names, before or after it.
-     *
-     * With [isEnabled] false no road tile is asked for or drawn and the
-     * map's own flat roads draw, the source staying named.
-     * [minimumZoom] is the camera zoom the roads draw from: there are no
-     * road tiles under zoom 14. [memoryBudgetInBytes] is the GPU memory
-     * the loaded road tiles may hold and [diskCacheSizeInBytes] the quota
-     * of those kept on disk. The colours of the materials and the paints
-     * are the style file's (`roadArchive.materials`, `roadArchive.paints`).
-     */
-    fun roadArchiveSettings(
-        isEnabled: Boolean? = null,
-        minimumZoom: Double? = null,
-        memoryBudgetInBytes: Long? = null,
-        diskCacheSizeInBytes: Long? = null,
-    ) = changed(
-        "roadArchive.isEnabled" to isEnabled?.json(),
-        "roadArchive.minimumZoom" to minimumZoom?.json(),
-        "roadArchive.memoryBudgetInBytes" to memoryBudgetInBytes?.coerceAtLeast(0)?.json(),
-        "roadArchive.diskCacheSizeInBytes" to diskCacheSizeInBytes?.coerceAtLeast(0)?.json(),
-    )
-
     // The buildings.
 
     /**
@@ -1680,8 +1600,7 @@ class ImmersiveMapSettings private constructor(
         private const val CLOUD_COVERAGE = "postProcessing.cloudCoverage"
         private const val TILE_ARCHIVE_URL = "tiles.network.tileArchiveURL"
         private const val BUILDING_ARCHIVE_URL = "buildingTiles.archiveURL"
-        private const val ROAD_ARCHIVE_URL = "roadArchive.archiveURL"
-        private val ARCHIVE_URLS = setOf(TILE_ARCHIVE_URL, BUILDING_ARCHIVE_URL, ROAD_ARCHIVE_URL)
+        private val ARCHIVE_URLS = setOf(TILE_ARCHIVE_URL, BUILDING_ARCHIVE_URL)
 
         /** The values of a ground fog, as the file names them. */
         private val MOUNTAIN_FOG_VALUES = listOf(

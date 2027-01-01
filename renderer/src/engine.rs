@@ -59,7 +59,7 @@ use map_geo::matrix;
 use map_visibility::rule_sets::RingRuleSets;
 
 use crate::frame::{FrameBaseColors, FrameContext, RenderSubsystem};
-use crate::output::Output;
+use crate::output::{Output, PictureTooLarge};
 use crate::vulkan::{Device, Turn, VulkanError};
 use crate::render_layer::{RenderPassAvailability, RenderSurfaceMode};
 use crate::ground_fog::{self, GroundFogInput};
@@ -80,7 +80,6 @@ use crate::starfield::StarfieldSubsystem;
 use crate::pins::{Pin, PinImages, PinsSubsystem};
 use crate::model_tiles::lighting::ModelTileLightingUniform;
 use crate::model_tiles::{ModelTileStats, ModelTilesSubsystem};
-use crate::road_tiles::{RoadTileStats, RoadTilesSubsystem};
 use crate::versioned_tiles::Tile as VersionedTile;
 use crate::versioned_tiles::store::Refreshed;
 use crate::scene_models::{DiskFiles, ModelFiles, PathAnimation, PathResult, SceneModel, SceneModelHit, SceneModelsSubsystem};
@@ -330,6 +329,8 @@ pub enum EngineError {
     NoDevice(VulkanError),
     /// What the map draws with could not be made, or a frame not drawn.
     Drawing(VulkanError),
+    /// The picture asked for has a side longer than the device can draw.
+    PictureTooLarge(PictureTooLarge),
     Camera(CameraPositionError),
 }
 
@@ -338,6 +339,7 @@ impl std::fmt::Display for EngineError {
         match self {
             EngineError::NoDevice(why) => write!(f, "no GPU device: {why}"),
             EngineError::Drawing(why) => write!(f, "{why}"),
+            EngineError::PictureTooLarge(why) => write!(f, "{why}"),
             EngineError::Camera(why) => write!(f, "{why}"),
         }
     }
@@ -348,6 +350,12 @@ impl std::error::Error for EngineError {}
 impl From<VulkanError> for EngineError {
     fn from(error: VulkanError) -> EngineError {
         EngineError::Drawing(error)
+    }
+}
+
+impl From<PictureTooLarge> for EngineError {
+    fn from(error: PictureTooLarge) -> EngineError {
+        EngineError::PictureTooLarge(error)
     }
 }
 
@@ -411,8 +419,6 @@ pub struct FrameStats {
     pub scene_models_shown: usize,
     /// The tiles whose models stand in the frame and draw.
     pub model_tiles: ModelTileStats,
-    /// The road archive's tiles: wanted, on their way, drawn, and the bytes they hold.
-    pub road_tiles: RoadTileStats,
 }
 
 pub struct MapEngine {
@@ -458,12 +464,6 @@ pub struct MapEngine {
     building_models: crate::settings::BuildingModelsSettings,
     /// What the parts of the generated houses may cost a frame (`ModelPartLimits`).
     part_limits: crate::settings::ModelPartLimits,
-    /// The road tiles, made by the first frame that draws from the roads'
-    /// zoom, the settings they are drawn by, and where they are kept on disk
-    /// and whether that is emptied first.
-    road_tiles: Option<RoadTilesSubsystem>,
-    road_archive: crate::settings::RoadArchiveSettings,
-    road_cache: (Option<std::path::PathBuf>, bool),
     /// The debug colour of ground no tile covers, `set_uncovered_color`.
     uncovered_color: Option<[f64; 4]>,
     starfield: StarfieldSubsystem,
@@ -675,6 +675,7 @@ impl MapEngine {
     }
 
     /// An engine that draws to a picture of its own: for a host with no window, the tests among them.
+    /// `EngineError::PictureTooLarge` for one with a side past the device's limit.
     pub fn offscreen(width: u32, height: u32, tiles: &TileSettings, settings: &MapSettings) -> Result<MapEngine, EngineError> {
         MapEngine::offscreen_turned(width, height, Turn::None, tiles, settings)
     }
@@ -770,9 +771,6 @@ impl MapEngine {
             model_tiles: None,
             building_models: settings.building_models.clone(),
             part_limits: settings.building_tiles.part_limits,
-            road_cache: (tiles.cache_dir.clone(), settings.tile_loading.clears_disk_on_launch),
-            road_tiles: None,
-            road_archive: settings.road_archive.clone(),
             uncovered_color: None,
             starfield,
             horizon,
@@ -1132,10 +1130,6 @@ impl MapEngine {
             tiles.set_settings(&self.building_models, self.scene.extrusion.rise_seconds);
             tiles.set_part_limits(self.part_limits);
         }
-        self.road_archive = settings.road_archive.clone();
-        if let Some(tiles) = &mut self.road_tiles {
-            tiles.set_settings(&self.road_archive);
-        }
     }
 
     /// Attaches the grid of tiles the app's user picks on, or takes it
@@ -1387,35 +1381,11 @@ impl MapEngine {
         self.model_tiles.as_ref().map_or(0, |tiles| tiles.stats().standing)
     }
 
-    /// Lets go of the app's models, the tiles with buildings and the road tiles the last frame did not draw: the system is short of memory.
+    /// Lets go of the app's models and the tiles with buildings the last frame did not draw: the system is short of memory.
     pub fn trim_models(&mut self) {
         self.flat_tiles.trim_buildings();
         if let Some(models) = &mut self.scene_models {
             models.trim();
-        }
-        if let Some(tiles) = &mut self.road_tiles {
-            tiles.trim();
-        }
-    }
-
-    /// The road archive's tiles the last frame wanted that are not in yet.
-    pub fn pending_road_tiles(&self) -> usize {
-        self.road_tiles.as_ref().map_or(0, RoadTilesSubsystem::pending)
-    }
-
-    /// Makes what draws the road tiles, for a map whose settings name a source of them.
-    fn ensure_road_tiles(&mut self) {
-        if self.road_tiles.is_some() || !self.road_archive.draws() {
-            return;
-        }
-        let (cache_dir, clears) = self.road_cache.clone();
-        match RoadTilesSubsystem::new(&self.device, self.output.pass(), self.shadow_targets.caster_pass(), self.flat_tiles.share_casters(), self.flat_tiles.standing_bindings(), self.flat_tiles.drawn_roads(), &self.road_archive, cache_dir, clears) {
-            Ok(made) => self.road_tiles = Some(made),
-            Err(error) => {
-                log::error!("the road tiles were not made: {error}");
-                // Not tried again with every frame.
-                self.road_archive.source = None;
-            }
         }
     }
 
@@ -1575,7 +1545,6 @@ impl MapEngine {
             || self.tile_depth.resolve(self.flat_tiles.source_max_zoom()) != self.settings.maximum_zoom_level
             || self.tile_grid.as_ref().is_some_and(TileGridSubsystem::is_loading)
             || self.scene_models.as_ref().is_some_and(SceneModelsSubsystem::is_loading)
-            || self.road_tiles.as_ref().is_some_and(RoadTilesSubsystem::is_loading)
             || self.app_layers.as_ref().is_some_and(LayersSubsystem::is_loading)
             // A refresh ends on a frame: one is drawn until it has.
             || !self.tile_refreshes.is_empty()
@@ -1631,10 +1600,9 @@ impl MapEngine {
     /// it the tile is not asked for until the next gesture, and the map
     /// stands with its hole.
     pub fn retry_after(&mut self) -> Option<std::time::Duration> {
-        // The models' files and the road tiles wait out their pauses too.
+        // The models' files wait out their pauses too.
         let models = self.scene_models.as_ref().and_then(SceneModelsSubsystem::retry_after);
-        let road_tiles = self.road_tiles.as_ref().and_then(RoadTilesSubsystem::retry_after);
-        [self.flat_tiles.retry_after(), models, road_tiles].into_iter().flatten().min()
+        [self.flat_tiles.retry_after(), models].into_iter().flatten().min()
     }
 
     /// The network is back after being away, which the host hears from the
@@ -1643,8 +1611,7 @@ impl MapEngine {
     /// to half a minute offline. Returns whether there were any, and the
     /// host draws a frame then.
     pub fn network_returned(&mut self) -> bool {
-        let road_tiles = self.road_tiles.as_mut().is_some_and(RoadTilesSubsystem::network_returned);
-        self.flat_tiles.network_returned() || road_tiles
+        self.flat_tiles.network_returned()
     }
 
     /// Whether labels are fading in or out, buildings rising out of the
@@ -2392,10 +2359,6 @@ impl MapEngine {
         if self.model_tiles.is_none() && self.building_models.is_enabled && self.camera.planning_zoom() >= self.building_models.minimum_zoom && !self.is_spherical() {
             self.ensure_model_tiles();
         }
-        // The road tiles likewise.
-        if self.road_tiles.is_none() && self.road_archive.draws() && self.camera.planning_zoom() >= self.road_archive.minimum_zoom && !self.is_spherical() {
-            self.ensure_road_tiles();
-        }
         // An archive tells its depth once a worker has read its header.
         self.settings.maximum_zoom_level = self.tile_depth.resolve(self.flat_tiles.source_max_zoom());
         let time_seconds = self.fixed_time.unwrap_or_else(|| self.started.elapsed().as_secs_f64());
@@ -2488,10 +2451,6 @@ impl MapEngine {
         if let Some(tiles) = &mut self.model_tiles {
             subsystems.push(tiles);
         }
-        // Before the tiles too, which leave their own flat roads out where a road tile draws.
-        if let Some(tiles) = &mut self.road_tiles {
-            subsystems.push(tiles);
-        }
         // The mask's triangle before the tiles, whose trees lay their shadows over it.
         subsystems.extend::<[&mut dyn RenderSubsystem; 3]>([&mut self.ground_shadow_mask, &mut self.flat_tiles, &mut self.horizon]);
         // After the tiles, which hand it the frame's label sources as they plan.
@@ -2526,7 +2485,6 @@ impl MapEngine {
         stats.pins_shown = self.pins.as_ref().map_or(0, |pins| pins.drawn_count() as usize);
         stats.scene_models_shown = self.scene_models.as_ref().map_or(0, SceneModelsSubsystem::drawn_count);
         stats.model_tiles = self.model_tiles.as_ref().map_or_else(ModelTileStats::default, ModelTilesSubsystem::stats);
-        stats.road_tiles = self.road_tiles.as_ref().map_or_else(RoadTileStats::default, RoadTilesSubsystem::stats);
         (stats.grid_tiles, stats.grid_glyphs) = self.tile_grid.as_ref().map_or((0, 0), |grid| (grid.drawn_tiles(), grid.drawn_glyphs()));
         if let Some(layers) = self.app_layers.as_ref().filter(|layers| layers.has_layers()) {
             (stats.layers_drawn, stats.layer_draws, stats.layers_pending) = (layers.drawn_layers(), layers.draw_count(), layers.pending());

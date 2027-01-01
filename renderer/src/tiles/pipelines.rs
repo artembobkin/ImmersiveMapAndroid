@@ -131,45 +131,26 @@ pub enum FlatTileClass {
     Lines,
     RoadOpaque,
     RoadBlended,
-    /// The roads of a tile road tiles lie in: no road is drawn in the cells
-    /// the draw names (`kTileRoadsHidden`), where a road tile draws every
-    /// road as a mesh.
-    RoadOpaqueHidden,
-    RoadBlendedHidden,
 }
 
 impl FlatTileClass {
-    pub const ALL: [FlatTileClass; 7] = [FlatTileClass::OpaqueFills, FlatTileClass::Fills, FlatTileClass::Lines, FlatTileClass::RoadOpaque, FlatTileClass::RoadBlended, FlatTileClass::RoadOpaqueHidden, FlatTileClass::RoadBlendedHidden];
+    pub const ALL: [FlatTileClass; 5] = [FlatTileClass::OpaqueFills, FlatTileClass::Fills, FlatTileClass::Lines, FlatTileClass::RoadOpaque, FlatTileClass::RoadBlended];
 
     fn is_road(self) -> bool {
-        matches!(self, FlatTileClass::RoadOpaque | FlatTileClass::RoadBlended | FlatTileClass::RoadOpaqueHidden | FlatTileClass::RoadBlendedHidden)
-    }
-
-    fn is_blended_road(self) -> bool {
-        matches!(self, FlatTileClass::RoadBlended | FlatTileClass::RoadBlendedHidden)
+        matches!(self, FlatTileClass::RoadOpaque | FlatTileClass::RoadBlended)
     }
 
     fn is_blended(self) -> bool {
-        !matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::RoadOpaque | FlatTileClass::RoadOpaqueHidden)
-    }
-
-    /// The class of the same roads that leaves out the cells its draw names.
-    pub fn hiding_roads(self) -> FlatTileClass {
-        match self {
-            FlatTileClass::RoadOpaque => FlatTileClass::RoadOpaqueHidden,
-            FlatTileClass::RoadBlended => FlatTileClass::RoadBlendedHidden,
-            class => class,
-        }
+        !matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::RoadOpaque)
     }
 
     /// The override constants of the class's variant (`kTile*`), on the relief with `relief`.
-    fn constants(self, relief: bool) -> [(&'static str, f64); 5] {
+    fn constants(self, relief: bool) -> [(&'static str, f64); 4] {
         let flag = |on: bool| if on { 1.0 } else { 0.0 };
         [
             ("kTileLineFields", flag(!matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::Fills))),
             ("kTileRoadRibbons", flag(self.is_road())),
-            ("kTileRoadBlended", flag(self.is_blended_road())),
-            ("kTileRoadsHidden", flag(matches!(self, FlatTileClass::RoadOpaqueHidden | FlatTileClass::RoadBlendedHidden))),
+            ("kTileRoadBlended", flag(self == FlatTileClass::RoadBlended)),
             ("kTileGroundRelief", flag(relief)),
         ]
     }
@@ -181,7 +162,7 @@ impl FlatTileClass {
     pub(super) fn depth(self, relief: bool) -> DepthTest {
         let compare = if self == FlatTileClass::OpaqueFills { vk::CompareOp::LESS_OR_EQUAL } else { vk::CompareOp::LESS };
         let biased = relief && self != FlatTileClass::OpaqueFills;
-        DepthTest { compare, writes: self == FlatTileClass::OpaqueFills || self.is_road(), bias: if biased { -1 } else { 0 } }
+        DepthTest { compare, writes: matches!(self, FlatTileClass::OpaqueFills | FlatTileClass::RoadOpaque | FlatTileClass::RoadBlended), bias: if biased { -1 } else { 0 } }
     }
 
     /// The class's pipeline over `tile`, the flat tile shader, on the relief with `relief`.
@@ -196,7 +177,7 @@ impl FlatTileClass {
             // carry one depth and a pixel takes one of them. On the relief
             // the ground is no plane, and the road keeps its triangle's depth.
             fragment: match self {
-                _ if self.is_blended_road() && !relief => "tileRoadBlendedFragment",
+                FlatTileClass::RoadBlended if !relief => "tileRoadBlendedFragment",
                 _ if self.is_road() => "tileRoadFragment",
                 _ => "tileFragment",
             },

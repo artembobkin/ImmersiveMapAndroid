@@ -7,6 +7,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import io.github.artembobkin.immersivemap.engine.ImmersiveMapEngine
 import io.github.artembobkin.immersivemap.engine.MapEngineException
+import io.github.artembobkin.immersivemap.engine.PictureSide
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.Locale
@@ -105,9 +106,13 @@ class ImmersiveMapFrameFormat(pixelWidth: Int, pixelHeight: Int) {
 
 /** How one still of the map is rendered ([ImmersiveMapStillRecorder]). */
 data class ImmersiveMapStillConfiguration(
-    /** The picture's width in pixels, within 1..16384. */
+    /**
+     * The picture's width in pixels, within 1..16384 and the largest the
+     * device's GPU draws, which may be less: a capture past it throws
+     * [ImmersiveMapStillCaptureException.InvalidConfiguration].
+     */
     val width: Int = 1920,
-    /** The picture's height in pixels, within 1..16384. */
+    /** The picture's height in pixels, within the same limits as [width]. */
     val height: Int = 1080,
     /**
      * The picture's pixels per dp, the number a screen reports as its
@@ -133,7 +138,11 @@ data class ImmersiveMapStillConfiguration(
     /** The picture's size as a frame format. */
     val format: ImmersiveMapFrameFormat get() = ImmersiveMapFrameFormat(width, height)
 
-    /** Throws [ImmersiveMapStillCaptureException.InvalidConfiguration] naming the first value out of range. */
+    /**
+     * Throws [ImmersiveMapStillCaptureException.InvalidConfiguration] naming
+     * the first value out of range. The device's own limit of a side is not
+     * known here: the capture checks it.
+     */
     fun validate() {
         if (width !in 1..MAXIMUM_SIDE) throw ImmersiveMapStillCaptureException.InvalidConfiguration("width must be within 1..$MAXIMUM_SIDE")
         if (height !in 1..MAXIMUM_SIDE) throw ImmersiveMapStillCaptureException.InvalidConfiguration("height must be within 1..$MAXIMUM_SIDE")
@@ -152,7 +161,7 @@ sealed class ImmersiveMapStillCaptureException(message: String) : Exception(mess
     /** Another capture on the recorder has not finished. */
     class CaptureAlreadyInProgress : ImmersiveMapStillCaptureException("A capture is already running on this recorder")
 
-    /** A value of the configuration is out of range: [field] says which. */
+    /** A value of the configuration is out of range, or a side is over the device's limit: [field] says which. */
     class InvalidConfiguration(val field: String) : ImmersiveMapStillCaptureException("Invalid still capture configuration: $field")
 
     /** The device has no Vulkan the engine can draw a picture with: [reason] is the engine's. */
@@ -166,6 +175,15 @@ sealed class ImmersiveMapStillCaptureException(message: String) : Exception(mess
 
     /** The drawn pixels could not be made a bitmap. */
     class ImageCreationFailure : ImmersiveMapStillCaptureException("The rendered frame could not be converted into an image")
+}
+
+/** The side that is over the device's limit, and the limit, as the configurations' exceptions say it. */
+internal fun MapEngineException.PictureTooLarge.reason(): String {
+    val name = when (side) {
+        PictureSide.WIDTH -> "width"
+        PictureSide.HEIGHT -> "height"
+    }
+    return "$name must be at most $limit on this device, got $pixels"
 }
 
 /**
@@ -244,6 +262,8 @@ class ImmersiveMapStillRecorder(context: Context) {
             )
         } catch (failure: MapEngineException.StyleFile) {
             throw ImmersiveMapStillCaptureException.ResourcesUnavailable(failure.message ?: "the style file could not be read")
+        } catch (failure: MapEngineException.PictureTooLarge) {
+            throw ImmersiveMapStillCaptureException.InvalidConfiguration(failure.reason())
         } catch (failure: MapEngineException) {
             throw ImmersiveMapStillCaptureException.GraphicsUnavailable(failure.message ?: "no engine")
         }

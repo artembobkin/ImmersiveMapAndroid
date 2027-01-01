@@ -273,106 +273,6 @@ impl From<BuildingModelsRepr> for BuildingModelsSettings {
     }
 }
 
-/// The roads as meshes, and how their tiles are loaded and drawn: the style
-/// file's `roadArchive`. The decks of the streets and the bridges with what
-/// holds them up come in tiles of their own at the zooms 13 to 16, lighter
-/// in the coarser ones (`road_tiles`). A road tile of zooms 14 to 16 holds
-/// every road of its square, so while one is drawn the map draws no flat
-/// road of its own inside that square. One of zoom 13 holds the bridges
-/// alone, and the flat roads draw under it.
-#[derive(Debug, Clone, PartialEq)]
-pub struct RoadArchiveSettings {
-    /// Where the tiles are: a PMTiles archive (`archiveURL`), or a tile by
-    /// its address (`tileURLTemplate`) where no archive is named. `None` is
-    /// a map with its own flat roads alone.
-    pub source: Option<Location>,
-    /// What every request carries (`requestHeaders`).
-    pub request_headers: Vec<(String, String)>,
-    /// The GPU memory the loaded tiles may hold (`memoryBudgetInBytes`).
-    pub memory_budget_in_bytes: u64,
-    /// The bytes of road tiles kept on disk (`diskCacheSizeInBytes`), zero for none.
-    pub disk_cache_size_in_bytes: u64,
-    /// Whether the roads draw (`isEnabled`). Off, no road tile is asked for
-    /// or drawn, the source staying named.
-    pub is_enabled: bool,
-    /// The camera zoom the roads draw from (`minimumZoom`).
-    pub minimum_zoom: f64,
-    /// The colour of each material a road tile names, by its code (`materials`).
-    pub materials: [[f32; 3]; RoadArchiveSettings::MATERIALS],
-    /// The colour of each paint a marking names, by its code (`paints`).
-    pub paints: [[f32; 3]; RoadArchiveSettings::PAINTS],
-}
-
-impl RoadArchiveSettings {
-    /// The materials a style file names, in the order of their codes.
-    pub const MATERIALS: usize = 11;
-    /// The paints a style file names, in the order of their codes.
-    pub const PAINTS: usize = 2;
-
-    /// Whether the settings name a source of road tiles and the roads are on.
-    pub fn draws(&self) -> bool {
-        self.is_enabled && self.source.is_some()
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RoadMaterialsRepr {
-    asphalt: [f32; 3],
-    concrete_deck: [f32; 3],
-    boards: [f32; 3],
-    cycle_lane: [f32; 3],
-    body: [f32; 3],
-    rail: [f32; 3],
-    pier: [f32; 3],
-    steel: [f32; 3],
-    stone: [f32; 3],
-    cable: [f32; 3],
-    tunnel: [f32; 3],
-}
-
-#[derive(Deserialize)]
-struct RoadPaintsRepr {
-    white: [f32; 3],
-    yellow: [f32; 3],
-}
-
-#[derive(Deserialize)]
-struct RoadArchiveRepr {
-    #[serde(rename = "tileURLTemplate")]
-    tile_url_template: Option<String>,
-    #[serde(rename = "archiveURL")]
-    archive_url: Option<String>,
-    #[serde(rename = "requestHeaders")]
-    request_headers: std::collections::BTreeMap<String, String>,
-    #[serde(rename = "memoryBudgetInBytes")]
-    memory_budget_in_bytes: f64,
-    #[serde(rename = "diskCacheSizeInBytes")]
-    disk_cache_size_in_bytes: f64,
-    #[serde(rename = "isEnabled")]
-    is_enabled: bool,
-    #[serde(rename = "minimumZoom")]
-    minimum_zoom: f64,
-    materials: RoadMaterialsRepr,
-    paints: RoadPaintsRepr,
-}
-
-impl From<RoadArchiveRepr> for RoadArchiveSettings {
-    fn from(repr: RoadArchiveRepr) -> RoadArchiveSettings {
-        let (materials, paints) = (repr.materials, repr.paints);
-        RoadArchiveSettings {
-            source: Location::named(repr.archive_url, repr.tile_url_template),
-            request_headers: repr.request_headers.into_iter().collect(),
-            memory_budget_in_bytes: repr.memory_budget_in_bytes.max(0.0) as u64,
-            disk_cache_size_in_bytes: repr.disk_cache_size_in_bytes.max(0.0) as u64,
-            is_enabled: repr.is_enabled,
-            minimum_zoom: repr.minimum_zoom,
-            materials: [materials.asphalt, materials.concrete_deck, materials.boards, materials.cycle_lane, materials.body, materials.rail, materials.pier, materials.steel, materials.stone, materials.cable, materials.tunnel],
-            paints: [paints.white, paints.yellow],
-        }
-    }
-}
-
 /// How much of the modelled parts of the houses the engine takes: the
 /// settings file's `buildingTiles.partLimits` (the Swift engine's
 /// `ModelPartLimits`). A tile may carry the parts its generated
@@ -674,8 +574,6 @@ pub struct MapSettings {
     pub building_models: BuildingModelsSettings,
     /// The map's buildings from zoom 11 on (`buildingTiles`).
     pub building_tiles: BuildingTilesSettings,
-    /// The roads as meshes and how they are drawn (`roadArchive`).
-    pub road_archive: RoadArchiveSettings,
 }
 
 /// How the far rings' ground, drawn from pictures of its tiles, reads them
@@ -931,8 +829,6 @@ struct SettingsRepr {
     building_models: BuildingModelsRepr,
     #[serde(rename = "buildingTiles")]
     building_tiles: BuildingTilesRepr,
-    #[serde(rename = "roadArchive")]
-    road_archive: RoadArchiveRepr,
     attribution: AttributionRepr,
     controls: ControlsRepr,
 }
@@ -1478,7 +1374,6 @@ impl MapSettings {
             tile_grid: repr.tile_grid.into(),
             building_models: repr.building_models.into(),
             building_tiles: repr.building_tiles.into(),
-            road_archive: repr.road_archive.into(),
         })
     }
 
@@ -1893,13 +1788,6 @@ mod tests {
             ("scene.mountainGroundFog?.takesSkyColor", "true"),
             ("scene.mountainGroundFog?.heightsFromSeaLevel", "false"),
             ("scene.mountainGroundFog?.baseAltitudeMeters", "900"),
-            ("roadArchive.archiveURL", r#""/data/roads.pmtiles""#),
-            ("roadArchive.tileURLTemplate", "null"),
-            ("roadArchive.requestHeaders", r#"{"Authorization":"Bearer a"}"#),
-            ("roadArchive.isEnabled", "true"),
-            ("roadArchive.minimumZoom", "15"),
-            ("roadArchive.memoryBudgetInBytes", "1048576"),
-            ("roadArchive.diskCacheSizeInBytes", "2097152"),
         ];
         let day = map_style_file::presets::DAY_FILE;
         for (path, value) in paths {
@@ -1911,10 +1799,6 @@ mod tests {
         assert_eq!(settings.scene.starfield.star_count, 500);
         assert_eq!(settings.scene.light.direction, [0.3, 0.4, 0.8]);
         assert_eq!(settings.label_base.fade_in_seconds, 0.3);
-        let roads = &settings.road_archive;
-        assert_eq!(roads.source, Some(Location::Archive("/data/roads.pmtiles".to_owned())));
-        assert!(roads.draws() && roads.request_headers == [("Authorization".to_owned(), "Bearer a".to_owned())]);
-        assert_eq!((roads.minimum_zoom, roads.memory_budget_in_bytes, roads.disk_cache_size_in_bytes), (15.0, 1_048_576, 2_097_152));
         let lighting = &settings.scene.model_lighting;
         assert_eq!(lighting.darkness, 0.4);
         assert_eq!(lighting.lights, [ModelLight { on: 0.25, off: Some(0.75), color: None, brightness: 0.5 }, ModelLight { on: 0.5, off: None, color: Some([1.0, 0.5, 0.25]), brightness: 1.0 }]);
@@ -2009,17 +1893,6 @@ mod tests {
         assert_eq!(models.minimum_zoom, 12.0);
         assert_eq!([13.0, 14.0, 17.0].map(|zoom| models.depth_bias_at(zoom)), [0.0; 3]);
         assert_eq!(MapSettings::night("en").building_models, models);
-    }
-
-    /// The shipped files name no road tiles: the map draws its own flat roads.
-    #[test]
-    fn the_shipped_files_draw_the_maps_own_roads() {
-        let roads = MapSettings::day("en").road_archive;
-        assert_eq!(roads.source, None);
-        assert!(roads.is_enabled && !roads.draws());
-        assert_eq!(roads.minimum_zoom, 13.0);
-        assert_eq!((roads.materials[0], roads.paints[1]), ([0.42, 0.43, 0.46], [0.93, 0.76, 0.18]));
-        assert_eq!(MapSettings::night("en").road_archive.source, None);
     }
 
     /// An archive that goes on with the closer buildings alone ends its ground before them, and no other source does.

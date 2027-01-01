@@ -328,10 +328,9 @@ struct Index {
     max_zoom: u8,
 }
 
-/// A PMTiles archive of vector tiles, or of tiles of the engine's own formats.
+/// A PMTiles archive of vector tiles.
 pub struct Archive {
     ranges: Box<dyn ByteRanges>,
-    contents: ArchiveContents,
     index: Mutex<Option<Index>>,
 }
 
@@ -350,13 +349,7 @@ pub enum Held {
 
 impl Archive {
     pub fn new(ranges: Box<dyn ByteRanges>) -> Archive {
-        Archive { ranges, contents: ArchiveContents::VectorTiles, index: Mutex::new(None) }
-    }
-
-    /// An archive of road tiles (`road_tiles`), which says it holds tiles of
-    /// no known type, as one of model tiles does.
-    pub fn of_road_tiles(ranges: Box<dyn ByteRanges>) -> Archive {
-        Archive { ranges, contents: ArchiveContents::ModelTiles, index: Mutex::new(None) }
+        Archive { ranges, index: Mutex::new(None) }
     }
 
     pub fn identity(&self) -> String {
@@ -379,7 +372,7 @@ impl Archive {
             return Ok(());
         }
         let head = self.ranges.read(0, HEAD_BYTES)?;
-        let mut directories = ArchiveDirectories::new(&head, self.contents).map_err(|error| ArchiveError::Unreadable(error.to_string()))?;
+        let mut directories = ArchiveDirectories::new(&head, ArchiveContents::VectorTiles).map_err(|error| ArchiveError::Unreadable(error.to_string()))?;
         let header = directories.header().clone();
         let (start, length) = (header.root_directory_offset, header.root_directory_length);
         let root = if start + length <= head.len() as u64 { head[start as usize..(start + length) as usize].to_vec() } else { self.ranges.read(start, length)? };

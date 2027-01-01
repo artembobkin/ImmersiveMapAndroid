@@ -23,7 +23,7 @@ use map_renderer::layers::{FlatShapes, GeoJsonError, Layer, LayerSourceData, Lay
 use map_renderer::pins::{Pin, PinImages};
 use map_renderer::settings::PinShape;
 use map_renderer::tiles::trees::{TreeAssets, TreeKind};
-use map_renderer::{FlightAltitude, FlightRoute, GlyphChoice, GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, PostProcessingSettings, SystemFonts, TileSettings};
+use map_renderer::{EngineError, FlightAltitude, FlightRoute, GlyphChoice, GlyphHost, LabelLanguage, LabelSettings, MapEngine, MapSettings, PictureTooLarge, PostProcessingSettings, SystemFonts, TileSettings};
 use ndk::native_window::NativeWindow;
 
 fn init_logging() {
@@ -59,6 +59,16 @@ pub enum MapEngineError {
     /// The bytes are not a style file the engine draws by: not one at all,
     /// damaged, of another layout, or not whole.
     StyleFile { reason: String },
+    /// The picture asked for has a side of `pixels`, longer than the
+    /// `limit` the device's GPU draws.
+    PictureTooLarge { side: PictureSide, pixels: u32, limit: u32 },
+}
+
+/// A side of an engine's picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum PictureSide {
+    Width,
+    Height,
 }
 
 impl std::fmt::Display for MapEngineError {
@@ -66,6 +76,13 @@ impl std::fmt::Display for MapEngineError {
         match self {
             Self::Creation { reason } => write!(f, "the engine could not be made: {reason}"),
             Self::StyleFile { reason } => write!(f, "the style file could not be read: {reason}"),
+            Self::PictureTooLarge { side, pixels, limit } => {
+                let side = match side {
+                    PictureSide::Width => "width",
+                    PictureSide::Height => "height",
+                };
+                write!(f, "the picture's {side} of {pixels} pixels is over the device's limit of {limit}")
+            }
         }
     }
 }
@@ -910,6 +927,7 @@ impl ImmersiveMapEngine {
     /// `width` by `height` pixels at `density` pixels a point: a still of
     /// the map (`read_pixels`). The rest is as an engine over a window
     /// takes it, and the two share the tiles kept under `cache_dir`.
+    /// Throws `PictureTooLarge` for a side past the device's limit.
     #[uniffi::constructor]
     #[allow(clippy::too_many_arguments)]
     pub fn offscreen(cache_dir: String, width: i32, height: i32, density: f32, style_file: Vec<u8>, system_language: String, overview_archive: Option<Vec<u8>>, labels: Arc<dyn EngineLabelImages>, fonts: Arc<dyn EngineFonts>, trees: EngineTreeAssets, cloud_mask: Option<Vec<u8>>) -> Result<Arc<Self>, MapEngineError> {
@@ -918,7 +936,16 @@ impl ImmersiveMapEngine {
         let tiles = tile_settings(cache_dir, overview_archive, labels.clone(), fonts, trees, cloud_mask, &settings);
         let engine = MapEngine::offscreen_scaled(width.max(1) as u32, height.max(1) as u32, f64::from(density), &tiles, &settings).map_err(|error| {
             log::error!("the engine could not be made: {error}");
-            MapEngineError::Creation { reason: error.to_string() }
+            match error {
+                EngineError::PictureTooLarge(PictureTooLarge { side, pixels, limit }) => {
+                    let side = match side {
+                        map_renderer::PictureSide::Width => PictureSide::Width,
+                        map_renderer::PictureSide::Height => PictureSide::Height,
+                    };
+                    MapEngineError::PictureTooLarge { side, pixels, limit }
+                }
+                error => MapEngineError::Creation { reason: error.to_string() },
+            }
         })?;
         Ok(Arc::new(Self { drawing: Mutex::new(Drawing { engine, post_processing: PostProcessingState::initial(), file_labels: settings.labels, tiles, label_modifiers: LabelModifiers::default(), _window: None, frame_pictures: Vec::new() }), labels, last_frame: Mutex::new(None) }))
     }
@@ -1526,7 +1553,7 @@ impl ImmersiveMapEngine {
         self.engine().standing_model_tiles() as u32
     }
 
-    /// Lets go of the app's models, the tiles with buildings and the road tiles the last frame did not draw: the system is short of memory.
+    /// Lets go of the app's models and the tiles with buildings the last frame did not draw: the system is short of memory.
     pub fn trim_models(&self) {
         let mut engine = self.engine();
         engine.trim_models();

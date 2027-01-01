@@ -427,17 +427,17 @@ pub mod tests {
     use super::*;
     use crate::tiles::archive::MemoryRanges;
 
-    const KIND: Kind = crate::road_tiles::KIND;
+    const KIND: Kind = crate::versioned_tiles::TEST_KIND;
 
-    /// A PMTiles archive of tiles of the engine's own holding `tiles`.
-    pub fn archive_of(tiles: &[(Tile, Vec<u8>)]) -> Vec<u8> {
+    /// A PMTiles archive holding `tiles`.
+    fn archive_of(tiles: &[(Tile, Vec<u8>)]) -> Vec<u8> {
         let tiles = tiles.iter().map(|(tile, bytes)| pmtiles::WriterTile { z: tile.z as u8, x: tile.x as u32, y: tile.y as u32, data: bytes.clone() }).collect();
-        pmtiles::write_archive(tiles, pmtiles::Compression::None, pmtiles::TileType::Unknown).expect("an archive")
+        pmtiles::write_archive(tiles, pmtiles::Compression::None, pmtiles::TileType::Mvt).expect("an archive")
     }
 
     fn source(archive: Vec<u8>, cache: Option<&Path>) -> VersionedTileSource {
         let bytes: Arc<[u8]> = archive.into();
-        VersionedTileSource::with(KIND, Box::new(move || Archive::of_road_tiles(Box::new(MemoryRanges::new("models", bytes.clone())))), "memory://models", None, cache, 1 << 20, false)
+        VersionedTileSource::with(KIND, Box::new(move || Archive::new(Box::new(MemoryRanges::new("models", bytes.clone())))), "memory://models", None, cache, 1 << 20, false)
     }
 
     const HELD: Tile = Tile { z: 14, x: 9904, y: 5120 };
@@ -466,7 +466,7 @@ pub mod tests {
         let kept = first.file(HELD).expect("a file");
         assert_eq!(std::fs::read(&kept).ok().as_deref(), Some(&b"models"[..]));
         // The disk answers for an archive that no longer does.
-        let offline = VersionedTileSource::with(KIND, Box::new(|| Archive::of_road_tiles(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))), "memory://models", None, Some(&cache), 1 << 20, false);
+        let offline = VersionedTileSource::with(KIND, Box::new(|| Archive::new(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))), "memory://models", None, Some(&cache), 1 << 20, false);
         assert_eq!(offline.tile(HELD).ok(), Some(Outcome::Tile(b"models".to_vec())));
         assert!(offline.tile(Tile { z: 14, x: 1, y: 1 }).is_err(), "what the disk lacks waits for the archive");
         // A tile that turned out unreadable is dropped.
@@ -510,7 +510,7 @@ pub mod tests {
         }
 
         fn source(&self, cache: &Path) -> VersionedTileSource {
-            VersionedTileSource::with(KIND, Box::new(|| Archive::of_road_tiles(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))), "memory://models", Some(self.addresses()), Some(cache), 1 << 20, false)
+            VersionedTileSource::with(KIND, Box::new(|| Archive::new(Box::new(FileRanges::new("/nonexistent/models.pmtiles")))), "memory://models", Some(self.addresses()), Some(cache), 1 << 20, false)
         }
 
         fn set(&self, tile: Option<(&[u8], &str)>) {

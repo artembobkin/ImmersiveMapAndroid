@@ -36,9 +36,13 @@ import kotlinx.coroutines.withContext
  * file is an MP4, which carries both codecs.
  */
 data class ImmersiveMapVideoExportConfiguration(
-    /** The frame's width in pixels: even, within 64..8192. */
+    /**
+     * The frame's width in pixels: even, within 64..8192 and the largest the
+     * device's GPU draws, which may be less: an export past it throws
+     * [ImmersiveMapVideoExportException.InvalidConfiguration].
+     */
     val width: Int = 1920,
-    /** The frame's height in pixels: even, within 64..8192. */
+    /** The frame's height in pixels: even, within the same limits as [width]. */
     val height: Int = 1080,
     /** Frames a second, within 1..120. */
     val framesPerSecond: Int = 60,
@@ -94,7 +98,11 @@ data class ImmersiveMapVideoExportConfiguration(
     internal val resolvedAverageBitRate: Int
         get() = averageBitRate ?: (width.toDouble() * height * framesPerSecond * codec.bitsPerPixel).toInt()
 
-    /** Throws [ImmersiveMapVideoExportException.InvalidConfiguration] naming the first value out of range. */
+    /**
+     * Throws [ImmersiveMapVideoExportException.InvalidConfiguration] naming
+     * the first value out of range. The device's own limit of a side is not
+     * known here: the export checks it.
+     */
     fun validate() {
         fun invalid(reason: String): Nothing = throw ImmersiveMapVideoExportException.InvalidConfiguration(reason)
         if (width !in SIDES || height !in SIDES) invalid("width and height must be within $SIDES, got $width x $height")
@@ -132,6 +140,7 @@ sealed class ImmersiveMapVideoExportException(message: String, cause: Throwable?
 
     class ExportAlreadyInProgress : ImmersiveMapVideoExportException("An export is already running on this recorder")
 
+    /** A value of the configuration is out of range, or a side is over the device's limit: [reason] says which. */
     class InvalidConfiguration(val reason: String) : ImmersiveMapVideoExportException("Invalid video export configuration: $reason")
 
     class EmptyShots : ImmersiveMapVideoExportException("A tour needs at least one shot")
@@ -287,6 +296,8 @@ class ImmersiveMapTourVideoRecorder {
             )
         } catch (failure: MapEngineException.StyleFile) {
             throw ImmersiveMapVideoExportException.ResourcesUnavailable(failure.message ?: "the style file could not be read")
+        } catch (failure: MapEngineException.PictureTooLarge) {
+            throw ImmersiveMapVideoExportException.InvalidConfiguration(failure.reason())
         } catch (failure: MapEngineException) {
             throw ImmersiveMapVideoExportException.GraphicsUnavailable(failure.message ?: "no engine")
         }

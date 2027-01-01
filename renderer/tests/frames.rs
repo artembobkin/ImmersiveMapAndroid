@@ -19,7 +19,8 @@ use map_renderer::layers::{GeoJsonError, Layer, LayerSourceData, LayerSourceErro
 use map_renderer::tiles::trees::{TreeAssets, TreeKind};
 use map_renderer::versioned_tiles::source::Location;
 use map_renderer::vulkan::Turn;
-use map_renderer::{EngineError, MapEngine, MapSettings, SceneDemand, SceneSettings, StarfieldSettings, TileArchiveLocation, TileSettings, Weather};
+use map_renderer::output::largest_picture;
+use map_renderer::{EngineError, MapEngine, MapSettings, PictureSide, PictureTooLarge, SceneDemand, SceneSettings, StarfieldSettings, TileArchiveLocation, TileSettings, Weather};
 
 /// The fixture archive, `fixtures.pmtiles` of the fixtures `FIXTURES`
 /// names, else of `fixtures/`, which `cargo run --release --example
@@ -95,6 +96,23 @@ fn validated_frame(engine: &mut MapEngine) -> map_renderer::FrameStats {
     let stats = engine.render().expect("a frame");
     assert_eq!(engine.device().complaints(), 0, "the frame is not valid: the log says why");
     stats
+}
+
+#[test]
+fn a_picture_past_the_devices_limit_is_refused() {
+    let Some(mut engine) = engine() else { return };
+    let (width, height) = largest_picture(&engine.device().limits);
+    let refused = |width: u32, height: u32| match MapEngine::offscreen_scaled(width, height, 2.0, &tile_settings(), &day()) {
+        Err(EngineError::PictureTooLarge(why)) => why,
+        Err(error) => panic!("another error: {error}"),
+        Ok(_) => panic!("a picture of {width} by {height} was made"),
+    };
+    assert_eq!(refused(width + 1, 64), PictureTooLarge { side: PictureSide::Width, pixels: width + 1, limit: width });
+    assert_eq!(refused(64, height + 1), PictureTooLarge { side: PictureSide::Height, pixels: height + 1, limit: height });
+    // One of an ordinary size draws, and is left as it was by a size it cannot take.
+    engine.resize(width + 1, 64);
+    validated_frame(&mut engine);
+    assert_eq!(engine.read_pixels().expect("the picture").len(), 1080 * 1920 * 4);
 }
 
 #[test]

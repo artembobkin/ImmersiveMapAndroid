@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use ash::vk;
 
+use crate::engine::EngineError;
 use crate::frame::{self, FrameContext, RenderSubsystem};
 use crate::post_processing::effect::{PostProcessingScene, PostProcessingTick};
 use crate::post_processing::{Cache, PostProcessingFramePlan, PostProcessingRequest, PostProcessingSystem};
@@ -34,6 +35,53 @@ use crate::vulkan::{Device, Frame, Image, Pass, Turn, VulkanError};
 /// The format of a picture of the map's own. Not sRGB, as the window's: the
 /// shaders write colours already in sRGB.
 const PICTURE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
+
+/// A side of a picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureSide {
+    Width,
+    Height,
+}
+
+/// A picture with a side longer than the device draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureTooLarge {
+    pub side: PictureSide,
+    /// The side asked for, in pixels.
+    pub pixels: u32,
+    /// The longest the device draws.
+    pub limit: u32,
+}
+
+impl std::fmt::Display for PictureTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let side = match self.side {
+            PictureSide::Width => "width",
+            PictureSide::Height => "height",
+        };
+        write!(f, "the picture's {side} of {} pixels is over the device's limit of {}", self.pixels, self.limit)
+    }
+}
+
+impl std::error::Error for PictureTooLarge {}
+
+/// The longest width and height of a picture the device draws: an image
+/// it can hold and a pass can draw into whole.
+pub fn largest_picture(limits: &vk::PhysicalDeviceLimits) -> (u32, u32) {
+    (limits.max_image_dimension2_d.min(limits.max_framebuffer_width), limits.max_image_dimension2_d.min(limits.max_framebuffer_height))
+}
+
+/// Whether the device draws a picture of `size`, as it lies in memory.
+/// Asked before the image is made: past the limits Vulkan need not fail, it may do anything.
+fn check_picture(limits: &vk::PhysicalDeviceLimits, size: (u32, u32)) -> Result<(), PictureTooLarge> {
+    let (width, height) = largest_picture(limits);
+    for (side, pixels, limit) in [(PictureSide::Width, size.0, width), (PictureSide::Height, size.1, height)] {
+        if pixels > limit {
+            return Err(PictureTooLarge { side, pixels, limit });
+        }
+    }
+    Ok(())
+}
 
 enum Target {
     #[cfg(target_os = "android")]
@@ -125,10 +173,12 @@ impl Output {
     }
 
     /// Draws the map `width` by `height` into a picture, turned in it by `turn`, read back with `read_pixels`.
-    pub fn picture(device: &Arc<Device>, width: u32, height: u32, turn: Turn, smooth: bool, cloud_mask: Option<Arc<[u8]>>, settings: &PostProcessingSettings) -> Result<Output, VulkanError> {
+    /// `EngineError::PictureTooLarge` names the picture's own side, as it lies turned.
+    pub fn picture(device: &Arc<Device>, width: u32, height: u32, turn: Turn, smooth: bool, cloud_mask: Option<Arc<[u8]>>, settings: &PostProcessingSettings) -> Result<Output, EngineError> {
         let (width, height) = turn.size((width, height));
+        check_picture(&device.limits, (width, height))?;
         let image = Image::picture(device, PICTURE_FORMAT, width, height)?;
-        Output::new(device, PICTURE_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, smooth, cloud_mask, settings, Target::Picture(image, turn))
+        Ok(Output::new(device, PICTURE_FORMAT, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, smooth, cloud_mask, settings, Target::Picture(image, turn))?)
     }
 
     fn new(device: &Arc<Device>, format: vk::Format, left_in: vk::ImageLayout, smooth: bool, cloud_mask: Option<Arc<[u8]>>, settings: &PostProcessingSettings, target: Target) -> Result<Output, VulkanError> {
@@ -265,7 +315,7 @@ impl Output {
 
     /// The window changed its size, or turned: the pictures and the depths
     /// are made again, and the post-processing's with them.
-    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), VulkanError> {
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), EngineError> {
         match &mut self.target {
             #[cfg(target_os = "android")]
             Target::Window(swapchain) => swapchain.resize(width, height)?,
@@ -274,10 +324,11 @@ impl Output {
             Target::Parked(..) => return Ok(()),
             Target::Picture(image, turn) => {
                 let (width, height) = turn.size((width, height));
+                check_picture(&self.device.limits, (width, height))?;
                 *image = Image::picture(&self.device, PICTURE_FORMAT, width, height)?;
             }
         }
-        self.remake_targets()
+        Ok(self.remake_targets()?)
     }
 
     /// The picture of the target the frame is drawn into, `None` when the screen has none to give.
@@ -440,5 +491,19 @@ impl Output {
             Target::Parked(..) => None,
             Target::Picture(image, _) => Some(image.read()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_is_held_to_the_smaller_of_the_image_and_the_pass() {
+        let limits = vk::PhysicalDeviceLimits { max_image_dimension2_d: 8192, max_framebuffer_width: 4096, max_framebuffer_height: 16_384, ..Default::default() };
+        assert_eq!(largest_picture(&limits), (4096, 8192));
+        assert_eq!(check_picture(&limits, (4096, 8192)), Ok(()));
+        assert_eq!(check_picture(&limits, (4097, 8192)), Err(PictureTooLarge { side: PictureSide::Width, pixels: 4097, limit: 4096 }));
+        assert_eq!(check_picture(&limits, (4096, 8193)), Err(PictureTooLarge { side: PictureSide::Height, pixels: 8193, limit: 8192 }));
     }
 }

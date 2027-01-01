@@ -179,7 +179,7 @@ pub struct VersionedTileStore<M: Send + Sync + 'static> {
     empty: HashSet<Tile>,
     /// The tiles taken over from the store before this one.
     stand_ins: HashMap<Tile, Arc<M>>,
-    /// The tiles of the last frame: wanted, or held as stand-ins.
+    /// The tiles the last frame wanted.
     wanted: HashSet<Tile>,
     workers: Option<Workers>,
     /// What the threads loaded, until the render thread takes it.
@@ -225,18 +225,15 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
     }
 
     /// Whether a tile is on the GPU, this store's own or one standing in.
+    #[cfg(test)]
     pub fn is_resident(&self, tile: Tile) -> bool {
-        matches!(self.states.get(&tile), Some(State::Ready { .. })) || self.stand_in(tile).is_some()
+        matches!(self.states.get(&tile), Some(State::Ready { .. })) || (self.stand_ins.contains_key(&tile) && !self.empty.contains(&tile))
     }
 
     /// Whether the source is known to have nothing in a tile.
     #[cfg(test)]
     pub fn is_known_empty(&self, tile: Tile) -> bool {
         self.empty.contains(&tile)
-    }
-
-    fn stand_in(&self, tile: Tile) -> Option<&Arc<M>> {
-        self.stand_ins.get(&tile).filter(|_| !self.empty.contains(&tile))
     }
 
     /// Takes in what the threads loaded since the last frame. Returns whether anything landed.
@@ -461,17 +458,6 @@ impl<M: Send + Sync + 'static> VersionedTileStore<M> {
         Some(outcome)
     }
 
-    /// The mesh of a tile the frame did not ask for, if it is on the GPU:
-    /// a tile of another zoom, drawn in place of a wanted one still on its
-    /// way. Nothing is loaded for it, and it is held like a wanted one until
-    /// the next frame.
-    pub fn held_mesh(&mut self, tile: Tile) -> Option<Arc<M>> {
-        let Some(State::Ready { mesh, last_used, .. }) = self.states.get_mut(&tile) else { return self.stand_in(tile).cloned() };
-        *last_used = self.use_clock;
-        self.wanted.insert(tile);
-        Some(mesh.clone())
-    }
-
     /// Lets go of the longest unused tiles the frame did not want, down to `cost_limit`.
     fn trim_to(&mut self, cost_limit: u64) {
         let mut total = self.resident_cost();
@@ -598,7 +584,7 @@ impl<M: Send + Sync + 'static> Drop for VersionedTileStore<M> {
 mod tests {
     use super::*;
 
-    const KIND: Kind = crate::road_tiles::KIND;
+    const KIND: Kind = crate::versioned_tiles::TEST_KIND;
 
     fn tile(x: i32) -> Tile {
         Tile { z: 14, x, y: 0 }
@@ -721,12 +707,11 @@ mod tests {
         new.meshes(&[tile(1), tile(2), tile(3)], now, &mut ready, &mut pending);
         assert_eq!((ready.get(&tile(1)).map(|mesh| **mesh), ready.get(&tile(2)).map(|mesh| **mesh), ready.get(&tile(3))), (Some(1), Some(2), None));
         assert_eq!(pending.len(), 3, "asked for all the same");
-        assert!(new.is_resident(tile(2)) && new.held_mesh(tile(1)).is_some());
+        assert!(new.is_resident(tile(1)) && new.is_resident(tile(2)));
         let (ready, _) = settle(&mut new, &[tile(1), tile(2), tile(3)], now);
         assert_eq!(ready.get(&tile(1)).map(|mesh| **mesh), Some(101));
         // Nothing in this store's tile: the old one is no stand-in any more.
         assert!(!ready.contains_key(&tile(2)) && new.is_known_empty(tile(2)) && !new.is_resident(tile(2)));
-        assert_eq!(new.held_mesh(tile(2)), None);
     }
 
     #[test]
@@ -742,11 +727,8 @@ mod tests {
         // What the frame wants stays whatever it costs.
         settle(&mut store, &[tile(1), tile(2), tile(3), tile(4)], now);
         assert_eq!(store.resident_cost(), 40);
-        // A stand-in is held as a wanted tile is.
         let (mut ready, mut pending) = (HashMap::new(), HashSet::new());
-        store.meshes(&[tile(4)], now, &mut ready, &mut pending);
-        assert_eq!(store.held_mesh(tile(3)).as_deref(), Some(&3));
-        assert_eq!(store.held_mesh(tile(9)), None);
+        store.meshes(&[tile(3), tile(4)], now, &mut ready, &mut pending);
         store.evict();
         assert!(store.is_resident(tile(3)) && store.is_resident(tile(4)));
         assert_eq!(store.resident_cost(), 20);
@@ -854,12 +836,13 @@ mod tests {
         let now = Instant::now();
         say(&script, tile(1), Scripted::Mesh(1, true));
         say(&script, tile(2), Scripted::Mesh(2, true));
-        settle(&mut store, &[tile(1), tile(2)], now);
-        let held = store.held_mesh(tile(1)).expect("the tile is in");
+        let (ready, _) = settle(&mut store, &[tile(1), tile(2)], now);
+        let held = ready.get(&tile(1)).expect("the tile is in").clone();
         say(&script, tile(1), Scripted::Unchanged);
         store.refresh_tiles(&[tile(1)]);
         assert_eq!(refreshed(&mut store, &[tile(1), tile(2)], now), (Refreshed::Current, vec![1, 2]));
-        assert!(store.held_mesh(tile(1)).is_some_and(|mesh| Arc::ptr_eq(&mesh, &held)), "nothing on the GPU changed");
+        let (ready, _) = settle(&mut store, &[tile(1), tile(2)], now);
+        assert!(ready.get(&tile(1)).is_some_and(|mesh| Arc::ptr_eq(mesh, &held)), "nothing on the GPU changed");
         say(&script, tile(2), Scripted::Empty);
         store.refresh();
         assert_eq!(refreshed(&mut store, &[tile(1), tile(2)], now), (Refreshed::Current, vec![1]));
