@@ -20,7 +20,7 @@ use map_geo::{FlatRenderState, GlobeUniform};
 
 use super::cache::{BaseLabelCache, record};
 use crate::relief::lifts::{GroundHeights, TileLift};
-use crate::tiles::buildings::{FrameRoofs, world_units_per_building_metre};
+use crate::tiles::buildings::FrameRoofs;
 
 /// What a projection reads of the frame.
 pub struct LabelProjectionFrame<'a> {
@@ -65,8 +65,7 @@ pub fn project_flat_labels(cache: &mut BaseLabelCache, frame: &LabelProjectionFr
     let origins: Vec<[f64; 3]> = cache.records.iter().map(|tile| flat.tile_origin_and_size(tile.owner.tile.x, tile.owner.tile.y, tile.owner.tile.z, tile.owner.wrap)).collect();
     let lifts: Vec<Option<TileLift>> = ground.map_or_else(Vec::new, |ground| cache.records.iter().map(|tile| ground.tile_lift(tile.owner.tile, tile.owner.wrap)).collect());
     // The lift of a metre of roof over each tile, as far as the buildings there have risen.
-    let metre = world_units_per_building_metre(flat.render_map_size);
-    let roof_metres: Vec<f64> = cache.records.iter().map(|tile| metre * f64::from(roofs.rise_over(tile.owner.tile))).collect();
+    let roof_metres: Vec<f64> = cache.records.iter().map(|tile| roofs.units_per_metre(tile.owner.tile, flat.render_map_size)).collect();
     for pair in spans.as_chunks::<2>().0 {
         for index in pair[0]..pair[1].min(cache.label_count) {
             let r = index * record::FLOATS;

@@ -460,8 +460,9 @@ fn push_record(records: &mut Vec<u8>, model: &Mat4, depth_bias: f32) {
 }
 
 /// Where a model tile stands in the frame's flat world: the matrix of its
-/// space into the world, the one the map's own buildings of the tile take,
-/// and the world units a unit of tile space takes.
+/// space into the world, and the world units a unit of tile space takes. One
+/// scale for the heights too: the tile's models come sized for its latitude,
+/// unlike the map's own buildings (`buildings::model_z_scale`).
 pub fn placement(flat: &map_geo::FlatRenderState, tile: Tile, wrap: i32) -> (Mat4, f64) {
     let [x, y, size] = flat.tile_origin_and_size(tile.x, tile.y, tile.z, wrap);
     let scale = size / TILE_EXTENT;

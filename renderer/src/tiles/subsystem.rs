@@ -2060,7 +2060,8 @@ impl FlatTilesSubsystem {
     /// The buildings of the frame on the plane (the Swift
     /// `BuildingExtrusionRenderSubsystem.update`): the tiles placed for it
     /// (`plan_tiles`) that hold buildings, but those beside the view, each
-    /// tile's rise in its record's z scale, the cells in the camera's view. They stand from the buildings' zoom on, in the tiles of that zoom and
+    /// tile's rise and its latitude's stretch in its record's z scale
+    /// (`buildings::model_z_scale`), the cells in the camera's view. They stand from the buildings' zoom on, in the tiles of that zoom and
     /// finer. The others lie flat on the ground and cast nothing.
     fn record_buildings(&mut self, context: &FrameContext, placements: &[Placement]) {
         self.building_draws.clear();
@@ -2092,8 +2093,6 @@ impl FlatTilesSubsystem {
         let rising: Vec<Slot> = standing.iter().copied().chain(standing_of(&buildings_of(true))).collect();
         self.rise.advance(&rising, context.time_seconds, self.extrusion.rise_seconds, buildings::squares_overlap);
         let flat = &context.view.presentation.flat;
-        // For the depth cue.
-        let meters_to_world_z = buildings::world_units_per_building_metre(flat.render_map_size) as f32;
         let ceiling = buildings::standing_ceiling(flat.render_map_size);
         let mut roofs = FrameRoofs::default();
         let mut signature = std::collections::hash_map::DefaultHasher::new();
@@ -2126,19 +2125,20 @@ impl FlatTilesSubsystem {
             let heights = lifts.and_then(|key| self.relief.as_ref()?.lift_span(&key)).map_or([0.0, ceiling], |[low, high]| [low.min(0.0), high.max(0.0) + ceiling]);
             let mask = visible_cells(&context.view.camera.projection_view, [ox, oy, size], heights, placement.cells, tile);
             let height_scale = rise.unwrap_or(0.0).max(buildings::FLAT_HEIGHT_SCALE);
+            let z_scale = buildings::model_z_scale(slot.tile, size, height_scale);
             let place = self.drawn_buildings.len();
             self.drawn_buildings.push(DrawnBuildings { tile: (*tile).clone(), indices, caster_indices });
             // Out of view it may still cast into it.
             if let Some(rise) = rise {
-                self.caster_sources.push(CasterSource { buildings: place, wrap: slot.wrap, square: [ox, oy, size], z_scale: size / 4096.0 * height_scale, rise_step: buildings::rise_shadow_step(rise), cells: placement.cells, lifts, heights });
+                self.caster_sources.push(CasterSource { buildings: place, wrap: slot.wrap, square: [ox, oy, size], z_scale, rise_step: buildings::rise_shadow_step(rise), cells: placement.cells, lifts, heights });
             }
             if mask == 0 || !draws {
                 continue;
             }
             let scale = (size / 4096.0) as f32;
-            let z_scale = scale * height_scale as f32;
+            let z_scale = z_scale as f32;
             // A tile lying flat has no height to shade by.
-            let depth_cue = if rise.is_some() { meters_to_world_z } else { 0.0 };
+            let depth_cue = if rise.is_some() { buildings::world_units_per_building_metre(slot.tile, flat.render_map_size) as f32 } else { 0.0 };
             // The colour is of the finished roof's height, while the tile rises too.
             let look = has_look && rise.is_some();
             let height_color_scale = if look && height_scale > 0.0 { color_scale / height_scale as f32 } else { 0.0 };

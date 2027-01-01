@@ -407,11 +407,27 @@ pub const FLAT_HEIGHT_SCALE: f64 = 0.001;
 /// height into at its anchor zoom (`ExtrusionStyle::height_scale`).
 const EXTRUSION_UNITS_PER_METRE: f64 = 8.0;
 
-/// The world units a metre of a building stands for along z: the tile zoom
-/// cancels between the vertices' heights and the tile's matrix (the style's
-/// anchor zoom of 16), so one constant serves every tile.
-pub fn world_units_per_building_metre(render_map_size: f64) -> f64 {
+/// The world units a metre of a tile's packed heights spans as they come,
+/// whatever the latitude: the tile zoom cancels between the vertices'
+/// heights and the tile's matrix (the style's anchor zoom of 16).
+fn packed_units_per_metre(render_map_size: f64) -> f64 {
     EXTRUSION_UNITS_PER_METRE * render_map_size / (4096.0 * 65536.0)
+}
+
+/// The world units a metre of a building of `tile` is drawn at along z: a
+/// metre of the ground at the tile's centre, so a building keeps its
+/// proportions at every latitude, as the trees and the models do. By the
+/// tile and not the camera, so nothing changes as the camera moves.
+pub fn world_units_per_building_metre(tile: T, render_map_size: f64) -> f64 {
+    let latitude = map_geo::projection::latitude_from_normalized_world_y((f64::from(tile.y) + 0.5) / 2f64.powi(tile.z));
+    map_geo::projection::world_units_per_meter(latitude, render_map_size)
+}
+
+/// The z scale of a tile's model matrix: the tile's own scale for a side of
+/// `size` world units, its buildings' `height_scale` in the rise, and what
+/// stretches the packed heights to `world_units_per_building_metre`.
+pub fn model_z_scale(tile: T, size: f64, height_scale: f64) -> f64 {
+    size / 4096.0 * height_scale * (world_units_per_building_metre(tile, 1.0) / packed_units_per_metre(1.0))
 }
 
 /// How far the buildings the frame draws have risen: what a label on a roof stands by.
@@ -427,6 +443,11 @@ impl FrameRoofs {
     /// How far the buildings over a label's tile have risen (`coverage::rise_over`).
     pub fn rise_over(&self, tile: T) -> f32 {
         coverage::rise_over(self.rises.iter().copied(), tile)
+    }
+
+    /// The world units a metre of a roof over a label's tile stands at now: the buildings' own metre, as far as they have risen.
+    pub fn units_per_metre(&self, tile: T, render_map_size: f64) -> f64 {
+        world_units_per_building_metre(tile, render_map_size) * f64::from(self.rise_over(tile))
     }
 }
 
@@ -493,6 +514,52 @@ mod tests {
         let mut turns = CasterTurns::default();
         turns.next_frame();
         assert!(!turns.draws(0, false, true, true) && !turns.draws(1, false, true, true) && !turns.is_waiting());
+    }
+
+    fn tile_at(latitude_degrees: f64, z: i32) -> T {
+        let [_, y] = map_geo::projection::world_mercator(latitude_degrees.to_radians(), 0.0);
+        T { z, x: 0, y: (y * 2f64.powi(z)).floor() as i32 }
+    }
+
+    #[test]
+    fn a_metre_of_a_building_is_a_metre_of_the_ground_under_it() {
+        for latitude in [-54.8, 0.0, 13.75, 48.86, 55.75, 69.6] {
+            for z in [13, 14, 15, 16] {
+                let ground = map_geo::projection::world_units_per_meter(f64::to_radians(latitude), 1000.0);
+                let ratio = world_units_per_building_metre(tile_at(latitude, z), 1000.0) / ground;
+                // Within the height of a tile, whose centre speaks for all of it.
+                assert!((ratio - 1.0).abs() < 2e-3, "{latitude} at z{z}: {ratio}");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_heights_come_back_in_their_metres() {
+        for latitude in [-54.8, 0.0, 13.75, 55.75, 69.6] {
+            for z in [13, 14, 15, 16] {
+                let tile = tile_at(latitude, z);
+                // 90 m as the style packs it: 8 units a metre at z16, half as many a zoom up.
+                let packed = 90.0 * 8.0 * 2f64.powi(z - 16);
+                let size = 1000.0 / 2f64.powi(z);
+                let metre = world_units_per_building_metre(tile, 1000.0);
+                let metres = |height_scale: f64| packed * model_z_scale(tile, size, height_scale) / metre;
+                assert!((metres(1.0) - 90.0).abs() < 1e-9, "{latitude} at z{z}: {}", metres(1.0));
+                assert!((metres(0.5) - 45.0).abs() < 1e-9, "half risen, {latitude} at z{z}: {}", metres(0.5));
+            }
+        }
+    }
+
+    #[test]
+    fn a_label_stands_at_the_height_of_its_roof() {
+        for latitude in [0.0, 13.75, 55.75] {
+            let tile = tile_at(latitude, 15);
+            for rise in [0.5, 1.0] {
+                let roofs = FrameRoofs { rises: vec![(tile, rise)], signature: 0 };
+                let roof = 90.0 * 8.0 * 0.5 * model_z_scale(tile, 1000.0 / 32768.0, f64::from(rise));
+                let label = 90.0 * roofs.units_per_metre(tile, 1000.0);
+                assert!((label / roof - 1.0).abs() < 1e-9, "{latitude} risen {rise}: {label} over {roof}");
+            }
+        }
     }
 
     fn square(z: i32, x: i32, y: i32) -> Slot {
