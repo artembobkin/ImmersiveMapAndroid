@@ -1119,12 +1119,6 @@ class ImmersiveMapSettings private constructor(
      * `maximumReach` is the longest shadow, in heights of what casts it: a
      * low sun's shadows stop growing there. `groundSoftness` is the share of
      * the soft shadow on the ground, 0 for the plain one and 1 for all of it.
-     * `groundShadeStrength` is how dark the flat ground is next to what
-     * stands on it, whatever the sun does, 0 for none of it, which costs
-     * nothing. `groundShadeReachMeters` is the width its widest band is
-     * blurred to, and `groundShadeContact`, `groundShadeClose` and
-     * `groundShadeWide` are how much the band at the wall, the close one and
-     * the wide one weigh.
      */
     fun shadows(
         isEnabled: Boolean = true,
@@ -1138,11 +1132,6 @@ class ImmersiveMapSettings private constructor(
         tint: ImmersiveMapRGBCurve? = null,
         maximumReach: Double? = null,
         groundSoftness: Double? = null,
-        groundShadeStrength: Double? = null,
-        groundShadeReachMeters: Double? = null,
-        groundShadeContact: Double? = null,
-        groundShadeClose: Double? = null,
-        groundShadeWide: Double? = null,
     ) = changed(
         "scene.shadows.isEnabled" to isEnabled.json(),
         "scene.shadows.strength" to strength?.json,
@@ -1155,11 +1144,6 @@ class ImmersiveMapSettings private constructor(
         "scene.shadows.tint" to tint?.json,
         "scene.shadows.maximumReach" to maximumReach?.json(),
         "scene.shadows.groundSoftness" to groundSoftness?.json(),
-        "scene.shadows.groundShadeStrength" to groundShadeStrength?.json(),
-        "scene.shadows.groundShadeReachMeters" to groundShadeReachMeters?.json(),
-        "scene.shadows.groundShadeContact" to groundShadeContact?.json(),
-        "scene.shadows.groundShadeClose" to groundShadeClose?.json(),
-        "scene.shadows.groundShadeWide" to groundShadeWide?.json(),
     )
 
     /**

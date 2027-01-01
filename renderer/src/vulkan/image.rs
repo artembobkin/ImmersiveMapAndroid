@@ -22,8 +22,8 @@ use super::ring::Frame;
 
 /// The depths of the shadow map: sixteen bits serve a window's depth, at half the memory of thirty-two.
 pub const SHADOW_MAP_FORMAT: vk::Format = vk::Format::D16_UNORM;
-/// The receiver multiplies the shadow in red by the light left in green (one with ground shade off).
-pub const SHADOW_MASK_FORMAT: vk::Format = vk::Format::R8G8_UNORM;
+/// The ground's shadow mask: the share of the sun left at a pixel.
+pub const SHADOW_MASK_FORMAT: vk::Format = vk::Format::R8_UNORM;
 /// A far tile's ground as a picture (`tiles::raster`).
 pub const RASTER_TILE_FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 
@@ -271,24 +271,6 @@ impl Image {
         // Left as the shaders read it, which is how a pass finds it and leaves it.
         image.clear();
         Ok(image)
-    }
-
-    /// The roofs seen from straight above (`ground_shade`): their depths,
-    /// `resolution` texels a side, which a pass draws and the shade's filter reads.
-    pub fn ground_shade_heights(device: &Arc<Device>, resolution: u32) -> Result<Image, VulkanError> {
-        let usage = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let image = Image::new(device, "the ground shade's heights", SHADOW_MAP_FORMAT, resolution, resolution, usage, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])?;
-        image.clear();
-        Ok(image)
-    }
-
-    /// How much of the sky the roofs block (`ground_shade`): `side` texels a
-    /// side with `levels` levels, drawn by a pass into the first, the rest
-    /// made of it (`record_levels`), and read by the ground's mask. It holds
-    /// nothing until its pass has run.
-    pub fn ground_shade_coverage(device: &Arc<Device>, side: u32, levels: u32) -> Result<Image, VulkanError> {
-        let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-        Image::layered(device, "the ground shade's coverage", SHADOW_MASK_FORMAT, (side, side, 1, levels), usage, vk::ImageViewType::TYPE_2D, vk::SampleCountFlags::TYPE_1, &[vk::MemoryPropertyFlags::DEVICE_LOCAL])
     }
 
     /// The light left on the ground a pixel (`shadows`): drawn by a pass, read by the ground.

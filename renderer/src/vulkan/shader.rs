@@ -133,16 +133,10 @@ mod tests {
         let mut refused = Vec::new();
         for source in map_shaders::modules() {
             let code = map_shaders::module(source.path).expect("a module and what it requires");
-            // The roof-coverage filter has no default depth range. Supply the
-            // same 3000 m above and 8 m below ground as the Web pass.
-            let constants: &[(&str, f64)] = match source.path {
-                "shadows/shaders/ground-shade-filter.wgsl" => &[("topMeters", 3000.0), ("spanMeters", 3008.0)],
-                _ => &[],
-            };
             for clip_distances in [false, true] {
                 let code = map_shaders::clip_distance_variant(&code, clip_distances);
                 match Shader::new(source.path, &code) {
-                    Ok(shader) => refused.extend(shader.module.entry_points.iter().filter_map(|entry| shader.spirv(entry.stage, &entry.name, constants).err())),
+                    Ok(shader) => refused.extend(shader.module.entry_points.iter().filter_map(|entry| shader.spirv(entry.stage, &entry.name, &[]).err())),
                     Err(error) => refused.push(error),
                 }
             }

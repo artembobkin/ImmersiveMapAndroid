@@ -61,15 +61,6 @@ pub struct ShadowSettings {
     pub maximum_reach: f64,
     /// The share of the soft shadow in the ground's mask, 0...1.
     pub ground_softness: f64,
-    /// How dark the flat ground is next to what stands on it, 0...1,
-    /// whatever the sun does (`ground_shade`). 0 draws none of it.
-    pub ground_shade_strength: f64,
-    /// The width the widest band of the shade is blurred to, in metres.
-    pub ground_shade_reach_meters: f64,
-    /// How much the band at the wall, the close one and the wide one weigh.
-    pub ground_shade_contact: f64,
-    pub ground_shade_close: f64,
-    pub ground_shade_wide: f64,
 }
 
 /// The least `maximum_reach` is held to, and the share of the reach up to
@@ -230,8 +221,6 @@ pub struct ShadowFrame {
     pub units_per_meter: f64,
     /// The share of the soft shadow in the ground's mask.
     pub ground_softness: f64,
-    /// The ground shade's window, on the plane without relief, `None` with the shade off.
-    pub shade: Option<crate::ground_shade::GroundShadeWindow>,
     eye: [f64; 3],
     strength: f64,
     /// The sun itself, what the materials are lit by.
@@ -373,7 +362,6 @@ struct FitInputs {
     light: [f64; 3],
     units_per_meter: f64,
     ground_softness: f64,
-    shade: Option<crate::ground_shade::GroundShadeWindow>,
     light_view: Mat4,
     eye: [f64; 3],
     map_resolution: u32,
@@ -456,18 +444,14 @@ impl FitInputs {
         // The far window is worth its map when its fade starts where the near one ends, or beyond.
         let reaches = far_spec.radius * FADE_START_SHARE >= near_spec.radius;
         let near = window(near_spec)?;
-        let map_resolution = map_resolution(shadows.map_resolution, input.drawable_long_edge);
-        // The shade is the plane's: none over a relief.
-        let shade = if input.ground_heights.is_none() { crate::ground_shade::window(shadows, eye, input.flat_render_pan, input.render_map_size, units_per_meter, map_resolution) } else { None };
         Some(FitInputs {
-            shade,
             sun,
             light,
             units_per_meter,
             ground_softness: if shadows.ground_softness.is_finite() { shadows.ground_softness.clamp(0.0, 1.0) } else { 0.0 },
             light_view,
             eye,
-            map_resolution,
+            map_resolution: map_resolution(shadows.map_resolution, input.drawable_long_edge),
             windows: [Some(near), reaches.then(|| window(far_spec)).flatten()],
             normal_offset_texels: shadows.normal_offset_texels.clamp(NORMAL_OFFSET_TEXELS_RANGE.0, NORMAL_OFFSET_TEXELS_RANGE.1),
             softness: shadows.softness.value_f64(input.zoom).clamp(SOFTNESS_RANGE.0, SOFTNESS_RANGE.1),
@@ -601,7 +585,7 @@ impl FitInputs {
     /// The frame's shadows of the windows' fits, the near one's needed.
     fn frame(&self, fits: &[Option<AnchoredFit>; 2], names: [u64; 2]) -> Option<ShadowFrame> {
         let window = |slot: usize| self.window(fits[slot].as_ref()?, &self.windows[slot].as_ref()?.spec);
-        Some(ShadowFrame { near: window(0)?, far: window(1), far_hole: None, map_resolution: self.map_resolution, fits: names, projection_direction: self.light, units_per_meter: self.units_per_meter, ground_softness: self.ground_softness, shade: self.shade, eye: self.eye, strength: self.strength, light_direction: self.sun, tint: self.tint })
+        Some(ShadowFrame { near: window(0)?, far: window(1), far_hole: None, map_resolution: self.map_resolution, fits: names, projection_direction: self.light, units_per_meter: self.units_per_meter, ground_softness: self.ground_softness, eye: self.eye, strength: self.strength, light_direction: self.sun, tint: self.tint })
     }
 }
 

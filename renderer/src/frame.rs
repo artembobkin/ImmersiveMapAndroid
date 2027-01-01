@@ -88,8 +88,6 @@ pub struct FrameContext<'a> {
     /// ground's shadow mask: one texel each in a map that has had no shadows.
     pub shadow_map: &'a Image,
     pub shadow_mask: &'a Image,
-    /// The ground shade's coverage, `None` for a frame without the shade.
-    pub shade_coverage: Option<&'a Image>,
     /// The ground relief as the labels and the layers read it, `None`
     /// without the relief. The flat tiles settle it before the frame is
     /// drawn and add the terrain of their placements as they plan, so what
@@ -122,8 +120,6 @@ pub struct FrameLayers {
     pub shadows: bool,
     /// The light's windows whose maps the frame draws anew.
     pub shadow_windows: [bool; 2],
-    /// Whether the frame draws the ground shade's heights anew.
-    pub ground_shade: bool,
     pub world: Vec<RenderLayer>,
     pub overlay: Vec<RenderLayer>,
 }
@@ -139,7 +135,7 @@ pub fn update(base: RenderPassAvailability, context: &FrameContext, frame: &Fram
         subsystem.contribute_availability(&mut availability);
     }
     let (world, overlay) = pass_layers(&availability);
-    Ok(FrameLayers { shadows: availability.shadow_casters && context.shadows.is_some(), shadow_windows: availability.shadow_windows, ground_shade: availability.ground_shade, world, overlay })
+    Ok(FrameLayers { shadows: availability.shadow_casters && context.shadows.is_some(), shadow_windows: availability.shadow_windows, world, overlay })
 }
 
 /// Draws the layers of one half of a pass, in the plan's order, each by the subsystem that owns it.
@@ -167,14 +163,6 @@ pub fn prepare(device: &Device, frame: &Frame, targets: &crate::shadow_pass::Sha
     for (window, layer) in windows.into_iter().enumerate().filter(|(window, _)| layers.shadow_windows[*window]) {
         let mut pass = Pass::begin_side(device, frame, targets.caster_pass(), targets.map_targets(), window, [0.0; 4]);
         encode(&[layer], &mut pass, context, subsystems);
-    }
-    // The roofs from above, then how much of the sky they block, before the mask that reads it.
-    if let Some(heights) = targets.shade_heights().filter(|_| layers.ground_shade) {
-        {
-            let mut pass = Pass::begin_side(device, frame, targets.caster_pass(), heights, 0, [0.0; 4]);
-            encode(&[RenderLayer::GroundShadeCasters], &mut pass, context, subsystems);
-        }
-        targets.record_shade_coverage(device, frame);
     }
     // Lit where the mask's triangle leaves a pixel, which it does nowhere.
     let mut pass = Pass::begin_side(device, frame, targets.mask_pass(), targets.mask_targets(), 0, [1.0; 4]);

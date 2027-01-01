@@ -73,9 +73,8 @@ impl Blend {
 pub enum Color {
     Replaced,
     Blended(Blend),
-    /// The smaller of the red and what is there, the other channels left as
-    /// they are: a shadow laid into the ground's shadow mask, whose green is
-    /// the ground shade's (`SHADOW_MASK_FORMAT`).
+    /// The smaller of the red and what is there: a shadow laid into the
+    /// ground's shadow mask, which has red alone (`SHADOW_MASK_FORMAT`).
     Darkest,
     /// Left as it is: the pipeline marks the stencil alone.
     Kept,

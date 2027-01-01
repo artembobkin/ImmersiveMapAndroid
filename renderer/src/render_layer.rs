@@ -11,8 +11,6 @@
 pub enum RenderLayer {
     ShadowCasters,
     FarShadowCasters,
-    /// The roofs from straight above, what the ground shade reads (`ground_shade`).
-    GroundShadeCasters,
     GroundShadowMask,
     Starfield,
     GlobeVectorSurface,
@@ -81,8 +79,6 @@ pub struct RenderPassAvailability {
     /// The windows of the light, near and far, whose maps the frame draws:
     /// the others' are read as they were drawn.
     pub shadow_windows: [bool; 2],
-    /// Whether the frame draws the ground shade's heights anew.
-    pub ground_shade: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +166,6 @@ mod tests {
         tile_grid_enabled: true,
         shadow_casters: false,
         shadow_windows: [false; 2],
-        ground_shade: false,
     };
 
     fn layers(plan: &[RenderLayerPlanItem]) -> Vec<RenderLayer> {

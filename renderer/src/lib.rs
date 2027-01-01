@@ -30,7 +30,6 @@ pub mod scene;
 pub mod scene_models;
 pub mod screen;
 pub mod settings;
-pub mod ground_shade;
 pub mod shadow_pass;
 pub mod shadows;
 pub mod starfield;
